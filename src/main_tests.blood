@@ -27,3 +27,10 @@ test "a saved thread reads like it did live" {
     ], mut out)
     assert out.to_str()? == "\n> hi\n\n[using Read]\nHello\n\n[files put back to turn 0]\n"
 }
+
+test "workspace keeps the project and new thread permissions" {
+    let .Some(opts) = parse_options(["workspace", "--dir", "/repo", "--agent", "codex", "--read-only"]) else { assert false; return }
+    assert opts.action is .Workspace { agent: .Codex, access: .ReadOnly, .. }
+    if opts.action is .Workspace { dir, .. } { assert dir == "/repo" }
+    assert parse_options(["workspace", "unexpected"]) is .None
+}

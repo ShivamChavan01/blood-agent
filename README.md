@@ -1,8 +1,10 @@
-# blood-agent
+# Blood Workspace
+
+An independent project to rebuild the T3 Code experience in Blood. The current build has an interactive terminal workspace. The native desktop window, parallel sessions, and interactive approvals are still on the [roadmap](docs/roadmap.md).
 
 Run Claude Code or Codex in a dedicated Git worktree for each conversation. The CLI streams replies to your terminal, saves the thread locally, and takes a Git snapshot after each turn so you can review changes or rewind.
 
-**Status** · Early Linux prototype written in [Blood](https://github.com/anomalyco/blood). All 28 tests passed with stand-in agents. Live Claude Code and Codex sessions are still unverified.
+**Status** · Early Linux prototype written in [Blood](https://github.com/anomalyco/blood). All 29 tests passed with stand-in agents. Live Claude Code and Codex sessions are still unverified.
 
 ## Build and test
 
@@ -16,7 +18,28 @@ sh check.sh
 
 The script checks and lints the source, runs the tests, builds `./blood-agent`, and benchmarks it. See `report.txt` for the full output. Tests and benchmarks use local stand-ins and require no agent account.
 
-## Start a thread
+## Open the workspace
+
+After building, run `./blood-agent` to start in the current directory with Claude Code and editing enabled. The executable keeps its original name. To start with Codex in read-only mode, run this instead.
+
+```sh
+./blood-agent workspace --agent codex --read-only --dir /path/to/repo
+```
+
+Type a message to start a thread. Each subsequent line continues that conversation. Wait for a reply before sending the next message.
+
+| Command | Action |
+| --- | --- |
+| `/threads` | List saved conversations |
+| `/open ID` | Resume a thread with its saved agent and permissions |
+| `/new` | Start a fresh thread on the next message |
+| `/show` | Read the transcript |
+| `/diff` | Review file changes |
+| `/quit` | Leave the workspace |
+
+Launch flags apply to new threads. An existing thread can still allow edits when opened from a read-only session. Outside Git, the agent works directly in the chosen directory without snapshots.
+
+## Run individual commands
 
 Install and sign in to the agent CLI you want to use. Choose a Git repository with at least one commit. Start with a read-only request because the default mode allows edits.
 

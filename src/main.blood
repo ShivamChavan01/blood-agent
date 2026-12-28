@@ -3,6 +3,7 @@ namespace blood_agent
 
 pub const USAGE: str = """
 usage:
+  blood-agent workspace [--agent claude|codex] [--dir PATH] [--read-only]
   blood-agent new [--agent claude|codex] [--dir PATH] [--read-only] PROMPT
   blood-agent send ID PROMPT
   blood-agent list
@@ -13,6 +14,7 @@ Add --program PATH to new or send to pick which claude or codex to run.
 """
 
 pub enum Action {
+    Workspace { agent: AgentKind, access: Access, dir: str },
     New { agent: AgentKind, access: Access, dir: str, prompt: str },
     Send { id: str, prompt: str },
     List,
@@ -68,6 +70,7 @@ priv fn parse_action(words: Vec<str>, agent: AgentKind, access: Access, dir: str
     let count = words.len()
     if count == 0 { return .None }
     let verb = words[0].clone()
+    if verb == "workspace" && count == 1 { return .Some(.Workspace { agent, access, dir: dir.clone() }) }
     if verb == "list" && count == 1 { return .Some(.List) }
     if count < 2 || words[1].len() == 0 { return .None }
     let second = words[1].clone()
@@ -92,7 +95,9 @@ priv fn parse_turn(word: str) -> Option<u64> {
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(options) = parse_options(std.os.args()) else {
+    let args = std.os.args()
+    if args.len() == 0 { args.push("workspace") }
+    let .Some(options) = parse_options(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -117,6 +122,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
 priv fn act(options: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, AppError } {
     let root = state_root()?
     match options.action {
+        .Workspace { agent, access, dir } => workspace(root, agent, access, dir, options.program)?,
         .New { agent, access, dir, prompt } => {
             let meta = create_thread(root, agent, access, dir, prompt)?
             if meta.worktree.len() > 0 {
@@ -197,4 +203,55 @@ pub fn render_log(entries: Vec<LogEntry>, mut out: std.bytes.Bytes) {
             }
         }
     }
+}
+
+priv fn workspace(root: str, agent: AgentKind, access: Access, dir: str, program: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, AppError } {
+    let active = ""
+    let input = LineBuffer.new()
+    std.sys.Stdio.eprintln("Blood Workspace    /threads   /open ID   /new   /show   /diff   /quit")
+    let _ = act(Options { action: .List, program: .None })?
+    while true {
+        if input.next_line() is .Some(span) {
+            let line = std.bytes.to_str(input.line(span)) ?? ""
+            if line == "/quit" { return 0 }
+            try {
+                if line == "/new" {
+                    active = ""
+                } else if line == "/threads" {
+                    let _ = act(Options { action: .List, program: .None })?
+                } else if line.starts_with("/open ") {
+                    let bytes = input.line(span)
+                    let id = std.bytes.to_str(bytes[6..bytes.len]) ?? ""
+                    if parse_turn(id) is .None { fail AppError { message: "Use /open followed by a numeric thread ID." } }
+                    let meta = load_meta(root, id)?
+                    let _ = act(Options { action: .Show { id: id.clone() }, program: .None })?
+                    active = id
+                    std.sys.Stdio.eprintln("Opened ${meta.cwd}")
+                } else if line == "/show" || line == "/diff" {
+                    if active == "" { fail AppError { message: "Open a thread first." } }
+                    let action: Action = if line == "/show" { .Show { id: active.clone() } } else { .Diff { id: active.clone(), turn: .None } }
+                    let _ = act(Options { action, program: .None })?
+                } else if line.starts_with("/") || line == "" {
+                    std.sys.Stdio.eprintln("Commands: /threads   /open ID   /new   /show   /diff   /quit")
+                } else {
+                    if active == "" {
+                        let meta = create_thread(root, agent, access, dir, line)?
+                        active = meta.id.clone()
+                        std.sys.Stdio.eprintln("Thread $active in ${meta.cwd}")
+                    }
+                    let _ = act(Options { action: .Send { id: active.clone(), prompt: line }, program: program.clone() })?
+                }
+            } catch {
+                AppError { message } => std.sys.Stdio.eprintln(message),
+                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("$path: ${kind.message()}"),
+            }
+        } else {
+            let label = if active == "" { "new" } else { active.clone() }
+            let prompt = std.bytes.of_str("\n[$label] > ")
+            std.sys.Stdio.write_out_no_sigpipe(prompt.view_of())?
+            input.compact()
+            if std.sys.Stdio.read_in(mut input.bytes)? == 0 { return 0 }
+        }
+    }
+    0
 }
