@@ -1,0 +1,200 @@
+/// The command line around the core. A window would call the same functions.
+namespace blood_agent
+
+pub const USAGE: str = """
+usage:
+  blood-agent new [--agent claude|codex] [--dir PATH] [--read-only] PROMPT
+  blood-agent send ID PROMPT
+  blood-agent list
+  blood-agent show ID
+  blood-agent diff ID [TURN]
+  blood-agent rewind ID TURN
+Add --program PATH to new or send to pick which claude or codex to run.
+"""
+
+pub enum Action {
+    New { agent: AgentKind, access: Access, dir: str, prompt: str },
+    Send { id: str, prompt: str },
+    List,
+    Show { id: str },
+    Diff { id: str, turn: Option<u64> },
+    Rewind { id: str, turn: u64 },
+}
+
+pub struct Options {
+    pub action: Action,
+    /// `None` runs `claude` or `codex` from the PATH.
+    pub program: Option<str>,
+}
+
+/// `None` when the words don't make sense. After `--`, everything is a plain word.
+pub fn parse_options(args: Vec<str>) -> Option<Options> {
+    let agent: AgentKind = .Claude
+    let access: Access = .Edits
+    let dir = "."
+    let program: Option<str> = .None
+    let words: Vec<str> = []
+    let only_words = false
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if only_words || !word.starts_with("--") {
+            words.push(word)
+        } else if word == "--" {
+            only_words = true
+        } else if word == "--read-only" {
+            access = .ReadOnly
+        } else {
+            if i >= args.len() { return .None }
+            let value = args[i].clone()
+            i += 1
+            if word == "--dir" {
+                dir = value
+            } else if word == "--program" {
+                program = .Some(value)
+            } else if word == "--agent" && value == "codex" {
+                agent = .Codex
+            } else if !(word == "--agent" && value == "claude") {
+                return .None
+            }
+        }
+    }
+    let .Some(action) = parse_action(words, agent, access, dir) else { return .None }
+    .Some(Options { action, program })
+}
+
+priv fn parse_action(words: Vec<str>, agent: AgentKind, access: Access, dir: str) -> Option<Action> {
+    let count = words.len()
+    if count == 0 { return .None }
+    let verb = words[0].clone()
+    if verb == "list" && count == 1 { return .Some(.List) }
+    if count < 2 || words[1].len() == 0 { return .None }
+    let second = words[1].clone()
+    if verb == "new" && count == 2 { return .Some(.New { agent, access, dir: dir.clone(), prompt: second }) }
+    if verb == "show" && count == 2 { return .Some(.Show { id: second }) }
+    if verb == "diff" && count == 2 { return .Some(.Diff { id: second, turn: .None }) }
+    if count != 3 || words[2].len() == 0 { return .None }
+    if verb == "send" { return .Some(.Send { id: second, prompt: words[2].clone() }) }
+    let .Some(turn) = parse_turn(words[2]) else { return .None }
+    if verb == "diff" { return .Some(.Diff { id: second, turn: .Some(turn) }) }
+    if verb == "rewind" { return .Some(.Rewind { id: second, turn }) }
+    .None
+}
+
+priv fn parse_turn(word: str) -> Option<u64> {
+    try {
+        .Some(std.text.parse_u64(word)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(options) = parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        act(options)?
+    } catch {
+        AppError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                std.sys.Stdio.eprintln("Can't find $path")
+            } else {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            }
+            1
+        },
+    }
+}
+
+priv fn act(options: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, AppError } {
+    let root = state_root()?
+    match options.action {
+        .New { agent, access, dir, prompt } => {
+            let meta = create_thread(root, agent, access, dir, prompt)?
+            if meta.worktree.len() > 0 {
+                std.sys.Stdio.eprintln("Thread ${meta.id}, working in ${meta.cwd}")
+            } else {
+                std.sys.Stdio.eprintln("Thread ${meta.id}. This folder isn't in a git repo, so the agent works in it directly, with no diff or rewind.")
+            }
+            run_and_report(root, meta.id, launch_for(agent, options.program), prompt)?
+        }
+        .Send { id, prompt } => {
+            let meta = load_meta(root, id)?
+            run_and_report(root, id, launch_for(meta.agent, options.program), prompt)?
+        }
+        .List => {
+            let out = std.bytes.Bytes.new()
+            for meta in list_threads(root)? {
+                let agent = if meta.agent == AgentKind.Codex { "codex" } else { "claude" }
+                out.push_str("${meta.id}  $agent  turns: ${meta.turns}  ${meta.title}\n")
+            }
+            std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+            0
+        }
+        .Show { id } => {
+            let meta = load_meta(root, id)?
+            let log = read_log(root, meta.id)?
+            let out = std.bytes.Bytes.new()
+            render_log(log.entries, mut out)
+            std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+            if log.bad_lines > 0 { std.sys.Stdio.eprintln("Skipped ${log.bad_lines} damaged lines.") }
+            0
+        }
+        .Diff { id, turn } => {
+            let patch = diff_thread(root, id, turn)?
+            std.sys.Stdio.write_out_no_sigpipe(patch.view_of())?
+            0
+        }
+        .Rewind { id, turn } => {
+            let now = rewind_thread(root, id, turn)?
+            std.sys.Stdio.eprintln("Files are back to turn $turn. This is turn $now, so you can undo it with a rewind to ${now - 1}.")
+            0
+        }
+    }
+}
+
+priv fn run_and_report(root: str, id: str, launch: Launch, prompt: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, AppError } {
+    let end = run_turn(root, id, launch, prompt)?
+    if end.problem.len() > 0 { std.sys.Stdio.eprintln(end.problem) }
+    if end.ok { 0 } else { 1 }
+}
+
+priv fn launch_for(agent: AgentKind, program: Option<str>) -> Launch {
+    let name = match program {
+        .Some(path) => path.clone(),
+        .None => if agent == AgentKind.Codex { "codex" } else { "claude" },
+    }
+    Launch { program: name, program_args: [] }
+}
+
+/// A saved thread as text, close to how it looked live.
+pub fn render_log(entries: Vec<LogEntry>, mut out: std.bytes.Bytes) {
+    let said = false
+    for entry in entries {
+        match entry {
+            .User { text, .. } => {
+                said = false
+                out.push_str("\n> $text\n\n")
+            }
+            .Text { text } => {
+                said = true
+                out.push_str("$text\n")
+            }
+            .Tool { name } => out.push_str("[using $name]\n"),
+            .Denied { name } => out.push_str("[$name needs your approval, so it was skipped]\n"),
+            .Rewound { to, .. } => out.push_str("\n[files put back to turn $to]\n"),
+            .End { ok, text } => {
+                // A good ending repeats the reply.
+                if text.len() > 0 && !(ok && said) { out.push_str("$text\n") }
+            }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stand-in for `claude` that changes files: adds the prompt to a.txt and makes new-PROMPT.
+prompt=$(cat)
+echo '{"type":"system","subtype":"init","session_id":"s-edit","model":"claude-test"}'
+echo "$prompt" >> a.txt
+echo x > "new-$prompt"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","session_id":"s-edit"}'

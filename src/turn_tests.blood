@@ -1,0 +1,70 @@
+/// Whole turns against a real git repo and a stand-in agent. Run from the package folder.
+namespace blood_agent
+
+priv fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; $script")
+    std.sys.in_dir(mut cmd, dir)
+    let out = std.sys.run_bytes(cmd, 0)?
+    assert out.status is .Code(0)
+    std.sys.decode_utf8_lossy(out.stdout)
+}
+
+test "a thread works in its own copy, and every turn can be seen and undone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp).clone()
+        let root = "$base/state"
+        let repo = "$base/repo"
+        let script = std.sys.Fs.resolve("fixtures/editing-agent")?
+        std.sys.Fs.make_dir_all("$repo/app")?
+        let _ = sh(repo, "git init -q . && echo one > app/a.txt && echo keep > b.txt && git add . && git -c user.name=t -c user.email=t@example.com commit -qm first && echo mine >> b.txt")?
+        let before = sh(repo, "git status --porcelain; git rev-parse HEAD; git symbolic-ref HEAD")?
+
+        let meta = create_thread(root, .Claude, .Edits, "$repo/app", "change it")?
+        assert meta.cwd.contains("/worktrees/")
+        let launch = Launch { program: "/bin/sh", program_args: [script] }
+        assert run_turn(root, meta.id, launch, "first")?.ok
+        assert run_turn(root, meta.id, launch, "second")?.ok
+
+        let first = std.sys.decode_utf8_lossy(diff_thread(root, meta.id, .Some(1))?)
+        assert first.contains("+first")
+        assert !first.contains("+second")
+        let all = std.sys.decode_utf8_lossy(diff_thread(root, meta.id, .None)?)
+        assert all.contains("+second")
+        assert all.contains("new-second")
+
+        assert rewind_thread(root, meta.id, 1)? == 3
+        assert !std.sys.Fs.exists("${meta.cwd}/new-second")?
+        assert std.sys.Fs.exists("${meta.cwd}/new-first")?
+        // Going back is a turn too, so it can be undone.
+        assert rewind_thread(root, meta.id, 2)? == 4
+        assert std.sys.Fs.exists("${meta.cwd}/new-second")?
+
+        // The user's own folder, branch and index are as they were.
+        assert sh(repo, "git status --porcelain; git rev-parse HEAD; git symbolic-ref HEAD")? == before
+        assert load_meta(root, meta.id)?.session == "s-edit"
+        assert read_log(root, meta.id)?.bad_lines == 0
+    }
+}
+
+test "an agent that dies mid-reply still leaves its text and a snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-dies")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp).clone()
+        let root = "$base/state"
+        let script = std.sys.Fs.resolve("fixtures/dying-agent")?
+        let meta = create_thread(root, .Claude, .Edits, base, "hello")?
+        let end = run_turn(root, meta.id, Launch { program: "/bin/sh", program_args: [script] }, "hello")?
+        assert !end.ok
+        assert end.problem.contains("out of luck")
+        let log = read_log(root, meta.id)?
+        assert log.entries.len() == 3
+        assert log.entries[1] == LogEntry.Text { text: "half a rep" }
+        assert log.entries[2] is .End { ok: false, .. }
+        assert load_meta(root, meta.id)?.turns == 1
+    }
+}

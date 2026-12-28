@@ -1,0 +1,84 @@
+/// Runs stand-in scripts instead of the real agents. Run from the package folder.
+namespace blood_agent
+
+priv struct Outcome { shown: str, deltas: u64, session: str, report: RunReport }
+
+priv fn run_script(agent: AgentKind, script: str, resume: Option<str>, prompt: str) -> Outcome needs { std.sys.Process } fails { std.sys.IoError } {
+    let run = AgentRun {
+        agent, program: "/bin/sh", program_args: [script.clone()],
+        cwd: ".", resume: resume.clone(), access: .Edits,
+    }
+    let p = AgentProcess.start(run, prompt)?
+    let t = Transcript.new()
+    let out = std.bytes.Bytes.new()
+    let deltas: u64 = 0
+    let failed: Option<std.sys.IoError> = try {
+        loop {
+            let events: Vec<AgentEvent> = []
+            let more = p.read_events(mut events)?
+            for event in events {
+                if event is .TextDelta { .. } { deltas += 1 }
+                t.apply(event, mut out)
+            }
+            if !more { break }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match move failed {
+        .Some(e) => {
+            AgentProcess.abort(move p)
+            fail e
+        }
+        .None => (),
+    }
+    let report = AgentProcess.finish(move p)?
+    Outcome { shown: out.to_str() ?? "", deltas, session: t.session.clone(), report }
+}
+
+test "a Claude reply arrives in pieces from a real child process" {
+    provide { std.sys.SystemProcess } {
+        let got = run_script(.Claude, "fixtures/fake-claude", .None, "--hi there")?
+        assert got.report.end == RunEnd.Exited { code: 0 }
+        assert got.report.bad_lines == 0
+        assert got.deltas == 2
+        assert got.shown == "Hello wörld \"ok\"\n\n[using Read]\n"
+        assert got.session == "s-1"
+    }
+}
+
+test "a non-zero exit keeps its stderr" {
+    provide { std.sys.SystemProcess } {
+        let got = run_script(.Claude, "fixtures/fake-claude", .None, "wrong")?
+        assert got.report.end == RunEnd.Exited { code: 9 }
+        assert got.report.stderr.contains("unexpected prompt")
+    }
+}
+
+test "a Codex turn goes through all three steps and closes" {
+    provide { std.sys.SystemProcess } {
+        let got = run_script(.Codex, "fixtures/fake-codex", .None, "say \"hi\"")?
+        assert got.shown == "[using a command]\n[a command needs your approval, so it was skipped]\nHello from Codex\n"
+        assert got.deltas == 2
+        assert got.session == "t-1"
+        assert got.report.end == RunEnd.Closed
+        assert got.report.bad_lines == 0
+    }
+}
+
+test "Codex resumes the thread it is given" {
+    provide { std.sys.SystemProcess } {
+        let got = run_script(.Codex, "fixtures/fake-codex", .Some("t-9"), "say \"hi\"")?
+        assert got.session == "t-9"
+    }
+}
+
+test "read-only and edit threads start with different permissions" {
+    let run = AgentRun { agent: .Claude, program: "claude", program_args: [], cwd: ".", resume: .None, access: .ReadOnly }
+    let strict = agent_command(run)
+    assert strict.args.contains("default")
+    assert !strict.args.contains("acceptEdits")
+    run.access = .Edits
+    assert agent_command(run).args.contains("acceptEdits")
+}

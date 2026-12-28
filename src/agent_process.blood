@@ -1,0 +1,180 @@
+/// Runs one turn of Claude Code or Codex as a child process. The caller pulls events, so a
+/// terminal, a test and a window can all drive the same code.
+/// It starts the user's own installed program, unmodified, with the sign-in it already has.
+namespace blood_agent
+
+@derive(Eq, Show, Copy)
+pub enum AgentKind { Claude, Codex }
+
+pub struct AgentRun {
+    pub agent: AgentKind,
+    pub program: str,
+    /// Words before the agent's own flags, for a launcher such as `sh SCRIPT`.
+    pub program_args: Vec<str>,
+    pub cwd: str,
+    /// Agent session to continue, or `None` for a new one.
+    pub resume: Option<str>,
+    pub access: Access,
+}
+
+@derive(Eq, Show, Copy)
+pub enum RunEnd {
+    Exited { code: u8 },
+    /// Codex keeps running after a turn, so we closed it.
+    Closed,
+    Killed,
+}
+
+pub struct RunReport {
+    pub end: RunEnd,
+    pub stderr: str,
+    /// Output lines that were not the JSON we expect.
+    pub bad_lines: u64,
+}
+
+/// A running agent. It owns the child, so it must end in `finish` or `abort`.
+pub linear struct AgentProcess {
+    priv agent: AgentKind,
+    priv child: std.sys.IoChild,
+    priv lines: LineBuffer,
+    /// Used only when `agent` is `Codex`.
+    priv codex: CodexSession,
+    priv bad_lines: u64,
+}
+
+/// How long Codex gets to close by itself after a turn.
+priv const CLOSE_WAIT_NS: u64 = 3_000_000_000
+
+pub fn agent_command(run: AgentRun) -> std.sys.Command {
+    let cmd = std.sys.command(run.program)
+    for word in run.program_args { std.sys.arg(mut cmd, word) }
+    if run.agent == AgentKind.Codex {
+        std.sys.arg(mut cmd, "app-server")
+    } else {
+        for word in ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"] {
+            std.sys.arg(mut cmd, word)
+        }
+        // Nobody can answer a prompt yet, so Claude Code must refuse instead of waiting.
+        std.sys.arg(mut cmd, "--permission-prompts")
+        std.sys.arg(mut cmd, "none")
+        std.sys.arg(mut cmd, "--permission-mode")
+        std.sys.arg(mut cmd, if run.access == Access.Edits { "acceptEdits" } else { "default" })
+        if run.resume is .Some(session) {
+            std.sys.arg(mut cmd, "--resume")
+            std.sys.arg(mut cmd, session)
+        }
+    }
+    std.sys.in_dir(mut cmd, run.cwd)
+    cmd
+}
+
+/// Starts the agent and gives it the prompt. The prompt goes in on stdin, not as an argument, so
+/// one that starts with `-` is not read as a flag and it doesn't show in the process list.
+pub fn AgentProcess.start(run: AgentRun, prompt: str) -> AgentProcess needs { std.sys.Process } fails { std.sys.IoError } {
+    let codex = CodexSession.new(prompt, run.resume, run.cwd, run.access)
+    let child = std.sys.spawn_io(agent_command(run), std.sys.SpawnOptions.piped())?
+    let failed: Option<std.sys.IoError> = try {
+        if run.agent == AgentKind.Codex {
+            send(mut child, codex.out.view_of())?
+        } else {
+            send(mut child, prompt)?
+            child.close_stdin()
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match move failed {
+        .Some(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+        .None => (),
+    }
+    codex.out.clear()
+    AgentProcess { agent: run.agent, child, lines: LineBuffer.new(), codex, bad_lines: 0 }
+}
+
+/// Waits for more output and adds its events to `events`. False once the turn is over; that
+/// last call can still have added events.
+pub fn AgentProcess.read_events(mut p: AgentProcess, mut events: Vec<AgentEvent>) -> bool fails { std.sys.IoError } {
+    p.lines.compact()
+    let more = p.child.read_stdout_some(mut p.lines.bytes)? > 0
+    while p.lines.next_line() is .Some(span) { p.read_line(span, mut events) }
+    if !more {
+        if p.lines.finish() is .Some(span) { p.read_line(span, mut events) }
+        return false
+    }
+    if p.agent == AgentKind.Codex {
+        if p.codex.is_done() { return false }
+        if p.codex.out.len() > 0 {
+            send(mut p.child, p.codex.out.view_of())?
+            p.codex.out.clear()
+        }
+    }
+    true
+}
+
+/// One broken line must not lose the rest of the reply.
+priv fn AgentProcess.read_line(mut p: AgentProcess, span: LineSpan, mut events: Vec<AgentEvent>) {
+    let line = p.lines.line(span)
+    try {
+        if p.agent == AgentKind.Codex {
+            p.codex.handle(line, mut events)?
+        } else {
+            parse_claude_line(line, mut events)?
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            p.bad_lines += 1
+            if p.agent == AgentKind.Codex { p.codex.on_bad_line(mut events) }
+        },
+    }
+}
+
+/// Collects how the agent ended. Call after `read_events` returned false.
+pub fn AgentProcess.finish(move p: AgentProcess) -> RunReport needs { std.sys.Process } fails { std.sys.IoError } {
+    let AgentProcess { agent, child, lines: _, codex, bad_lines } = move p
+    let errors = std.bytes.Bytes.new()
+    child.close_stdin()
+    let closing = agent == AgentKind.Codex && codex.is_done()
+    let exited = try {
+        if closing {
+            // Its own children can hold stderr open, so don't read to the end here.
+            child.wait_within(CLOSE_WAIT_NS)? is .Some(_)
+        } else {
+            while child.read_stderr_some(mut errors)? > 0 { }
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let stderr = std.text.from_utf8_lossy(errors.view_of())
+    if !exited {
+        std.sys.IoChild.abort(move child)
+        return RunReport { end: if closing { .Closed } else { .Killed }, stderr, bad_lines }
+    }
+    let end: RunEnd = match std.sys.IoChild.close_exit(move child)? {
+        .Code { code } => if closing { .Closed } else { .Exited { code } },
+        .Signal { .. } => .Killed,
+        .Unknown => .Killed,
+    }
+    RunReport { end, stderr, bad_lines }
+}
+
+/// Stops the agent and everything it started.
+pub fn AgentProcess.abort(move p: AgentProcess) needs { std.sys.Process } {
+    let AgentProcess { agent: _, child, lines: _, codex: _, bad_lines: _ } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+/// An agent that quit early closes its stdin. Its output says why, so that isn't our failure.
+priv fn send(mut child: std.sys.IoChild, bytes: [u8]) fails { std.sys.IoError } {
+    try {
+        child.write_all(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .BrokenPipe) { fail std.sys.IoError { kind, path } }
+        },
+    }
+}

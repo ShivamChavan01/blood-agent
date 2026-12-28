@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stand-in for `claude`: checks it got the prompt on stdin, then replays a fixture with pauses.
+# It never touches the network.
+here=$(dirname "$0")
+prompt=$(cat)
+if [ "$prompt" != "--hi there" ]; then echo "unexpected prompt: $prompt" >&2; exit 9; fi
+while IFS= read -r line; do printf '%s\n' "$line"; sleep 0.05; done < "$here/reply.jsonl"

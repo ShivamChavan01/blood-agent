@@ -1,0 +1,35 @@
+#!/bin/sh
+# Stand-in for `codex app-server`: checks each request in order and plays one turn.
+# It never touches the network, and exits when its input closes.
+expect() {
+  IFS= read -r line || { echo "input closed, wanted $1" >&2; exit 8; }
+  case $line in *"$1"*) ;; *) echo "wanted $1, got: $line" >&2; exit 9 ;; esac
+}
+say() { printf '%s\n' "$1"; }
+
+[ "$1" = app-server ] || { echo "wanted app-server, got: $1" >&2; exit 9; }
+expect '"method":"initialize"'
+say '{"id":1,"result":{"userAgent":"fake"}}'
+expect '"method":"initialized"'
+IFS= read -r line
+case $line in
+  *'"method":"thread/resume"'*'"threadId":"t-9"'*) thread=t-9 ;;
+  *'"method":"thread/start"'*'"approvalPolicy":"never"'*'"sandbox":"workspace-write"'*) thread=t-1 ;;
+  *) echo "unexpected: $line" >&2; exit 9 ;;
+esac
+say '{"method":"thread/started","params":{"thread":{"id":"'$thread'"}}}'
+say '{"id":2,"result":{"thread":{"id":"'$thread'"},"model":"codex-test"}}'
+expect '"method":"turn/start"'
+case $line in *'"threadId":"'$thread'"'*'"text":"say \"hi\""'*) ;; *) echo "wrong turn: $line" >&2; exit 9 ;; esac
+say '{"id":3,"result":{"turn":{"id":"u-1","status":"inProgress"}}}'
+say '{"method":"turn/started","params":{"threadId":"'$thread'","turn":{"id":"u-1"}}}'
+say '{"method":"item/started","params":{"threadId":"'$thread'","item":{"type":"commandExecution","id":"c-1","command":"ls"}}}'
+say '{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"'$thread'","itemId":"c-1"}}'
+expect '{"id":0,"result":{"decision":"decline"}}'
+say '{"method":"item/agentMessage/delta","params":{"threadId":"'$thread'","itemId":"m-1","delta":"Hello "}}'
+sleep 0.05
+say '{"method":"item/agentMessage/delta","params":{"threadId":"'$thread'","itemId":"m-1","delta":"from Codex"}}'
+say '{"method":"item/agentMessage/delta","params":{"threadId":"other","itemId":"m-2","delta":"not ours"}}'
+say '{"method":"item/completed","params":{"threadId":"'$thread'","item":{"type":"agentMessage","id":"m-1","text":"Hello from Codex"}}}'
+say '{"method":"turn/completed","params":{"threadId":"'$thread'","turn":{"id":"u-1","status":"completed"}}}'
+cat > /dev/null

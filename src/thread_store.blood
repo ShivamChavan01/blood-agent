@@ -1,0 +1,287 @@
+/// Threads on disk. Each one is a folder:
+///
+///     threads/<id>/meta.json   what it is and where it stands, replaced as a whole
+///     threads/<id>/log.jsonl   everything said and done, only ever added to
+///     threads/<id>/index       git's index for this thread's snapshots
+///     threads/<id>/lock        held while a turn runs, so two can't run at once
+///
+/// Opening a thread reads two files, and saving a message writes one line.
+namespace blood_agent
+
+pub struct ThreadMeta {
+    /// Milliseconds since 1970, which also sorts threads by age.
+    pub id: str,
+    pub agent: AgentKind,
+    pub access: Access,
+    /// The folder the agent works in.
+    pub cwd: str,
+    /// Top of the thread's own git worktree, or empty when the folder isn't in a git repo.
+    pub worktree: str,
+    pub branch: str,
+    /// The agent's own session id. Empty before the first turn.
+    pub session: str,
+    /// Finished turns, rewinds included. Snapshot N is the state after turn N.
+    pub turns: u64,
+    pub title: str,
+}
+
+@derive(Eq, Show)
+pub enum LogEntry {
+    User { turn: u64, text: str },
+    Text { text: str },
+    Tool { name: str },
+    Denied { name: str },
+    /// Files went back to how they were after turn `to`.
+    Rewound { turn: u64, to: u64 },
+    End { ok: bool, text: str },
+}
+
+pub struct LogRead {
+    pub entries: Vec<LogEntry>,
+    /// Lines that could not be read, such as one cut short by a power loss.
+    pub bad_lines: u64,
+}
+
+/// Where everything is kept: `$XDG_STATE_HOME/blood-agent` or `~/.local/state/blood-agent`.
+pub fn state_root() -> str needs { std.sys.Env } fails { AppError } {
+    match std.sys.state_dir() {
+        .Some(dir) => "$dir/blood-agent",
+        .None => fail AppError { message: "Can't tell where your home folder is. Set HOME." },
+    }
+}
+
+/// Ids are typed by people and become paths, so only digits are allowed.
+pub fn valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 20 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn thread_dir(root: str, id: str) -> str { "$root/threads/$id" }
+
+/// Makes the folder for a new thread and returns its id.
+pub fn create_thread_dir(root: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/threads")?
+    let at: u64 = std.time.wall_ns().to_u64() / 1_000_000
+    loop {
+        let id = "$at"
+        let made = try {
+            // The log holds whole conversations, so only the owner may read it.
+            std.sys.Fs.create_dir_mode(thread_dir(root, id), 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .Exists) { fail std.sys.IoError { kind, path } }
+                false
+            },
+        }
+        if made { return id }
+        at += 1
+    }
+}
+
+/// Held until the returned file is closed. The system lets go of it if the app dies.
+pub fn lock_thread(root: str, id: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, AppError } {
+    let fd = try {
+        std.sys.Fs.open("${thread_dir(root, id)}/lock", .ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { fail no_such_thread(id) }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match move failed {
+        .Some(e) => {
+            std.sys.close_quiet(move fd)
+            if e.kind is .WouldBlock { fail AppError { message: "Thread $id is already running." } }
+            fail e
+        }
+        .None => (),
+    }
+    fd
+}
+
+pub fn save_meta(root: str, meta: ThreadMeta) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", meta.id)
+    w.field_str("agent", if meta.agent == AgentKind.Codex { "codex" } else { "claude" })
+    w.field_str("access", if meta.access == Access.ReadOnly { "read-only" } else { "edits" })
+    w.field_str("cwd", meta.cwd)
+    w.field_str("worktree", meta.worktree)
+    w.field_str("branch", meta.branch)
+    w.field_str("session", meta.session)
+    w.field_u64("turns", meta.turns)
+    w.field_str("title", meta.title)
+    w.end_object()
+    // Written beside the old file and swapped in, so a crash leaves one or the other.
+    std.sys.write_text("${thread_dir(root, meta.id)}/meta.json", w.finish())?
+}
+
+pub fn load_meta(root: str, id: str) -> ThreadMeta needs { std.sys.Fs } fails { std.sys.IoError, AppError } {
+    if !valid_id(id) { fail no_such_thread(id) }
+    let data = try {
+        std.sys.Fs.read("${thread_dir(root, id)}/meta.json")?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { fail no_such_thread(id) }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    try {
+        parse_meta(data.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail AppError { message: "The saved details of thread $id are damaged." },
+    }
+}
+
+priv fn parse_meta(data: [u8]) -> ThreadMeta fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    ThreadMeta {
+        id: root.field("id")?.as_str()?,
+        agent: if root.field("agent")?.as_str()? == "codex" { .Codex } else { .Claude },
+        // Anything unexpected falls to the stricter side.
+        access: if root.field("access")?.as_str()? == "edits" { .Edits } else { .ReadOnly },
+        cwd: root.field("cwd")?.as_str()?,
+        worktree: root.str_or("worktree", "")?,
+        branch: root.str_or("branch", "")?,
+        session: root.str_or("session", "")?,
+        turns: root.u64_or("turns", 0)?,
+        title: root.str_or("title", "")?,
+    }
+}
+
+/// Every thread, oldest first. Folders that hold no readable thread are left out.
+pub fn list_threads(root: str) -> Vec<ThreadMeta> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<ThreadMeta> = []
+    let entries = try {
+        std.sys.Fs.list("$root/threads")?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return found }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let ids: Vec<str> = []
+    for entry in entries {
+        if valid_id(entry.name) { ids.push(entry.name.clone()) }
+    }
+    ids.sort()
+    for id in ids {
+        // One unreadable thread must not hide the others.
+        let meta: Option<ThreadMeta> = try { .Some(load_meta(root, id)?) } catch {
+            std.sys.IoError { .. } => .None,
+            AppError { .. } => .None,
+        }
+        if move meta is .Some(m) { found.push(m) }
+    }
+    found
+}
+
+/// Adds entries to the end of the log in one write.
+pub fn append_log(root: str, id: str, entries: Vec<LogEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entries.len() == 0 { return }
+    let out = std.bytes.Bytes.new()
+    for entry in entries { encode_entry(entry, mut out) }
+    let fd = std.sys.Fs.open("${thread_dir(root, id)}/log.jsonl", .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, out.view_of())?
+}
+
+priv fn encode_entry(entry: LogEntry, mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match entry {
+        .User { turn, text } => {
+            // Starts on a fresh line, so a last line cut short by a crash can't swallow it.
+            out.push_byte('\n')
+            w.field_str("t", "user")
+            w.field_u64("turn", turn)
+            w.field_str("text", text)
+        }
+        .Text { text } => {
+            w.field_str("t", "text")
+            w.field_str("text", text)
+        }
+        .Tool { name } => {
+            w.field_str("t", "tool")
+            w.field_str("name", name)
+        }
+        .Denied { name } => {
+            w.field_str("t", "denied")
+            w.field_str("name", name)
+        }
+        .Rewound { turn, to } => {
+            out.push_byte('\n')
+            w.field_str("t", "rewound")
+            w.field_u64("turn", turn)
+            w.field_u64("to", to)
+        }
+        .End { ok, text } => {
+            w.field_str("t", "end")
+            w.field_bool("ok", ok)
+            w.field_str("text", text)
+        }
+    }
+    w.end_object()
+    out.push_bytes(w.view_of())
+    out.push_byte('\n')
+}
+
+pub fn read_log(root: str, id: str) -> LogRead needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = LogRead { entries: [], bad_lines: 0 }
+    let data = try {
+        std.sys.Fs.read("${thread_dir(root, id)}/log.jsonl")?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return log }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let bytes: [u8] = data.view_of()
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if end > at {
+            try {
+                if parse_entry(bytes[at..end])? is .Some(entry) { log.entries.push(entry) }
+            } catch {
+                std.json.Bad { .. } => { log.bad_lines += 1 },
+            }
+        }
+        at = end + 1
+    }
+    log
+}
+
+/// `None` for a kind that a newer version wrote.
+priv fn parse_entry(line: [u8]) -> Option<LogEntry> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let kind = root.field("t")?.as_str()?
+    if kind == "user" {
+        .Some(.User { turn: root.field("turn")?.as_u64()?, text: root.field("text")?.as_str()? })
+    } else if kind == "text" {
+        .Some(.Text { text: root.field("text")?.as_str()? })
+    } else if kind == "tool" {
+        .Some(.Tool { name: root.field("name")?.as_str()? })
+    } else if kind == "denied" {
+        .Some(.Denied { name: root.field("name")?.as_str()? })
+    } else if kind == "rewound" {
+        .Some(.Rewound { turn: root.field("turn")?.as_u64()?, to: root.field("to")?.as_u64()? })
+    } else if kind == "end" {
+        .Some(.End { ok: root.field("ok")?.as_bool()?, text: root.field("text")?.as_str()? })
+    } else {
+        .None
+    }
+}
+
+priv fn no_such_thread(id: str) -> AppError { AppError { message: "There's no thread $id." } }

@@ -1,0 +1,68 @@
+namespace blood_agent
+
+test "ids can't leave the threads folder" {
+    assert valid_id("1766822400000")
+    assert !valid_id("")
+    assert !valid_id("../1")
+    assert !valid_id("1/2")
+}
+
+test "a thread comes back after a restart, minus a line that was cut short" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp).clone()
+        assert list_threads(root)?.len() == 0
+
+        let id = create_thread_dir(root)?
+        let next = create_thread_dir(root)?
+        assert id != next
+
+        save_meta(root, ThreadMeta {
+            id: id.clone(), agent: .Codex, access: .ReadOnly, cwd: "/a b", worktree: "", branch: "",
+            session: "s \"1\"", turns: 2, title: "é",
+        })?
+        append_log(root, id, [LogEntry.User { turn: 1, text: "two\nlines" }, LogEntry.Tool { name: "Read" }])?
+        // What a power loss in the middle of a write leaves behind.
+        let fd = std.sys.Fs.open("${thread_dir(root, id)}/log.jsonl", .Append)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "{\"t\":\"text\",\"te")?
+        append_log(root, id, [LogEntry.User { turn: 2, text: "again" }, LogEntry.End { ok: true, text: "" }])?
+
+        let meta = load_meta(root, id)?
+        assert meta.session == "s \"1\""
+        assert meta.turns == 2
+        assert meta.agent == AgentKind.Codex
+        assert meta.access == Access.ReadOnly
+        let log = read_log(root, id)?
+        assert log.bad_lines == 1
+        assert log.entries == [
+            LogEntry.User { turn: 1, text: "two\nlines" },
+            LogEntry.Tool { name: "Read" },
+            LogEntry.User { turn: 2, text: "again" },
+            LogEntry.End { ok: true, text: "" },
+        ]
+        // The second folder has no details file yet, so it isn't a thread.
+        assert list_threads(root)?.len() == 1
+    }
+}
+
+test "only one turn can run in a thread" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp).clone()
+        let id = create_thread_dir(root)?
+        let held = lock_thread(root, id)?
+        defer std.sys.close_quiet(move held)
+        let refused = try {
+            let second = lock_thread(root, id)?
+            std.sys.close_quiet(move second)
+            false
+        } catch {
+            AppError { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert refused
+    }
+}

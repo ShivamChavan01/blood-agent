@@ -1,0 +1,9 @@
+/// The core of a coding-agent app: saved threads that run Claude Code or Codex, each in its own
+/// git worktree, with a snapshot after every turn.
+Package {
+    name: "blood-agent"
+    src: "src"
+    entry: "blood_agent.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}

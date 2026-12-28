@@ -1,0 +1,48 @@
+namespace blood_agent
+
+priv fn parse_one(line: str) -> AgentEvent fails { std.json.Bad } {
+    let events: Vec<AgentEvent> = []
+    parse_claude_line(line, mut events)?
+    assert events.len() == 1
+    events[0].clone()
+}
+
+priv fn count(line: str) -> u64 fails { std.json.Bad } {
+    let events: Vec<AgentEvent> = []
+    parse_claude_line(line, mut events)?
+    events.len()
+}
+
+test "text deltas carry escapes and accents" {
+    let got = parse_one("{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\\n\\u00e9\"}}}")?
+    assert got == AgentEvent.TextDelta { text: "a\né" }
+}
+
+test "thinking and unknown types show nothing" {
+    assert count("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"x\"}}}")? == 0
+    assert count("{\"type\":\"brand_new\"}")? == 0
+}
+
+test "subagent text stays out of the reply" {
+    assert count("{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}")? == 0
+}
+
+test "is_error wins over a success subtype" {
+    let got = parse_one("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\",\"session_id\":\"s\"}")?
+    assert got == AgentEvent.Finished { ok: false, session: "s", text: "Not logged in" }
+}
+
+test "a result with no text names why it stopped" {
+    let got = parse_one("{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"session_id\":\"s\"}")?
+    assert got == AgentEvent.Finished { ok: false, session: "s", text: "Claude Code stopped: error_max_turns" }
+}
+
+test "a broken line fails instead of trapping" {
+    let failed = try {
+        let _ = count("{\"type\":")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}

@@ -1,0 +1,36 @@
+namespace blood_agent
+
+priv fn show_all(mut t: Transcript, events: Vec<AgentEvent>) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for event in events { t.apply(event, mut out) }
+    out.to_str()?
+}
+
+test "streamed text shows once" {
+    let t = Transcript.new()
+    let shown = show_all(mut t, [
+        AgentEvent.TextDelta { text: "hi" },
+        AgentEvent.TextBlock { text: "hi" },
+        AgentEvent.Finished { ok: true, session: "s", text: "hi" },
+    ])?
+    assert shown == "hi\n"
+    assert t.session == "s"
+    assert t.unfinished == ""
+}
+
+test "text that never streamed still shows" {
+    let t = Transcript.new()
+    assert show_all(mut t, [AgentEvent.TextBlock { text: "hi" }])? == "hi\n"
+    let bare = Transcript.new()
+    assert show_all(mut bare, [AgentEvent.Finished { ok: true, session: "s", text: "only here" }])? == "only here\n"
+}
+
+test "an error shows even after some reply text, and the text is kept" {
+    let t = Transcript.new()
+    let shown = show_all(mut t, [
+        AgentEvent.TextDelta { text: "par" },
+        AgentEvent.Finished { ok: false, session: "s", text: "Rate limited" },
+    ])?
+    assert shown == "par\nRate limited\n"
+    assert t.unfinished == "par"
+}

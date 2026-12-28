@@ -1,0 +1,213 @@
+/// Ties the parts together: makes threads, runs turns in them, and moves their files back.
+namespace blood_agent
+
+/// Which program to start for an agent.
+pub struct Launch {
+    pub program: str,
+    pub program_args: Vec<str>,
+}
+
+pub struct TurnEnd {
+    pub ok: bool,
+    /// What went wrong around the agent, or empty.
+    pub problem: str,
+}
+
+/// Makes a thread for `dir`. In a git repo it gets its own worktree and branch.
+pub fn create_thread(
+    root: str,
+    agent: AgentKind,
+    access: Access,
+    dir: str,
+    prompt: str,
+) -> ThreadMeta needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, AppError } {
+    let folder = std.sys.Fs.resolve(dir)?
+    let place = find_repo(folder)?
+    let id = create_thread_dir(root)?
+    let meta = ThreadMeta {
+        id: id.clone(), agent, access,
+        cwd: folder, worktree: "", branch: "",
+        session: "", turns: 0, title: title_of(prompt),
+    }
+    if place is .Some(repo) {
+        meta.worktree = "$root/worktrees/$id"
+        meta.branch = "blood-agent/$id"
+        std.sys.Fs.make_dir_all("$root/worktrees")?
+        add_worktree(repo.top, meta.worktree, meta.branch)?
+        start_snapshots(meta.worktree, index_path(root, id), id)?
+        meta.cwd = if repo.prefix.len() == 0 { meta.worktree.clone() } else { "${meta.worktree}/${repo.prefix}" }
+        // A folder with nothing committed in it isn't in the new worktree yet.
+        std.sys.Fs.make_dir_all(meta.cwd)?
+    }
+    save_meta(root, meta)?
+    meta
+}
+
+/// Runs one turn: shows the reply as it comes, logs it, then snapshots the files.
+pub fn run_turn(
+    root: str,
+    id: str,
+    launch: Launch,
+    prompt: str,
+) -> TurnEnd needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, AppError } {
+    let lock = lock_thread(root, id)?
+    defer std.sys.close_quiet(move lock)
+    // Read after locking, so another turn can't have just changed it.
+    let meta = load_meta(root, id)?
+    let turn = meta.turns + 1
+    append_log(root, id, [LogEntry.User { turn, text: prompt.clone() }])?
+    let run = AgentRun {
+        agent: meta.agent,
+        program: launch.program.clone(),
+        program_args: launch.program_args.clone(),
+        cwd: meta.cwd.clone(),
+        resume: if meta.session.len() > 0 { .Some(meta.session.clone()) } else { .None },
+        access: meta.access,
+    }
+    let screen = Transcript.new()
+    let agent = AgentProcess.start(run, prompt)?
+    let failed: Option<std.sys.IoError> = try {
+        follow(mut agent, mut screen, root, mut meta)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let problem = ""
+    match move failed {
+        .Some(e) => {
+            AgentProcess.abort(move agent)
+            problem = "Lost touch with the agent: ${e.kind.message()}"
+        }
+        .None => {
+            problem = try {
+                explain(AgentProcess.finish(move agent)?, screen.ok)
+            } catch {
+                std.sys.IoError { kind, .. } => "Lost touch with the agent: ${kind.message()}",
+            }
+        }
+    }
+    let ok = problem.len() == 0 && screen.ok is .Some(true)
+    // Whatever happened, keep the text already shown and the files as they are now.
+    let rest: Vec<LogEntry> = []
+    if screen.unfinished.len() > 0 { rest.push(.Text { text: screen.unfinished.clone() }) }
+    if screen.ok is .None { rest.push(.End { ok: false, text: problem.clone() }) }
+    append_log(root, id, rest)?
+    if meta.worktree.len() > 0 { snapshot(meta.worktree, index_path(root, id), turn_ref(id, turn))? }
+    meta.turns = turn
+    save_meta(root, meta)?
+    TurnEnd { ok, problem }
+}
+
+/// Shows and logs events until the turn is over.
+priv fn follow(
+    mut agent: AgentProcess,
+    mut screen: Transcript,
+    root: str,
+    mut meta: ThreadMeta,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let shown = std.bytes.Bytes.new()
+    let output_open = true
+    loop {
+        let events: Vec<AgentEvent> = []
+        let more = agent.read_events(mut events)?
+        shown.clear()
+        let entries: Vec<LogEntry> = []
+        for event in events {
+            screen.apply(event, mut shown)
+            if log_entry(event) is .Some(entry) { entries.push(entry) }
+        }
+        // Screen first, disk after: the reply should never wait for the log.
+        if output_open && shown.len() > 0 { output_open = show(shown.view_of()) }
+        append_log(root, meta.id, entries)?
+        if screen.session.len() > 0 && screen.session != meta.session {
+            // Saved right away, so the thread can go on even if the app dies mid-turn.
+            meta.session = screen.session.clone()
+            save_meta(root, meta)?
+        }
+        if !more { return }
+    }
+}
+
+/// False once nobody reads our output any more. The turn carries on and is still saved.
+priv fn show(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Text is logged once, when its block is finished, not piece by piece.
+priv fn log_entry(event: AgentEvent) -> Option<LogEntry> {
+    match event {
+        .TextBlock { text } => .Some(.Text { text: text.clone() }),
+        .ToolStarted { name, .. } => .Some(.Tool { name: name.clone() }),
+        .ToolDenied { name } => .Some(.Denied { name: name.clone() }),
+        .Finished { ok, text, .. } => .Some(.End { ok, text: text.clone() }),
+        _ => .None,
+    }
+}
+
+/// What went wrong around the agent, or an empty string. An error the agent itself reported has
+/// already been shown.
+priv fn explain(report: RunReport, ok: Option<bool>) -> str {
+    let why = report.stderr.trim()
+    if ok is .None {
+        if why.len() > 0 { return "The agent stopped early: $why" }
+        return "The agent stopped before it finished."
+    }
+    if report.end is .Closed || report.end is .Exited { code: 0 } { return "" }
+    // Claude Code exits non-zero after an error it has already told us about.
+    if ok is .Some(false) { return "" }
+    if why.len() > 0 { "The agent ended badly: $why" } else { "The agent ended badly." }
+}
+
+/// Puts the thread's files back to how they were after turn `to`. This counts as a turn, so it
+/// can itself be undone. Only files move back: the agent still remembers the conversation.
+pub fn rewind_thread(root: str, id: str, to: u64) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, AppError } {
+    let lock = lock_thread(root, id)?
+    defer std.sys.close_quiet(move lock)
+    let meta = load_meta(root, id)?
+    need_snapshot(meta, to)?
+    let turn = meta.turns + 1
+    let index = index_path(root, id)
+    snapshot(meta.worktree, index, undo_ref(id, turn))?
+    restore(meta.worktree, index, turn_ref(id, to))?
+    copy_ref(meta.worktree, turn_ref(id, to), turn_ref(id, turn))?
+    append_log(root, id, [LogEntry.Rewound { turn, to }])?
+    meta.turns = turn
+    save_meta(root, meta)?
+    turn
+}
+
+/// What one turn changed, or everything since the start when `turn` is `None`.
+pub fn diff_thread(root: str, id: str, turn: Option<u64>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, AppError } {
+    let meta = load_meta(root, id)?
+    let last: u64 = match turn {
+        .Some(n) => n,
+        .None => meta.turns,
+    }
+    need_snapshot(meta, last)?
+    let first: u64 = if turn is .None || last == 0 { 0 } else { last - 1 }
+    diff_refs(meta.worktree, turn_ref(id, first), turn_ref(id, last))?
+}
+
+priv fn need_snapshot(meta: ThreadMeta, turn: u64) fails { AppError } {
+    if meta.worktree.len() == 0 {
+        fail AppError { message: "This thread's folder isn't in a git repo, so it has no snapshots." }
+    }
+    if turn > meta.turns { fail AppError { message: "There's no turn $turn yet. The last one is ${meta.turns}." } }
+}
+
+priv fn index_path(root: str, id: str) -> str { "${thread_dir(root, id)}/index" }
+
+/// The first line of the prompt, cut to a length that fits a list.
+priv fn title_of(prompt: str) -> str {
+    let lines = std.text.lines(prompt.trim())
+    if lines.len() == 0 { return "" }
+    let first = lines[0].clone()
+    if first.len() <= 60 { return first }
+    let cut = first[0..std.text.floor_char_boundary(first, 60)].clone()
+    "$cut..."
+}

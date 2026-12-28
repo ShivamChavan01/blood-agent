@@ -1,0 +1,223 @@
+/// One turn with `codex app-server`: JSON objects, one per line, in both directions.
+/// Pure: `handle` takes a line and queues the answer in `out` for someone else to write.
+namespace blood_agent
+
+/// What the agent may do without asking. There is no "everything" mode on purpose.
+@derive(Eq, Show, Copy)
+pub enum Access { ReadOnly, Edits }
+
+@derive(Eq, Show, Copy)
+priv enum CodexPhase { Greeting, OpeningThread, Running, Done }
+
+priv const GREETING_ID: u64 = 1
+priv const THREAD_ID: u64 = 2
+priv const TURN_ID: u64 = 3
+
+pub struct CodexSession {
+    priv prompt: str,
+    /// Codex thread to continue, or `None` for a new one.
+    priv resume: Option<str>,
+    priv cwd: str,
+    priv access: Access,
+    priv thread: str,
+    priv phase: CodexPhase,
+    /// The last error Codex mentioned before the turn ended.
+    priv last_error: str,
+    /// Bytes waiting to go to Codex. The writer clears it.
+    pub out: std.bytes.Bytes,
+}
+
+/// A session with its first message already queued.
+pub fn CodexSession.new(prompt: str, resume: Option<str>, cwd: str, access: Access) -> CodexSession {
+    let s = CodexSession {
+        prompt: prompt.clone(),
+        resume: resume.clone(),
+        cwd: cwd.clone(),
+        access,
+        thread: "",
+        phase: .Greeting,
+        last_error: "",
+        out: std.bytes.Bytes.new(),
+    }
+    let w = request_start(GREETING_ID, "initialize")
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", "blood-agent")
+    w.field_str("title", "blood-agent")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("experimentalApi", true)
+    w.end_object()
+    s.queue_request(move w)
+    s
+}
+
+pub fn CodexSession.is_done(s: CodexSession) -> bool { s.phase == CodexPhase.Done }
+
+/// Takes one line from Codex. A message can be an answer, a question to us, or news.
+pub fn CodexSession.handle(mut s: CodexSession, line: [u8], mut events: Vec<AgentEvent>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let method = root.str_or("method", "")?
+    let id = root.opt_field("id")?
+    if method.len() == 0 {
+        s.on_answer(root, mut events)?
+    } else if id is .Some(question) {
+        s.refuse(question.raw()?, method, mut events)
+    } else if root.opt_field("params")? is .Some(params) {
+        s.on_news(method, params, mut events)?
+    }
+}
+
+/// Before the turn starts, every step needs the last answer, so an unreadable one would leave us
+/// waiting forever. Later on a line can be skipped.
+pub fn CodexSession.on_bad_line(mut s: CodexSession, mut events: Vec<AgentEvent>) {
+    if s.phase == CodexPhase.Greeting || s.phase == CodexPhase.OpeningThread {
+        s.stop("Codex answered in a way I can't read. It may be too new for this app.", mut events)
+    }
+}
+
+priv fn CodexSession.on_answer(mut s: CodexSession, root: std.json.Cursor, mut events: Vec<AgentEvent>) fails { std.json.Bad } {
+    if root.opt_field("error")? is .Some(err) {
+        s.stop(err.str_or("message", "Codex refused the request")?, mut events)
+        return
+    }
+    let id = root.u64_or("id", 0)?
+    if id == GREETING_ID && s.phase == CodexPhase.Greeting {
+        s.phase = .OpeningThread
+        s.out.push_str("{\"method\":\"initialized\"}\n")
+        s.open_thread()
+    } else if id == THREAD_ID && s.phase == CodexPhase.OpeningThread {
+        let result = root.field("result")?
+        s.thread = result.field("thread")?.field("id")?.as_str()?
+        s.phase = .Running
+        events.push(.Started { session: s.thread.clone(), model: result.str_or("model", "")? })
+        s.start_turn()
+    }
+}
+
+priv fn CodexSession.open_thread(mut s: CodexSession) {
+    let method = if s.resume is .Some(_) { "thread/resume" } else { "thread/start" }
+    let w = request_start(THREAD_ID, method)
+    if s.resume is .Some(thread) {
+        w.field_str("threadId", thread)
+        w.field_bool("excludeTurns", true)
+    }
+    w.field_str("cwd", s.cwd)
+    // Nobody can answer a prompt yet, so Codex must stay inside its sandbox instead of asking.
+    w.field_str("approvalPolicy", "never")
+    w.field_str("sandbox", if s.access == Access.ReadOnly { "read-only" } else { "workspace-write" })
+    s.queue_request(move w)
+}
+
+priv fn CodexSession.start_turn(mut s: CodexSession) {
+    let w = request_start(TURN_ID, "turn/start")
+    w.field_str("threadId", s.thread)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", s.prompt)
+    w.end_object()
+    w.end_array()
+    s.queue_request(move w)
+}
+
+/// Answers a question from Codex. Approvals are declined; anything else is unsupported.
+/// Every question must get an answer, or the turn waits forever.
+priv fn CodexSession.refuse(mut s: CodexSession, id: [u8], method: str, mut events: Vec<AgentEvent>) {
+    s.out.push_str("{\"id\":")
+    s.out.push_bytes(id)
+    let what = if method == "item/commandExecution/requestApproval" {
+        "a command"
+    } else if method == "item/fileChange/requestApproval" {
+        "a file edit"
+    } else {
+        ""
+    }
+    if what.len() > 0 {
+        s.out.push_str(",\"result\":{\"decision\":\"decline\"}}\n")
+        events.push(.ToolDenied { name: what })
+    } else {
+        s.out.push_str(",\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}\n")
+    }
+}
+
+priv fn CodexSession.on_news(mut s: CodexSession, method: str, params: std.json.Cursor, mut events: Vec<AgentEvent>) fails { std.json.Bad } {
+    // Subagents report on their own threads.
+    if params.opt_str("threadId")? is .Some(thread) {
+        if thread != s.thread { return }
+    }
+    if method == "item/agentMessage/delta" {
+        events.push(.TextDelta { text: params.str_or("delta", "")? })
+    } else if method == "item/started" {
+        let item = params.field("item")?
+        let name = tool_name(item)?
+        if name.len() > 0 { events.push(.ToolStarted { id: item.str_or("id", "")?, name }) }
+    } else if method == "item/completed" {
+        let item = params.field("item")?
+        if item.str_or("type", "")? == "agentMessage" { events.push(.TextBlock { text: item.str_or("text", "")? }) }
+    } else if method == "error" {
+        let reason = params.field("error")?.str_or("message", "unknown")?
+        if params.bool_or("willRetry", false)? {
+            events.push(.Retrying { attempt: 0, max: 0, reason })
+        } else {
+            s.last_error = reason
+        }
+    } else if method == "turn/completed" {
+        s.on_turn_end(params.field("turn")?, mut events)?
+    }
+}
+
+priv fn CodexSession.on_turn_end(mut s: CodexSession, turn: std.json.Cursor, mut events: Vec<AgentEvent>) fails { std.json.Bad } {
+    let status = turn.str_or("status", "")?
+    if status == "completed" {
+        s.phase = .Done
+        events.push(.Finished { ok: true, session: s.thread.clone(), text: "" })
+        return
+    }
+    let reason = s.last_error.clone()
+    if turn.opt_field("error")? is .Some(err) { reason = err.str_or("message", reason)? }
+    if reason.len() == 0 { reason = "Codex stopped: $status" }
+    s.stop(reason, mut events)
+}
+
+priv fn CodexSession.stop(mut s: CodexSession, reason: str, mut events: Vec<AgentEvent>) {
+    s.phase = .Done
+    events.push(.Finished { ok: false, session: s.thread.clone(), text: reason.clone() })
+}
+
+/// The name shown for an item, or an empty string when it isn't a tool.
+priv fn tool_name(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = item.str_or("type", "")?
+    if kind == "commandExecution" {
+        "a command"
+    } else if kind == "fileChange" {
+        "a file edit"
+    } else if kind == "webSearch" {
+        "web search"
+    } else if kind == "mcpToolCall" {
+        item.str_or("tool", "a tool")?
+    } else {
+        ""
+    }
+}
+
+/// `{"id":ID,"method":"METHOD","params":{` with both objects left open for `queue_request`.
+priv fn request_start(id: u64, method: str) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", method)
+    w.key("params")
+    w.begin_object()
+    w
+}
+
+priv fn CodexSession.queue_request(mut s: CodexSession, move w: std.json.Writer) {
+    w.end_object()
+    w.end_object()
+    s.out.push_bytes(w.view_of())
+    s.out.push_byte('\n')
+}

@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","session_id":"s-1","model":"claude-test","tools":["Read"],"cwd":"/tmp"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}},"parent_tool_use_id":null,"session_id":"s-1"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}},"parent_tool_use_id":null,"session_id":"s-1"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"wörld \"ok\"\n"}},"parent_tool_use_id":null,"session_id":"s-1"}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Hello wörld \"ok\"\n"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a"}}]},"parent_tool_use_id":null,"session_id":"s-1"}
+{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"nested"}]},"parent_tool_use_id":"t1","session_id":"s-1"}
+{"type":"something_new","session_id":"s-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Hello wörld \"ok\"\n","session_id":"s-1"}

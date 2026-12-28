@@ -1,0 +1,24 @@
+/// The one list of events both agents are turned into. Everything after this point (screen, log,
+/// a later window) knows only these.
+namespace blood_agent
+
+@derive(Eq, Show)
+pub enum AgentEvent {
+    /// The agent accepted the turn. `session` is what resuming takes.
+    Started { session: str, model: str },
+    /// Reply text, as it is generated.
+    TextDelta { text: str },
+    /// A finished block of reply text. Repeats what the deltas already carried.
+    TextBlock { text: str },
+    ToolStarted { id: str, name: str },
+    /// The agent wanted something that needs approval, and was refused.
+    ToolDenied { name: str },
+    /// `max` is 0 when the agent doesn't say how many times it will try.
+    Retrying { attempt: u64, max: u64, reason: str },
+    /// The end of a turn. `text` is the final answer, or the error when `ok` is false.
+    Finished { ok: bool, session: str, text: str },
+}
+
+/// A failure with a message meant for the person using the app.
+@derive(Eq, Show)
+pub struct AppError { pub message: str }

@@ -1,0 +1,9 @@
+/blood-agent
+/report.txt
+/.blood/
+/CLAUDE.md
+/cloud.sh
+/docs/chat.md
+.env
+.env.*
+__pycache__/

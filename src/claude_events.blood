@@ -1,0 +1,71 @@
+/// Turns Claude Code's `--output-format stream-json` lines into `AgentEvent`s.
+/// Pure: no process, no terminal. Unknown message types are skipped, since Claude Code adds
+/// new ones between releases.
+namespace blood_agent
+
+/// Parses one line of output onto `out`. A line can hold several events, or none.
+pub fn parse_claude_line(line: [u8], mut out: Vec<AgentEvent>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    // Subagent messages belong to a nested run, not to this reply.
+    if root.opt_str("parent_tool_use_id")? is .Some(_) { return }
+    let kind = root.str_or("type", "")?
+    if kind == "system" {
+        parse_system(root, mut out)?
+    } else if kind == "stream_event" {
+        parse_stream_event(root.field("event")?, mut out)?
+    } else if kind == "assistant" {
+        parse_assistant(root.field("message")?, mut out)?
+    } else if kind == "result" {
+        parse_result(root, mut out)?
+    }
+}
+
+priv fn parse_system(root: std.json.Cursor, mut out: Vec<AgentEvent>) fails { std.json.Bad } {
+    let subtype = root.str_or("subtype", "")?
+    if subtype == "init" {
+        out.push(.Started {
+            session: root.str_or("session_id", "")?,
+            model: root.str_or("model", "")?,
+        })
+    } else if subtype == "api_retry" {
+        out.push(.Retrying {
+            attempt: root.u64_or("attempt", 0)?,
+            max: root.u64_or("max_retries", 0)?,
+            reason: root.str_or("error", "unknown")?,
+        })
+    } else if subtype == "permission_denied" {
+        out.push(.ToolDenied { name: root.str_or("tool_name", "a tool")? })
+    }
+}
+
+priv fn parse_stream_event(event: std.json.Cursor, mut out: Vec<AgentEvent>) fails { std.json.Bad } {
+    if event.str_or("type", "")? != "content_block_delta" { return }
+    let delta = event.field("delta")?
+    if delta.str_or("type", "")? == "text_delta" {
+        out.push(.TextDelta { text: delta.str_or("text", "")? })
+    }
+}
+
+priv fn parse_assistant(message: std.json.Cursor, mut out: Vec<AgentEvent>) fails { std.json.Bad } {
+    if message.opt_field("content")? is .Some(content) {
+        if !(content.kind()? is .Array) { return }
+        let blocks = content
+        while blocks.next_elem()? is .Some(block) {
+            let kind = block.str_or("type", "")?
+            if kind == "text" {
+                out.push(.TextBlock { text: block.str_or("text", "")? })
+            } else if kind == "tool_use" {
+                out.push(.ToolStarted { id: block.str_or("id", "")?, name: block.str_or("name", "")? })
+            }
+        }
+    }
+}
+
+/// `is_error` decides, not `subtype`: a failed sign-in ends with `subtype: "success"`.
+priv fn parse_result(root: std.json.Cursor, mut out: Vec<AgentEvent>) fails { std.json.Bad } {
+    let subtype = root.str_or("subtype", "")?
+    let ok = !root.bool_or("is_error", false)? && subtype == "success"
+    let text = root.str_or("result", "")?
+    if !ok && text.len() == 0 { text = "Claude Code stopped: $subtype" }
+    out.push(.Finished { ok, session: root.str_or("session_id", "")?, text })
+}

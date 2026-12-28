@@ -1,0 +1,46 @@
+/// Decides what to show for each event, so that text shown live is not shown twice.
+namespace blood_agent
+
+pub struct Transcript {
+    /// Reply text shown but not yet confirmed by a finished block.
+    pub unfinished: str,
+    /// Any reply text was shown in this turn.
+    priv shown: bool,
+    pub session: str,
+    /// `None` until the agent reports how the turn ended.
+    pub ok: Option<bool>,
+}
+
+pub fn Transcript.new() -> Transcript {
+    Transcript { unfinished: "", shown: false, session: "", ok: .None }
+}
+
+/// Adds the text to show for `event` to `out`.
+pub fn Transcript.apply(mut t: Transcript, event: AgentEvent, mut out: std.bytes.Bytes) {
+    match event {
+        .Started { session, .. } => { t.session = session.clone() }
+        .TextDelta { text } => {
+            t.unfinished.push(text)
+            t.shown = true
+            out.push_str(text)
+        }
+        .TextBlock { text } => {
+            if t.unfinished.len() == 0 { out.push_str(text) }
+            t.unfinished = ""
+            t.shown = true
+            out.push_byte('\n')
+        }
+        .ToolStarted { name, .. } => out.push_str("[using $name]\n"),
+        .ToolDenied { name } => out.push_str("[$name needs your approval, so it was skipped]\n"),
+        .Retrying { attempt, max, reason } => {
+            if max == 0 { out.push_str("[retrying: $reason]\n") } else { out.push_str("[retry $attempt of $max: $reason]\n") }
+        }
+        .Finished { ok, session, text } => {
+            t.ok = .Some(ok)
+            if session.len() > 0 { t.session = session.clone() }
+            if t.unfinished.len() > 0 { out.push_byte('\n') }
+            // A successful result repeats the reply, so show it only when nothing else was shown.
+            if text.len() > 0 && !(ok && t.shown) { out.push_str("$text\n") }
+        }
+    }
+}

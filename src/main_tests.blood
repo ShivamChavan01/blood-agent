@@ -1,0 +1,29 @@
+namespace blood_agent
+
+test "commands are read, and a prompt can start with dashes" {
+    let .Some(made) = parse_options(["new", "--agent", "codex", "--read-only", "--dir", "/x", "--", "--fix it"]) else { assert false; return }
+    assert made.action is .New { agent: .Codex, access: .ReadOnly, .. }
+    if made.action is .New { dir, prompt, .. } {
+        assert dir == "/x"
+        assert prompt == "--fix it"
+    }
+    let .Some(one) = parse_options(["diff", "12", "3"]) else { assert false; return }
+    assert one.action is .Diff { turn: .Some(3), .. }
+}
+
+test "words that don't fit are refused" {
+    let wrong: Vec<Vec<str>> = [[], ["new"], ["new", "a", "b"], ["new", "--agent", "other", "a"], ["send", "1"], ["rewind", "1", "x"], ["list", "x"], ["new", "--dir"]]
+    for args in wrong { assert parse_options(args) is .None }
+}
+
+test "a saved thread reads like it did live" {
+    let out = std.bytes.Bytes.new()
+    render_log([
+        LogEntry.User { turn: 1, text: "hi" },
+        LogEntry.Tool { name: "Read" },
+        LogEntry.Text { text: "Hello" },
+        LogEntry.End { ok: true, text: "Hello" },
+        LogEntry.Rewound { turn: 2, to: 0 },
+    ], mut out)
+    assert out.to_str()? == "\n> hi\n\n[using Read]\nHello\n\n[files put back to turn 0]\n"
+}

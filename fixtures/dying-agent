@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for `claude` that stops in the middle of a reply.
+cat > /dev/null
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half a rep"}},"session_id":"s-2"}'
+echo "out of luck" >&2
+exit 3

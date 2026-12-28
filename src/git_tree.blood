@@ -1,0 +1,108 @@
+/// A git worktree per thread, and a snapshot of it after every turn.
+///
+/// Snapshots are plain git trees behind hidden refs (`refs/blood-agent/<id>/turn/<n>`). They use
+/// an index file of our own that is kept between turns, so git only rereads files that changed.
+/// The user's branch, index and stash are never touched.
+namespace blood_agent
+
+/// Where a folder sits inside its repo.
+pub struct RepoPlace {
+    pub top: str,
+    /// Path of the folder below `top`, with a trailing slash, or empty at the top.
+    pub prefix: str,
+}
+
+/// `None` when `dir` isn't in a git repo.
+pub fn find_repo(dir: str) -> Option<RepoPlace> needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let out = std.sys.run_bytes(git_command(dir, "", ["rev-parse", "--show-toplevel", "--show-prefix"]), 0)?
+    if out.status is .Code(0) {
+        let text = std.sys.decode_utf8_lossy(out.stdout)
+        let lines = std.text.lines(text)
+        return .Some(RepoPlace {
+            top: if lines.len() > 0 { lines[0].clone() } else { "" },
+            prefix: if lines.len() > 1 { lines[1].clone() } else { "" },
+        })
+    }
+    let why = std.sys.decode_utf8_lossy(out.stderr)
+    // Any other refusal must stop us: carrying on would let the agent edit the real folder.
+    if why.contains("not a git repository") { return .None }
+    fail git_failure("look at $dir", out.status, why)
+}
+
+/// Checks out the last commit of `repo` into the new folder `at`, on a new branch. Changes that
+/// aren't committed yet stay behind in the user's folder.
+pub fn add_worktree(repo: str, at: str, branch: str) needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    // Zero workers means one per core, which nearly halves the time on a big repo.
+    let _ = git(repo, "", ["-c", "checkout.workers=0", "worktree", "add", "-q", "-b", branch.clone(), "--", at.clone(), "HEAD"], "make a worktree")?
+}
+
+/// Starts this thread's own index from the worktree's, and marks the last commit as turn 0.
+pub fn start_snapshots(worktree: str, index: str, id: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, AppError } {
+    let found = git(worktree, "", ["rev-parse", "--path-format=absolute", "--git-path", "index"], "find the index")?
+    let _ = std.sys.Fs.copy_file(found.trim(), index)?
+    let _ = git(worktree, "", ["update-ref", turn_ref(id, 0), "HEAD^{tree}"], "save the first snapshot")?
+}
+
+/// Saves every file git doesn't ignore as `ref_name`.
+pub fn snapshot(worktree: str, index: str, ref_name: str) needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let _ = git(worktree, index, ["add", "-A", "--", ":/"], "read the changed files")?
+    let tree = git(worktree, index, ["write-tree"], "save a snapshot")?
+    let _ = git(worktree, "", ["update-ref", ref_name.clone(), tree.trim()], "save a snapshot")?
+}
+
+/// Puts the files back to how `ref_name` has them. New files since then are removed; ignored
+/// files are left alone. Take a snapshot first, since this overwrites what is there.
+pub fn restore(worktree: str, index: str, ref_name: str) needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let _ = git(worktree, index, ["read-tree", "--reset", "-u", ref_name.clone()], "put the files back")?
+}
+
+/// Makes `ref_name` point at the same tree as `from`.
+pub fn copy_ref(worktree: str, from: str, ref_name: str) needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let _ = git(worktree, "", ["update-ref", ref_name.clone(), "$from^{tree}"], "save a snapshot")?
+}
+
+/// The patch between two snapshots, as git prints it. It can hold any bytes, not only text.
+pub fn diff_refs(worktree: str, from: str, to: str) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let out = std.sys.run_bytes(git_command(worktree, "", [
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch", from.clone(), to.clone(), "--",
+    ]), 0)?
+    if !(out.status is .Code(0)) {
+        fail git_failure("compare the snapshots", out.status, std.sys.decode_utf8_lossy(out.stderr))
+    }
+    out.stdout
+}
+
+pub fn turn_ref(id: str, turn: u64) -> str { "refs/blood-agent/$id/turn/$turn" }
+
+/// What the files were just before the rewind that made turn `turn`.
+pub fn undo_ref(id: str, turn: u64) -> str { "refs/blood-agent/$id/undo/$turn" }
+
+/// Runs git and returns what it printed. `what` completes "Git couldn't ...".
+priv fn git(dir: str, index: str, args: [str], what: str) -> str needs { std.sys.Process } fails { std.sys.IoError, AppError } {
+    let out = std.sys.run_bytes(git_command(dir, index, args), 0)?
+    if !(out.status is .Code(0)) { fail git_failure(what, out.status, std.sys.decode_utf8_lossy(out.stderr)) }
+    std.sys.decode_utf8_lossy(out.stdout)
+}
+
+/// `index` is the index file to use, or empty for the worktree's own.
+priv fn git_command(dir: str, index: str, args: [str]) -> std.sys.Command {
+    // `env` drops variables that would point git at another repo, such as inside a git hook.
+    let cmd = std.sys.command("env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"] {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, name)
+    }
+    std.sys.arg(mut cmd, "LC_ALL=C")
+    std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
+    if index.len() > 0 { std.sys.arg(mut cmd, "GIT_INDEX_FILE=$index") }
+    // The repo's hooks are for the user's own commits and checkouts, not for ours.
+    for word in ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false"] { std.sys.arg(mut cmd, word) }
+    for word in args { std.sys.arg(mut cmd, word) }
+    std.sys.in_dir(mut cmd, dir)
+    cmd
+}
+
+priv fn git_failure(what: str, status: std.sys.Exit, why: str) -> AppError {
+    if status is .Code(127) { return AppError { message: "Git isn't installed, and threads need it." } }
+    AppError { message: "Git couldn't $what. ${why.trim()}" }
+}

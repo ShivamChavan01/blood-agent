@@ -1,0 +1,21 @@
+namespace blood_agent
+
+test "any chunk size gives the same lines, even mid character" {
+    let source = "{\"a\":\"é\"}\n\nsecond\r\nlast"
+    let data = std.bytes.of_str(source)
+    let bytes: [u8] = data.view_of()
+    for size in 1u64..=bytes.len {
+        let lines = LineBuffer.new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < bytes.len {
+            let end = if at + size < bytes.len { at + size } else { bytes.len }
+            lines.bytes.push_bytes(bytes[at..end])
+            while lines.next_line() is .Some(span) { got.push(std.bytes.to_str(lines.line(span))?) }
+            lines.compact()
+            at = end
+        }
+        if lines.finish() is .Some(span) { got.push(std.bytes.to_str(lines.line(span))?) }
+        assert got == ["{\"a\":\"é\"}", "second", "last"]
+    }
+}
