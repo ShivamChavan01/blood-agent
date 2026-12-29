@@ -1,0 +1,72 @@
+/// How a tool call shows on screen, as T3 Code's Claude adapter classifies it.
+namespace chat
+
+struct ToolKind {
+    item: str,
+    request: str,
+}
+
+fn tool_kind(name: str) -> ToolKind {
+    let (item, request) = if name == "Bash" || name == "PowerShell" {
+        ("command_execution", "command")
+    } else if name == "Edit" || name == "MultiEdit" || name == "NotebookEdit" || name == "Write" {
+        ("file_change", "file-change")
+    } else if name == "WebFetch" || name == "WebSearch" {
+        ("web_search", "command")
+    } else if name == "Read" || name == "Glob" || name == "Grep" || name == "LS" {
+        ("dynamic_tool", "file-read")
+    } else {
+        ("dynamic_tool", "command")
+    }
+    ToolKind { item: item.clone(), request: request.clone() }
+}
+
+/// The first of `keys` that `input` holds as text.
+fn input_field(input: str, keys: [str]) -> Option<str> {
+    for key in keys {
+        let found = (try {
+            let bytes = std.bytes.of_str(input)
+            std.json.Cursor.new(bytes.view_of()).opt_str(key)?
+        }).ok().unwrap_or(.None)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// What an approval card asks about: the command or the file, else the raw input.
+fn tool_prompt(name: str, input: str) -> str {
+    let what = input_field(input, ["command", "file_path", "path", "url", "query"]) ?? "${name}: ${clip(input, 500)}"
+    // Codex says why it asks, such as a second time to run without its sandbox.
+    let why = input_field(input, ["reason"]) ?? ""
+    if why.is_empty() { what } else { "${why}\n\n${what}" }
+}
+
+/// Fill the fields an item of this tool's kind carries before it has a result.
+fn describe_tool(mut item: Item, name: str, input: str) {
+    if item.kind == "command_execution" {
+        item.input = quote(input_field(input, ["command"]) ?? name)
+        item.description = input_field(input, ["description"])
+    } else if item.kind == "file_change" {
+        item.file_name = .Some(input_field(input, ["file_path", "path", "notebook_path"]) ?? name.clone())
+        item.operation = .Some(if name == "Write" { "create" } else { "edit" })
+        item.old_str = input_field(input, ["old_string"]).map { move s => clip(s, MAX_INLINE) }
+        item.new_str = input_field(input, ["new_string", "content"]).map { move s => clip(s, MAX_INLINE) }
+    } else if item.kind == "web_search" {
+        if input_field(input, ["query"]) is .Some(q) {
+            item.patterns = "[${quote(q)}]"
+        }
+    } else {
+        item.tool_name = .Some(name.clone())
+        item.input = if is_json(input) { input.clone() } else { quote(input) }
+    }
+}
+
+/// Whether `s` is exactly one JSON value.
+fn is_json(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        c.skip_value()?
+        c.at_end()
+    }).ok().unwrap_or(false)
+}

@@ -1,0 +1,7 @@
+/// Threads, turns and messages: what a command changes, how it is saved, and the JSON the screen gets.
+Package {
+    name: "chat"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio, .Env]
+    deps: [Dep { name: "shape", caps: [] }, Dep { name: "attach", caps: [.Clock, .Fs, .Random] }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

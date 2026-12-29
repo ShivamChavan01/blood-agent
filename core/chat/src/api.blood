@@ -1,0 +1,84 @@
+/// What a caller of `chat` receives: replies, work to carry out and messages to forward.
+namespace chat
+
+/// Work only the caller can do. Carry out a reply's effects in order. A turn's effects go to the
+/// agent fleet of its `driver`; `Stop`, `Answer` and `Steer` go to the fleet of the thread's
+/// last `StartTurn`.
+pub enum Effect {
+    /// Run one turn of `thread` in `cwd`. `resume_session` is empty for a new conversation. It may be
+    /// `session@point`, and `fork:session@point` leaves that session alone and goes on in a copy of it.
+    StartTurn {
+        thread: str,
+        run: str,
+        prompt: str,
+        /// JSON array of the message's attachments, as the screen sent them.
+        attachments: str,
+        cwd: str,
+        model: str,
+        runtime_mode: str,
+        interaction_mode: str,
+        resume_session: str,
+        /// The model selection's `instanceId`.
+        driver: str,
+        /// The model selection's `options` array as JSON, `[]` when it has none.
+        options: str,
+    },
+    Stop { thread: str },
+    /// `for_session`: the user allowed this kind of call for the rest of the session, so call
+    /// `allow_for_session` in place of `answer`.
+    Answer { thread: str, request: str, allow: bool, message: str, for_session: bool },
+    /// Send `prompt` and `attachments` into the running turn. A turn still held back must be given
+    /// to the agent first. The agent reports what became of it under `message`.
+    Steer { thread: str, message: str, prompt: str, attachments: str },
+    /// Save the working tree as snapshot `ordinal`, then call `captured`. It is the tree before
+    /// the turn that follows, or after the one that ended, so it has to be taken before any
+    /// following `StartTurn` runs.
+    Capture { thread: str, cwd: str, ordinal: u64 },
+    /// End any process held for the thread, on every fleet. The next turn starts another from
+    /// its `resume_session`. Snapshots stay.
+    Reset { thread: str },
+    /// The thread is deleted: drop its process and snapshots.
+    Forget { thread: str },
+    /// Name the thread from `text`, then call `titled`. When someone asks for a better name, `old`
+    /// is the one it has and `text` is the conversation so far rather than the first message.
+    Title { thread: str, cwd: str, text: str, old: str },
+    /// Make a worktree of the repository at `cwd` on a new branch `branch` from `base`, then
+    /// call `worktree_ready`.
+    Worktree { thread: str, cwd: str, base: str, branch: str },
+    /// Put the files in `cwd` back to snapshot `ordinal`, then call `restored`.
+    Restore { thread: str, cwd: str, ordinal: u64 },
+    /// Attachments no longer referenced by any remaining message after deleting a thread or
+    /// project. Remove their files from disk. `thread` is empty for a project-wide deletion.
+    CleanupAttachments { thread: str, attachment_ids: Vec<str> },
+}
+
+/// The answer to a command. `body` is the result JSON, or the failure JSON when `ok` is false.
+pub struct Reply {
+    pub ok: bool,
+    pub body: str,
+    pub effects: Vec<Effect>,
+}
+
+/// One thing that happened. `thread` goes to subscribers of `thread_id`, `shell` to shell
+/// subscribers. Either may be empty.
+pub struct Change {
+    pub thread_id: str,
+    pub thread: str,
+    pub shell: str,
+}
+
+pub struct TurnSpec {
+    pub cwd: str,
+    pub model: str,
+    pub runtime_mode: str,
+    pub interaction_mode: str,
+    pub resume_session: str,
+    pub driver: str,
+    pub options: str,
+}
+
+pub struct Project {
+    pub id: str,
+    pub cwd: str,
+    pub title: str,
+}

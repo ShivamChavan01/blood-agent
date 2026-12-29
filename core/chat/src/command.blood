@@ -1,0 +1,780 @@
+/// Commands from the screen: check, change, save, answer. A repeated `commandId` gets the first
+/// answer again and nothing else happens.
+namespace chat
+
+/// Why a command was turned down, in words for the user.
+struct Refused {
+    message: str,
+}
+
+priv fn refuse(message: str) -> Refused {
+    Refused { message: message.clone() }
+}
+
+fn field(payload: str, name: str) -> str {
+    input_field(payload, [name.clone()]) ?? ""
+}
+
+/// The JSON text of member `name`, or empty.
+fn raw_field(payload: str, name: str) -> str {
+    let bytes = std.bytes.of_str(payload)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        match c.get_field(name)? {
+            .Some(found) => std.text.from_utf8_slice(found.raw()?)?,
+            .None => "",
+        }
+    }).ok().unwrap_or("")
+}
+
+fn or_else(value: str, fallback: str) -> str {
+    if value.len() == 0 { fallback.clone() } else { value.clone() }
+}
+
+/// Run `orchestration.launchThread`, `orchestration.dispatchCommand` or `projects.mutate`.
+pub fn Chat.command(mut chat: Chat, tag: str, payload: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let command_id = field(payload, "commandId")
+    let kind = if tag == "orchestration.launchThread" { tag.clone() } else { field(payload, "type") }
+    if command_id.len() != 0 {
+        if receipt_of(mut chat, command_id)? is .Some((ok, body)) {
+            return Reply { ok, body, effects: [] }
+        }
+    }
+    let effects: Vec<Effect> = []
+    let ok = true
+    let body = run_command(mut chat, tag, kind, command_id, payload, mut effects, now)? catch {
+        Refused { message } => {
+            ok = false
+            failure(tag, command_id, kind, field(payload, "projectId"), message)
+        }
+        _ => ?
+    }
+    if command_id.len() != 0 { chat.receipts.push((command_id, ok, body.clone())) }
+    commit(mut chat, now)?
+    Reply { ok, body, effects: tell_earlier(mut chat, move effects)? }
+}
+
+priv fn run_command(mut chat: Chat, tag: str, kind: str, command_id: str, payload: str, mut effects: Vec<Effect>, now: i64) -> str needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    if command_id.len() == 0 { fail refuse("The command has no commandId.") }
+    if tag == "orchestration.launchThread" { return launch_thread(mut chat, payload, mut effects, now)? }
+    if tag == "projects.mutate" { return mutate_project(mut chat, payload, mut effects, now)? }
+    if tag != "orchestration.dispatchCommand" { fail refuse("Unknown operation ${tag}.") }
+    if kind == "checkpoint.rollback" {
+        rewind_command(mut chat, field(payload, "threadId"), command_id, payload, mut effects, now)?
+    } else if kind == "thread.fork" {
+        fork_command(mut chat, payload, now)?
+    } else {
+        dispatch(mut chat, kind, payload, mut effects, now)?
+    }
+    "{\"sequence\":${chat.seq}}"
+}
+
+/// The error for a command that was refused before it got here.
+pub fn refusal(tag: str, payload: str, message: str) -> str {
+    failure(tag, field(payload, "commandId"), field(payload, "type"), field(payload, "projectId"), message)
+}
+
+priv fn failure(tag: str, command_id: str, kind: str, project: str, message: str) -> str {
+    if tag == "projects.mutate" {
+        "{\"_tag\":\"ProjectMutationError\",\"commandId\":${quote(command_id)},\"message\":${quote(message)}}"
+    } else if tag == "orchestration.launchThread" {
+        "{\"_tag\":\"OrchestrationV2ThreadLaunchError\",\"commandId\":${quote(command_id)},\"projectId\":${quote(project)},\"message\":${quote(message)}}"
+    } else {
+        "{\"_tag\":\"OrchestrationV2DispatchCommandError\",\"commandId\":${quote(command_id)},\"commandType\":${quote(kind)},\"message\":${quote(message)},\"detail\":${quote(message)}}"
+    }
+}
+
+/// Make the thread row and announce it.
+priv fn create_thread(mut chat: Chat, id: str, payload: str, worktree: str, branch: str, now: i64) fails { Refused } {
+    let project = field(payload, "projectId")
+    let known = false
+    for p in chat.projects {
+        if p.id == project { known = true }
+    }
+    if !known { fail refuse("Project ${project} does not exist.") }
+    if chat.rows.contains(id) { fail refuse("Thread ${id} already exists.") }
+    let selection = raw_field(payload, "modelSelection")
+    if selection.len() == 0 { fail refuse("A thread needs a modelSelection.") }
+    let at = iso(now)
+    let thread = Thread {
+        creation_source: or_else(field(payload, "creationSource"), "web"),
+        id: id.clone(),
+        project_id: project,
+        title: or_else(field(payload, "title"), "New thread"),
+        provider_instance_id: driver_of(selection),
+        model_selection: selection,
+        runtime_mode: or_else(field(payload, "runtimeMode"), "full-access"),
+        interaction_mode: or_else(field(payload, "interactionMode"), "default"),
+        branch: if branch.len() == 0 { .None } else { .Some(branch.clone()) },
+        worktree_path: if worktree.len() == 0 { .None } else { .Some(worktree.clone()) },
+        active_provider_thread_id: .None,
+        lineage: Lineage { parent_thread_id: .None, relationship_to_parent: .None, root_thread_id: id.clone() },
+        forked_from: "null",
+        created_at: at.clone(),
+        updated_at: at.clone(),
+        archived_at: .None,
+        settled_override: .None,
+        settled_at: .None,
+        snoozed_until: .None,
+        snoozed_at: .None,
+        last_visited_at: .Some(at),
+        deleted_at: .None,
+        unsettled_at: .None,
+        pinned_at: .None,
+        pin_order_key: .None,
+    }
+    let row = Row {
+        thread,
+        provider: .None,
+        session: .None,
+        latest: .None,
+        live: .None,
+        queue: [],
+        capturing: .None,
+        pending: .None,
+        user_message_at: .None,
+        last_error: .None,
+        stop_requested: false,
+        items: 0,
+        runs: 0,
+        baseline: false,
+        completed_ms: 0,
+    }
+    put_thread(mut chat, row, "thread.created", now)
+    chat.rows.insert(id.clone(), move row)
+}
+
+priv fn launch_thread(mut chat: Chat, payload: str, mut effects: Vec<Effect>, now: i64) -> str needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let strategy = raw_field(payload, "workspaceStrategy")
+    let isolated = field(strategy, "type") == "worktree"
+    if isolated && field(strategy, "baseRef").len() == 0 { fail refuse("A new worktree needs a base branch.") }
+    let id = field(payload, "threadId")
+    if id.len() == 0 { id = "thread-${next_id(mut chat)}" }
+    if chat.rows.contains(id) {
+        if raw_field(payload, "reuseExistingThread") != "true" { fail refuse("Thread ${id} already exists.") }
+    } else if isolated {
+        // The branch is the thread's once the worktree holds it.
+        create_thread(mut chat, id, payload, "", "", now)?
+    } else {
+        create_thread(mut chat, id, payload, field(strategy, "worktreePath"), field(strategy, "branch"), now)?
+    }
+    if isolated {
+        if chat.rows.remove(id) is .Some(row) {
+            if row.thread.worktree_path.is_none() && row.worktree.len() == 0 {
+                row.worktree = strategy.clone()
+                let _ = chat.dirty_rows.insert(id.clone())
+            }
+            chat.rows.insert(id.clone(), move row)
+        }
+    }
+    let message = raw_field(payload, "initialMessage")
+    let first: Option<Message> = .None
+    let naming: Option<Effect> = .None
+    if message.len() != 0 && message != "null" {
+        let .Some(row) = chat.rows.remove(id) else { fail refuse("Thread ${id} does not exist.") }
+        if row.runs == 0 && raw_field(payload, "generateTitle") == "true" && field(message, "text").trim().len() != 0 {
+            row.thread.title_regeneration = "{\"requestId\":${quote(field(payload, "commandId"))},\"startedAt\":\"${iso(now)}\"}"
+            put_thread(mut chat, row, "thread.metadata-updated", now)
+            naming = .Some(Effect.Title {
+                thread: id.clone(),
+                cwd: cwd_of(chat, row),
+                text: field(message, "text"),
+                old: "",
+            })
+        }
+        let message_id = or_else(field(message, "messageId"), "message-${next_id(mut chat)}")
+        let queued = new_run(mut chat, mut row, message_id, field(message, "text"), raw_field(message, "attachments"), row.thread.creation_source.clone(), now)
+        if row.live.is_some() || row.capturing.is_some() || row.queue.len() != 0 {
+            enqueue(mut chat, mut row, move queued, now)
+        } else {
+            queued.run.workspace_preparation = strategy.clone()
+            first = .Some(queued.message.clone())
+            prepare(mut chat, mut row, move queued, "preparing", false, now)
+            if row.live is .Some(live) { put_run(mut chat, live.run, "run.updated", now) }
+        }
+        chat.rows.insert(id.clone(), move row)
+    }
+    // The result shows the thread before its run leaves "preparing", as T3 Code's does.
+    commit(mut chat, now)?
+    let projection = projection_json(mut chat, id)? ?? ""
+    let sequence = chat.seq
+    if first is .Some(opening) {
+        let .Some(row) = chat.rows.remove(id) else { fail refuse("Thread ${id} does not exist.") }
+        effects = begin(mut chat, mut row, opening, now)
+        chat.rows.insert(id.clone(), move row)
+    }
+    if naming is .Some(effect) { effects.push(effect.clone()) }
+    "{\"threadId\":${quote(id)},\"projection\":${projection},\"resumed\":false,\"sequence\":${sequence}}"
+}
+
+/// What was said, for naming the chat. A long chat keeps its beginning, where its subject is.
+priv fn title_context(mut db: bsqlite.Database, thread: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text(thread)]
+    let rows = db.query_params("SELECT json FROM entity WHERE thread = ? AND kind = 'message' ORDER BY ord", params.view_of())?
+    let out = ""
+    for r in rows.rows {
+        let json = r.vals[0].as_str() ?? ""
+        let role = field(json, "role")
+        if role != "user" && role != "assistant" { continue }
+        if raw_field(json, "streaming") == "true" { continue }
+        let msg_text = field(json, "text").trim()
+        if msg_text.len() == 0 { continue }
+        if out.len() != 0 { out.push("\n\n") }
+        out.push(if role == "user" { "USER:\n" } else { "ASSISTANT:\n" })
+        out.push(clip(msg_text, if role == "user" { 1000 } else { 300 }))
+        if out.len() >= 12000 { break }
+    }
+    out
+}
+
+priv fn dispatch(mut chat: Chat, kind: str, payload: str, mut effects: Vec<Effect>, now: i64) needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let id = field(payload, "threadId")
+    if kind == "thread.create" {
+        create_thread(mut chat, id, payload, field(payload, "worktreePath"), field(payload, "branch"), now)?
+        return
+    }
+    if !chat.rows.contains(id) { fail refuse("Thread ${id} does not exist.") }
+    let cleanup: Vec<str> = if kind == "thread.delete" {
+        unused_attachments(mut chat.db, [id.clone()], chat.attachment_refs.view_of())?
+    } else {
+        []
+    }
+    let title_ctx = if kind == "thread.metadata.update" && raw_field(payload, "regenerateTitle") == "true" {
+        title_context(mut chat.db, id)?
+    } else {
+        ""
+    }
+    let .Some(row) = chat.rows.remove(id) else { fail refuse("Thread ${id} does not exist.") }
+    let refused: Option<str> = .None
+    change_thread(mut chat, mut row, kind, payload, title_ctx, mut effects, now)? catch {
+        Refused { message } => refused = .Some(message.clone())
+    }
+    if row.thread.deleted_at.is_some() {
+        if cleanup.len() != 0 {
+            effects.push(Effect.CleanupAttachments { thread: id.clone(), attachment_ids: cleanup })
+        }
+        forget(mut chat, row, now)
+    } else {
+        chat.rows.insert(id.clone(), move row)
+    }
+    if refused is .Some(why) { fail refuse(why) }
+}
+
+/// Drop a deleted thread from memory and disk and tell the screen.
+fn forget(mut chat: Chat, row: Row, now: i64) {
+    let id = row.thread.id.clone()
+    emit(mut chat, origin(id, "", ""), "thread.deleted", now, std.json.encode(row.thread))
+    let sequence = next_seq(mut chat)
+    let location = if row.thread.archived_at.is_some() { "archive" } else { "active" }
+    chat.changes.push(Change {
+        thread_id: id.clone(),
+        thread: "",
+        shell: "{\"kind\":\"thread.removed\",\"sequence\":${sequence},\"location\":\"${location}\",\"threadId\":${quote(id)},\"deleted\":true}",
+    })
+    let _ = chat.shell_dirty.remove(id)
+    let _ = chat.streaming.remove(id)
+    let _ = chat.drivers.remove(id)
+    let _ = chat.dirty_titles.remove(id)
+    chat.deleted_roots.insert(id.clone(), row.thread.lineage.root_thread_id.clone())
+    chat.forgotten.push(move id)
+}
+
+/// Cancel a queued run. False when it is not in the queue.
+priv fn cancel_queued(mut chat: Chat, mut row: Row, run: str, now: i64) -> bool {
+    let at = iso(now)
+    let rest: Vec<Queued> = []
+    let found = false
+    for i in 0..row.queue.len() {
+        if row.queue[i].run.id != run {
+            rest.push(row.queue[i].clone())
+            continue
+        }
+        found = true
+        let queued = row.queue[i].clone()
+        queued.run.status = "cancelled"
+        queued.run.queue_position = .None
+        queued.run.completed_at = .Some(at.clone())
+        queued.attempt.status = "cancelled"
+        queued.attempt.completed_at = .Some(at.clone())
+        queued.node.status = "cancelled"
+        queued.node.completed_at = .Some(at.clone())
+        put_run(mut chat, queued.run, "run.updated", now)
+        put_attempt(mut chat, row.thread.id, queued.attempt, "run-attempt.updated", now)
+        put_node(mut chat, queued.node, now)
+    }
+    row.queue = move rest
+    if found { touch(mut chat, mut row, now) }
+    found
+}
+
+/// Stop the running turn and drop the queue, for a thread that is being put away.
+fn halt(mut chat: Chat, mut row: Row, mut effects: Vec<Effect>, now: i64) {
+    while row.queue.len() != 0 {
+        let run = row.queue[0].run.id.clone()
+        let _ = cancel_queued(mut chat, mut row, run, now)
+    }
+    // Messages on their way into the turn go with it.
+    if std.mem.replace(mut row.live, .None) is .Some(live) {
+        loop {
+            if live.steers.is_empty() { break }
+            let steer = take_steer(mut live, 0)
+            confirm_steer(mut chat, move steer, now)
+        }
+        row.live = .Some(move live)
+    }
+    if row.live is .Some(live) {
+        let run = live.run.id.clone()
+        if interrupt(mut chat, mut row, run, false, now) is .Some(stops) {
+            for e in stops {
+                effects.push(e.clone())
+            }
+        }
+        for e in finish(mut chat, mut row, .Interrupted, "", 0, 0, now) {
+            effects.push(e.clone())
+        }
+    }
+}
+
+fn require_unarchived(row: Row) fails { Refused } {
+    if row.thread.archived_at.is_some() { fail refuse("Thread ${row.thread.id} is archived.") }
+}
+
+/// Why the thread can't be put aside now, or empty.
+priv fn busy_reason(row: Row) -> str {
+    if row.pending.is_some() { return "is waiting on an approval or question. Answer it before settling." }
+    if row.live.is_some() { return "is still running. Stop it before settling." }
+    if row.queue.len() != 0 { return "has a queued message. Send it or remove it from the queue before settling." }
+    ""
+}
+
+/// A new message brings a settled or snoozed thread back.
+priv fn wake(mut chat: Chat, mut row: Row, now: i64) {
+    let at = iso(now)
+    if row.thread.settled_override is .Some(_) {
+        row.thread.settled_override = .None
+        row.thread.settled_at = .None
+        row.thread.unsettled_at = .Some(at.clone())
+        put_thread(mut chat, row, "thread.unsettled", now)
+    }
+    if row.thread.snoozed_until.is_some() {
+        row.thread.snoozed_until = .None
+        row.thread.snoozed_at = .None
+        put_thread(mut chat, row, "thread.unsnoozed", now)
+    }
+}
+
+/// How a message meets a turn that is running: `steer` into it, `restart` it, or `plain`, which
+/// queues behind it.
+priv fn delivery(row: Row, payload: str) -> str {
+    let .Some(live) = row.live.clone() else { return "plain" }
+    let intent = field(payload, "deliveryIntent")
+    let can_steer = steers(live.run.provider_instance_id)
+    let requested = raw_field(payload, "dispatchMode")
+    let mode = field(requested, "type")
+    let targeted = field(requested, "targetRunId") == live.run.id
+    let wanted = if intent == "steer" || intent == "restart" {
+        intent.clone()
+    } else if intent == "auto" {
+        if can_steer && live.run.status == "running" { "steer" } else { "plain" }
+    } else if mode == "steer_active" && targeted {
+        "steer"
+    } else if mode == "restart_active" && targeted {
+        "restart"
+    } else {
+        "plain"
+    }
+    if wanted == "steer" && !can_steer { return "restart" }
+    wanted
+}
+
+priv fn send(mut chat: Chat, mut row: Row, payload: str, mut effects: Vec<Effect>, now: i64) fails { Refused } {
+    require_unarchived(row)?
+    if row.rewind.is_some() { fail refuse("The thread is rewinding. Send the message once that is done.") }
+    wake(mut chat, mut row, now)
+    let selection = raw_field(payload, "modelSelection")
+    if selection.len() != 0 && selection != "null" && selection != row.thread.model_selection {
+        row.thread.provider_instance_id = driver_of(selection)
+        row.thread.model_selection = move selection
+        put_thread(mut chat, row, "thread.model-selection-updated", now)
+    }
+    let message_id = or_else(field(payload, "messageId"), "message-${next_id(mut chat)}")
+    let source = or_else(field(payload, "creationSource"), "web")
+    let how = delivery(row, payload)
+    // A person writing again lets the messages they held back go.
+    if field(payload, "createdBy") != "agent" { release_queue(mut chat, mut row, now) }
+    if how == "steer" {
+        let message = new_message(row.thread.id, message_id, field(payload, "text"), raw_field(payload, "attachments"), source, now)
+        steer(mut chat, mut row, move message, mut effects, now)
+        return
+    }
+    let queued = new_run(mut chat, mut row, message_id, field(payload, "text"), raw_field(payload, "attachments"), source, now)
+    if how == "restart" {
+        let running = ""
+        if row.live is .Some(live) {
+            if live.preparing.is_none() { running = live.run.id.clone() }
+        }
+        if running.len() != 0 {
+            queue_at(mut chat, mut row, move queued, 0, now)
+            if interrupt(mut chat, mut row, running, false, now) is .Some(stops) {
+                for e in stops {
+                    effects.push(e.clone())
+                }
+            }
+            return
+        }
+    }
+    let waiting = row.queue.len() != 0
+    if row.live.is_some() || row.capturing.is_some() || waiting {
+        enqueue(mut chat, mut row, move queued, now)
+        if waiting && row.live.is_none() && row.capturing.is_none() {
+            effects = start_queued(mut chat, mut row, now)
+        }
+    } else {
+        let message = queued.message.clone()
+        prepare(mut chat, mut row, move queued, "starting", false, now)
+        effects = begin(mut chat, mut row, message, now)
+    }
+}
+
+/// The queue's place for `run`, or a refusal.
+priv fn require_queued(row: Row, run: str) -> u64 fails { Refused } {
+    let .Some(at) = queued_at(row, run) else { fail refuse("Run ${run} is not queued.") }
+    at
+}
+
+priv fn reorder_queued(mut chat: Chat, mut row: Row, payload: str, now: i64) fails { Refused } {
+    let from = require_queued(row, field(payload, "runId"))?
+    let before = field(payload, "beforeRunId")
+    let to = row.queue.len()
+    if before.len() != 0 {
+        let .Some(at) = queued_at(row, before) else { fail refuse("Queue target ${before} is not queued.") }
+        to = at
+    }
+    if to != from && to != from + 1 { move_queued(mut chat, mut row, from, to, now) }
+}
+
+priv fn promote_command(mut chat: Chat, mut row: Row, payload: str, mut effects: Vec<Effect>, now: i64) fails { Refused } {
+    let id = row.thread.id.clone()
+    let run = field(payload, "queuedRunId")
+    let target = field(payload, "targetRunId")
+    let driver = ""
+    let running = ""
+    let stopping = false
+    if row.live is .Some(live) {
+        running = live.run.id.clone()
+        driver = live.run.provider_instance_id.clone()
+        stopping = live.stop_requested
+    }
+    if running.len() == 0 { fail refuse("Thread ${id} is not active.") }
+    if running != target { fail refuse("Run ${target} is not active.") }
+    let .Some(at) = queued_at(row, run) else { fail refuse("Queued run ${run} is not queued.") }
+    if stopping { fail refuse("The turn is stopping. The message will wait in the queue.") }
+    release_queue(mut chat, mut row, now)
+    let command = row.queue[at].message.text.starts_with("/")
+    if command || row.queue[at].run.provider_instance_id != driver {
+        if command && at == 0 { fail refuse("Commands can't be sent into a running turn; it will run next.") }
+        if at != 0 { move_queued(mut chat, mut row, at, 0, now) }
+    } else if !steers(driver) {
+        if at != 0 { move_queued(mut chat, mut row, at, 0, now) }
+        if interrupt(mut chat, mut row, running, false, now) is .Some(stops) {
+            for e in stops {
+                effects.push(e.clone())
+            }
+        }
+    } else {
+        promote_queued(mut chat, mut row, at, mut effects, now)
+    }
+}
+
+priv fn answer(mut chat: Chat, mut row: Row, payload: str, mut effects: Vec<Effect>, now: i64) fails { Refused } {
+    let request = field(payload, "requestId")
+    let decision = field(payload, "decision")
+    let answers = ""
+    let asked = asked_kind(row, request)
+    if asked.len() == 0 { fail refuse("Request ${request} is not pending.") }
+    if asked == "user_input" {
+        let given = raw_field(payload, "answers")
+        if given.len() != 0 {
+            answers = answers_of(given)
+            if answers.len() == 0 { fail refuse("The answer is empty.") }
+            decision = ""
+        } else if decision != "decline" && decision != "cancel" {
+            fail refuse("This question needs an answer. Answer it or stop the turn.")
+        }
+    } else if decision.len() == 0 {
+        fail refuse("The command has no decision.")
+    }
+    if respond(mut chat, mut row, request, decision, answers, now) is .Some(effect) { effects.push(effect.clone()) }
+}
+
+/// Stop the turn, take the thread's process down and mark it deleted.
+fn delete_thread(mut chat: Chat, mut row: Row, mut effects: Vec<Effect>, now: i64) {
+    let id = row.thread.id.clone()
+    let dropped: Vec<Effect> = []
+    halt(mut chat, mut row, mut dropped, now)
+    // Its snapshots go with it, so none is taken.
+    effects.push(Effect.Stop { thread: id.clone() })
+    effects.push(Effect.Forget { thread: id })
+    row.thread.deleted_at = .Some(iso(now))
+}
+
+/// Saves nothing itself: the row is out of `chat.rows` here, so a failed save would lose it.
+priv fn change_thread(mut chat: Chat, mut row: Row, kind: str, payload: str, title_ctx: str, mut effects: Vec<Effect>, now: i64) fails { Refused } {
+    let id = row.thread.id.clone()
+    let at = iso(now)
+    if kind == "message.dispatch" {
+        send(mut chat, mut row, payload, mut effects, now)?
+    } else if kind == "run.interrupt" {
+        let run = field(payload, "runId")
+        match interrupt(mut chat, mut row, run, true, now) {
+            .Some(stops) => effects = stops.clone(),
+            .None => fail refuse("Run ${run} is not active."),
+        }
+    } else if kind == "thread.stop" {
+        // The screen's Stop button. Nothing running is no error: the turn may just have ended.
+        let running = match row.live { .Some(live) => live.run.id.clone(), .None => "" }
+        hold_queue(mut chat, mut row, now)
+        if interrupt(mut chat, mut row, running, true, now) is .Some(stops) { effects = stops.clone() }
+    } else if kind == "runtime-request.respond" {
+        answer(mut chat, mut row, payload, mut effects, now)?
+    } else if kind == "thread.user-input.dismiss" {
+        let request = field(payload, "requestId")
+        let asked = asked_kind(row, request)
+        if asked.len() == 0 { fail refuse("This question has already been answered.") }
+        if asked != "user_input" { fail refuse("This question needs an answer. Answer it or stop the turn.") }
+        if respond(mut chat, mut row, request, "cancel", "", now) is .Some(effect) { effects.push(effect.clone()) }
+    } else if kind == "queued-run.edit" {
+        let at = require_queued(row, field(payload, "runId"))?
+        let text = field(payload, "text")
+        let attachments = raw_field(payload, "attachments")
+        let kept = if attachments.len() == 0 || attachments == "null" { row.queue[at].message.attachments.clone() } else { attachments.clone() }
+        if text.trim().len() == 0 && kept == "[]" {
+            fail refuse("Queued run ${row.queue[at].run.id} cannot be edited to an empty message.")
+        }
+        edit_queued(mut chat, mut row, at, text, attachments, raw_field(payload, "modelSelection"), now)
+    } else if kind == "queued-run.reorder" {
+        reorder_queued(mut chat, mut row, payload, now)?
+    } else if kind == "queued-run.start" {
+        let at = require_queued(row, field(payload, "runId"))?
+        if row.live.is_some() { fail refuse("A queued user message can only be sent now while the thread is stopped.") }
+        if row.rewind.is_some() { fail refuse("The thread is rewinding. Send the message once that is done.") }
+        require_unarchived(row)?
+        release_queue(mut chat, mut row, now)
+        if at != 0 { move_queued(mut chat, mut row, at, 0, now) }
+        effects = start_queued(mut chat, mut row, now)
+    } else if kind == "queue.resume" {
+        require_unarchived(row)?
+        if row.rewind.is_some() { fail refuse("The thread is rewinding. Resume the queue once that is done.") }
+        release_queue(mut chat, mut row, now)
+        effects = start_queued(mut chat, mut row, now)
+    } else if kind == "queued-message.promote-to-steer" {
+        promote_command(mut chat, mut row, payload, mut effects, now)?
+    } else if kind == "queued-run.cancel" {
+        let run = field(payload, "runId")
+        if !cancel_queued(mut chat, mut row, run, now) { fail refuse("Run ${run} is not queued.") }
+    } else if kind == "thread.visit" {
+        let seen = field(payload, "visitedAt")
+        if seen.len() == 0 { fail refuse("The visit has no time.") }
+        let newer = true
+        if row.thread.last_visited_at is .Some(last) { newer = seen.cmp(last) == .Greater }
+        if newer {
+            row.thread.last_visited_at = .Some(seen.clone())
+            let _ = chat.dirty_rows.insert(id.clone())
+            let _ = chat.shell_dirty.insert(id.clone())
+            emit(mut chat, origin(id, "", ""), "thread.visit-recorded", now, "{\"lastVisitedAt\":${quote(seen)}}")
+        }
+    } else if kind == "thread.mark-unread" {
+        if row.completed_ms == 0 { fail refuse("Thread ${id} has no completed run to mark unread.") }
+        row.thread.last_visited_at = .Some(iso(row.completed_ms - 1))
+        put_thread(mut chat, row, "thread.marked-unread", now)
+    } else if kind == "thread.metadata.update" {
+        let title = field(payload, "title")
+        let has_title = title.len() != 0
+        let regen = raw_field(payload, "regenerateTitle")
+        if has_title {
+            row.thread.title = move title
+            row.thread.title_renamed = .Some(true)
+            // A title on its way must not replace the one just chosen.
+            if row.thread.title_regeneration.len() != 0 { row.thread.title_regeneration = "null" }
+        }
+        if regen == "true" && !has_title {
+            let req_id = field(payload, "commandId")
+            if title_ctx.trim().len() == 0 {
+                row.thread.title_regeneration = "null"
+                row.thread.last_title_regeneration = format_title_outcome("failed", req_id, "This thread has no messages to title yet.", at)
+            } else {
+                row.thread.title_regeneration = "{\"requestId\":${quote(req_id)},\"startedAt\":\"${at}\"}"
+                effects.push(Effect.Title {
+                    thread: id.clone(),
+                    cwd: cwd_of(chat, row),
+                    text: title_ctx.clone(),
+                    old: row.thread.title.clone(),
+                })
+            }
+        } else if regen == "false" {
+            row.thread.title_regeneration = "null"
+        }
+        let branch = raw_field(payload, "branch")
+        if branch.len() != 0 { row.thread.branch = input_field(payload, ["branch"]) }
+        let worktree = raw_field(payload, "worktreePath")
+        if worktree.len() != 0 {
+            if row.live.is_some() { fail refuse("Thread ${id} has an active turn. Stop the current turn to switch worktrees.") }
+            row.thread.worktree_path = input_field(payload, ["worktreePath"])
+            row.worktree = ""
+        }
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.metadata-updated", now)
+    } else if kind == "thread.title.regeneration.complete" {
+        let req_id = field(payload, "requestId")
+        let explicit_title = raw_field(payload, "title")
+        let outcome = raw_field(payload, "outcome")
+        let status = if outcome.len() != 0 && outcome != "null" { field(outcome, "status") } else { "" }
+        let msg = if outcome.len() != 0 && outcome != "null" { field(outcome, "message") } else { "" }
+        let _ = apply_title_result(
+            mut chat,
+            mut row,
+            req_id,
+            field(payload, "title"),
+            status,
+            msg,
+            explicit_title.len() != 0 && explicit_title != "null",
+            now,
+        )
+    } else if kind == "thread.model-selection.set" {
+        let selection = raw_field(payload, "modelSelection")
+        if selection.len() == 0 || selection == "null" { fail refuse("The command has no modelSelection.") }
+        row.thread.provider_instance_id = driver_of(selection)
+        row.thread.model_selection = move selection
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.model-selection-updated", now)
+    } else if kind == "thread.runtime-mode.set" {
+        if row.live.is_some() { fail refuse("Thread ${id} has an active turn. Stop the current turn to change the runtime mode.") }
+        row.thread.runtime_mode = or_else(field(payload, "runtimeMode"), row.thread.runtime_mode)
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.runtime-mode-updated", now)
+    } else if kind == "thread.interaction-mode.set" {
+        row.thread.interaction_mode = or_else(field(payload, "interactionMode"), row.thread.interaction_mode)
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.interaction-mode-updated", now)
+    } else if kind == "thread.archive" {
+        if row.thread.archived_at.is_some() { fail refuse("Thread ${id} is already archived.") }
+        halt(mut chat, mut row, mut effects, now)
+        row.thread.archived_at = .Some(at.clone())
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.archived", now)
+    } else if kind == "thread.unarchive" {
+        if row.thread.archived_at.is_none() { fail refuse("Thread ${id} is not archived.") }
+        row.thread.archived_at = .None
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.unarchived", now)
+    } else if kind == "thread.delete" {
+        delete_thread(mut chat, mut row, mut effects, now)
+    } else if kind == "thread.settle" {
+        require_unarchived(row)?
+        let reason = busy_reason(row)
+        if reason.len() != 0 { fail refuse("Thread ${id} ${reason}") }
+        if row.thread.settled_override != .Some("settled") || row.thread.pinned_at.is_some() {
+            row.thread.settled_override = .Some("settled")
+            row.thread.settled_at = .Some(at.clone())
+            row.thread.pinned_at = .None
+            row.thread.pin_order_key = .None
+            row.thread.snoozed_until = .None
+            row.thread.snoozed_at = .None
+            row.thread.updated_at = at
+        }
+        put_thread(mut chat, row, "thread.settled", now)
+    } else if kind == "thread.unsettle" {
+        require_unarchived(row)?
+        if row.thread.settled_override != .Some("active") {
+            row.thread.settled_override = .Some("active")
+            row.thread.settled_at = .None
+            row.thread.unsettled_at = .Some(at.clone())
+            row.thread.updated_at = at
+        }
+        put_thread(mut chat, row, "thread.unsettled", now)
+    } else if kind == "thread.pin" {
+        require_unarchived(row)?
+        if row.thread.pinned_at.is_none() {
+            row.thread.pinned_at = .Some(at.clone())
+            row.thread.pin_order_key = input_field(payload, ["orderKey"])
+            row.thread.updated_at = at.clone()
+        }
+        if row.thread.settled_override == .Some("settled") {
+            row.thread.settled_override = .Some("active")
+            row.thread.settled_at = .None
+            row.thread.unsettled_at = .Some(at.clone())
+        }
+        row.thread.snoozed_until = .None
+        row.thread.snoozed_at = .None
+        put_thread(mut chat, row, "thread.pinned", now)
+    } else if kind == "thread.unpin" {
+        require_unarchived(row)?
+        row.thread.pinned_at = .None
+        row.thread.pin_order_key = .None
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.unpinned", now)
+    } else if kind == "thread.snooze" {
+        require_unarchived(row)?
+        let until = field(payload, "snoozedUntil")
+        if until.cmp(at) != .Greater { fail refuse("Thread ${id} snooze wake time ${until} is not in the future.") }
+        if row.pending.is_some() { fail refuse("Thread ${id} is waiting on an approval or question and cannot be snoozed.") }
+        row.thread.snoozed_until = .Some(until)
+        row.thread.snoozed_at = .Some(at.clone())
+        row.thread.updated_at = at
+        put_thread(mut chat, row, "thread.snoozed", now)
+    } else if kind == "thread.unsnooze" {
+        require_unarchived(row)?
+        if row.thread.snoozed_until.is_some() {
+            row.thread.snoozed_until = .None
+            row.thread.snoozed_at = .None
+            row.thread.updated_at = at
+        }
+        put_thread(mut chat, row, "thread.unsnoozed", now)
+    } else if !organize(mut chat, mut row, kind, payload, now)? {
+        fail refuse("This server does not support the ${kind} command.")
+    }
+}
+
+/// The folder a thread works in.
+pub fn Chat.thread_cwd(chat: Chat, id: str) -> Option<str> {
+    let .Some(row) = chat.rows.get_view(id) else { return .None }
+    Option.Some(cwd_of(chat, row))
+}
+
+/// What a new message in the thread would run with, from memory alone, so the caller can get an
+/// agent ready before the message is sent.
+pub fn Chat.next_turn(chat: Chat, id: str) -> Option<TurnSpec> {
+    let .Some(row) = chat.rows.get_view(id) else { return .None }
+    // Its folder doesn't exist yet.
+    if row.worktree.len() != 0 { return .None }
+    Option.Some(turn_spec(chat, row))
+}
+
+/// Apply one report from the agent working for `thread`.
+pub fn Chat.agent_event(mut chat: Chat, thread: str, event: shape.AgentEvent, now: i64) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(row) = chat.rows.remove(thread) else { return [] }
+    let effects = apply(mut chat, mut row, event, now)
+    chat.rows.insert(thread.clone(), move row)
+    let streamed = event is .Text { .. } || event is .Thinking { .. }
+    if !streamed || save_due(chat, now) { commit(mut chat, now)? }
+    tell_earlier(mut chat, move effects)?
+}
+
+/// The kind of agent that has the turns of `thread`, or empty.
+pub fn Chat.agent(chat: Chat, thread: str) -> str {
+    match chat.rows.get_view(thread) {
+        .Some(row) => agent_of(row),
+        .None => "",
+    }
+}
+
+/// Snapshot `ordinal` of `thread` was saved as `commit_id`, or failed when that is empty.
+/// `files` is the JSON array of changed files.
+pub fn Chat.captured(mut chat: Chat, thread: str, ordinal: u64, commit_id: str, files: str, now: i64) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let .Some(row) = chat.rows.remove(thread) else { return [] }
+    let effects = record_capture(mut chat, mut row, ordinal, commit_id, files, now)
+    chat.rows.insert(thread.clone(), move row)
+    commit(mut chat, now)?
+    tell_earlier(mut chat, move effects)?
+}

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 272" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Processor time and start-up. Processor time for 26 messages: T3 Code 11.9, Blood core 0.35; Start until ready: T3 Code 3.5, Blood core 0.23">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24.0" y="34" font-size="18" fill="#191919" font-weight="600">Processor time and start-up</text>
+<text x="24.0" y="56" font-size="13" fill="#666666" >Seconds, lower is better.</text>
+<rect x="24" y="73" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="40.0" y="83" font-size="13" fill="#666666" >T3 Code</text>
+<rect x="112" y="73" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="128.0" y="83" font-size="13" fill="#666666" >Blood core</text>
+<path d="M236.0 104V232" stroke="#e6e6e6"/>
+<text x="236.0" y="252" font-size="12" fill="#666666" text-anchor="middle">0</text>
+<path d="M420.7 104V232" stroke="#e6e6e6"/>
+<text x="420.7" y="252" font-size="12" fill="#666666" text-anchor="middle">4</text>
+<path d="M605.3 104V232" stroke="#e6e6e6"/>
+<text x="605.3" y="252" font-size="12" fill="#666666" text-anchor="middle">8</text>
+<path d="M790.0 104V232" stroke="#e6e6e6"/>
+<text x="790.0" y="252" font-size="12" fill="#666666" text-anchor="middle">12</text>
+<text x="222.0" y="140.0" font-size="13" fill="#191919" text-anchor="end">Processor time for 26 messages</text>
+<path d="M236 117.0h545.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-545.4z" fill="#f47230"/>
+<text x="792.4" y="130.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">11.9</text>
+<path d="M236 137.0h12.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-12.2z" fill="#257de0"/>
+<text x="259.2" y="150.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">0.35</text>
+<text x="222.0" y="204.0" font-size="13" fill="#191919" text-anchor="end">Start until ready</text>
+<path d="M236 181.0h157.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-157.6z" fill="#f47230"/>
+<text x="404.6" y="194.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">3.5</text>
+<path d="M236 201.0h6.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-6.6z" fill="#257de0"/>
+<text x="253.6" y="214.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">0.23</text>
+</svg>

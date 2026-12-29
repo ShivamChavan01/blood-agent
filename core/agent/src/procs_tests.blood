@@ -1,0 +1,13 @@
+namespace agent
+
+priv const HEADER: str = "Filename\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+
+test "only a swap that stays in RAM is worth paging out to" {
+    let disk = "/data/swapfile                          file\t\t4194300\t0\t\t-2\n"
+    let zram = "/dev/zram0                              partition\t2994872\t1249952\t\t5\n"
+    let partition = "/dev/nvme0n1p6                          partition\t3418108\t0\t\t-1\n"
+    assert !swap_is_fast("$HEADER$disk", "N\n")
+    assert swap_is_fast("$HEADER$disk", "Y\n")
+    assert swap_is_fast("$HEADER$partition$zram", "N")
+    assert !swap_is_fast(HEADER, "Y")
+}

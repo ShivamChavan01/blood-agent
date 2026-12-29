@@ -1,0 +1,137 @@
+/// What is kept per thread between events. `Row` is the thread list entry; `Live` exists only
+/// while a turn runs. Both are saved, so a restart can close what was left open.
+namespace chat
+
+@derive(std.Json)
+struct LatestRun {
+    id: str,
+    ordinal: u64,
+    status: str,
+    requested_at: str,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+}
+
+/// A message waiting for the running turn to finish.
+@derive(std.Json)
+struct Queued {
+    run: Run,
+    attempt: Attempt,
+    node: Node,
+    message: Message,
+}
+
+/// A finished turn whose snapshot has not arrived yet.
+@derive(std.Json)
+struct Capturing {
+    run: Run,
+    /// The place in the turn the checkpoint item takes.
+    item_ordinal: u64,
+}
+
+/// Reply or reasoning text that is still growing.
+@derive(std.Json)
+struct OpenText {
+    agent_item: str,
+    node: Node,
+    /// Absent for reasoning, which has no message.
+    message: Option<Message>,
+    item: Item,
+    /// Length of the text in UTF-16 units, which text deltas count in.
+    units: u64,
+    text: str,
+    /// Set while the database is behind the text.
+    dirty: bool,
+}
+
+@derive(std.Json)
+struct OpenTool {
+    agent_item: str,
+    node: Node,
+    item: Item,
+}
+
+@derive(std.Json)
+struct Ask {
+    agent_request: str,
+    request: RuntimeRequest,
+    node: Node,
+    item: Item,
+}
+
+/// A message sent into the running turn that the agent has not confirmed.
+@derive(std.Json)
+struct Steer {
+    message: Message,
+    item: Item,
+}
+
+/// A rewind waiting for the files to be put back.
+@derive(std.Json)
+struct Rewind {
+    request: str,
+    ordinal: u64,
+}
+
+@derive(std.Json)
+struct Live {
+    run: Run,
+    attempt: Attempt,
+    node: Node,
+    turn: Option<ProviderTurn>,
+    /// Items made so far in this turn.
+    items: u64,
+    texts: Vec<OpenText>,
+    tools: Vec<OpenTool>,
+    asks: Vec<Ask>,
+    stop_requested: bool,
+    steers: Vec<Steer> = [],
+    /// The message of a run that waits for its worktree.
+    preparing: Option<Message> = .None,
+    /// Its prompt carries what was said before.
+    telling: bool = false,
+    /// The message it answers, until the agent starts on it.
+    said: Option<Message> = .None,
+}
+
+@derive(std.Json)
+struct Row {
+    thread: Thread,
+    provider: Option<ProviderThread>,
+    session: Option<Session>,
+    latest: Option<LatestRun>,
+    live: Option<Live>,
+    queue: Vec<Queued>,
+    capturing: Option<Capturing>,
+    pending: Option<PendingRequest>,
+    user_message_at: Option<str>,
+    last_error: Option<str>,
+    stop_requested: bool,
+    items: u64,
+    runs: u64,
+    /// Whether the tree from before the first turn has been asked for.
+    baseline: bool,
+    completed_ms: i64,
+    /// The highest run ordinal that has started. Ordinals grow in the order runs start.
+    started: u64 = 0,
+    /// The ordinal of the last snapshot asked for.
+    snapped: Option<u64> = .None,
+    /// Where the conversation is cut when the next turn resumes it.
+    resume_at: str = "",
+    /// The worktree strategy, while the thread still waits for its worktree.
+    worktree: str = "",
+    /// The conversation, as `session@point`, that the first turn of `fork_driver` goes on from.
+    fork_of: str = "",
+    fork_driver: str = "",
+    /// The agent hasn't heard everything said before, so the prompt of its next turn has to tell it.
+    untold: bool = false,
+    /// The agent knows everything up to this run.
+    knows: u64 = 0,
+    /// While it is `untold`: it also knows its own turns after this run.
+    since: u64 = 0,
+    /// The other agents that worked on this chat.
+    away: Vec<Away> = [],
+    /// A side chat whose agent hasn't been told that it is one.
+    aside: bool = false,
+    rewind: Option<Rewind> = .None,
+}

@@ -1,0 +1,7 @@
+/// Runs Codex as one `codex app-server` process that serves every chat thread.
+Package {
+    name: "codex"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "shape", caps: [] }, Dep { name: "attach", caps: [.Clock, .Fs, .Random] }]
+}

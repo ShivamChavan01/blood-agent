@@ -1,0 +1,81 @@
+/// Configuration for an ACP `Fleet` and per-thread `Spec`.
+namespace acp
+
+/// Which ACP agent quirks to apply. Only Antigravity is implemented so far; Cursor, OpenCode
+/// and others can add their own file and variant later.
+@derive(Copy, Eq)
+pub enum Profile {
+    Generic,
+    Antigravity,
+}
+
+pub struct Config {
+    /// The program to run (for example `["agy"]`).
+    pub command: Vec<str>,
+    /// Extra arguments appended after `command` (for Antigravity: `["acp"]`).
+    pub args: Vec<str>,
+    /// Extra `KEY=VALUE` variables for the agent process, on top of this process's.
+    pub env: Vec<str>,
+    /// Which agent-specific behavior to apply.
+    pub profile: Profile = .Antigravity,
+    /// The provider's name on the screen, sent along with its models.
+    pub driver: str = "antigravity",
+    /// Antigravity profile home passed as `--gemini-dir` and `GEMINI_HOME` when non-empty.
+    pub gemini_dir: str = "",
+    /// Passed as `--app-data-dir` when `gemini_dir` is set.
+    pub app_data_dir: str = "antigravity-acp",
+    /// Auth method id sent in `authenticate` before any session. Empty never sends it: that request can
+    /// open a sign-in page, and a signed-out agent refuses `session/new` clearly anyway.
+    pub auth_method: str = "",
+    /// Advertise and serve `fs/read_text_file` scoped to the session workspace.
+    pub client_file_reads: bool = true,
+    /// How long the agent process stays up with nothing running.
+    pub idle_ms: u64 = 300_000,
+    /// How long the agent has to answer a startup/control request before it is taken for hung.
+    pub react_ms: u64 = 60_000,
+    /// How long a stopped turn has to end before the process is killed (if no other chat is busy).
+    pub stop_ms: u64 = 10_000,
+    /// Directory where chat attachments are stored, empty to skip reading attachment files.
+    pub attachments_dir: str = "",
+    /// Additional workspace folders allowed for `fs/read_text_file` and edit auto-approval.
+    pub extra_roots: Vec<str> = [],
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        command: ["agy"],
+        args: ["acp"],
+        env: [],
+        profile: .Antigravity,
+        driver: "antigravity",
+        gemini_dir: "",
+        app_data_dir: "antigravity-acp",
+        auth_method: "",
+        client_file_reads: true,
+        idle_ms: 300_000,
+        react_ms: 60_000,
+        stop_ms: 10_000,
+        attachments_dir: "",
+        extra_roots: [],
+    }
+}
+
+/// What a caller wants a thread's conversation to be.
+pub struct Spec {
+    pub thread: str,
+    /// The folder the agent works in.
+    pub cwd: str,
+    /// Empty (or `"antigravity-default"`) for the agent's own default.
+    pub model: str,
+    /// T3 Code's `runtimeMode`, or `plan`.
+    pub mode: str,
+    /// Thinking / effort option value, empty for the default.
+    pub effort: str,
+    /// The ACP session id to continue, empty for a new conversation.
+    pub resume: str,
+}
+
+priv const FULL_ACCESS: str = "full-access"
+priv const AUTO_ACCEPT_EDITS: str = "auto-accept-edits"
+priv const AUTO_MODE: str = "auto"
+priv const PLAN_MODE: str = "plan"

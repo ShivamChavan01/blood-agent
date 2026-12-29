@@ -1,0 +1,430 @@
+/// Integration tests driving `fixtures/fake-acp.mjs` through a real `acp.Fleet`.
+namespace acp
+
+priv const WAIT_NS: u64 = 20_000_000_000
+
+priv fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["fixtures/fake-acp.mjs", "acp/fixtures/fake-acp.mjs", "core/acp/fixtures/fake-acp.mjs"] {
+        if std.sys.Fs.exists(path)? { return std.sys.Fs.resolve(path)? }
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, "fake-acp.mjs")
+}
+
+priv fn config(name: str) -> (Config, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let home = "/tmp/acp-test-${std.sys.Process.pid()}-$name-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(home)?
+    let c = Config.new()
+    c.command = ["node", fixture()?]
+    c.args = []
+    c.env = ["FAKE_ACP_HOME=$home"]
+    (c.clone(), home.clone())
+}
+
+priv fn short(item: str) -> str {
+    if item.starts_with("steer:") { return item.clone() }
+    try {
+        let at = item.find(":")? + 1
+        item[at..item.len()].clone()
+    } catch {
+        std.NotFound => item.clone(),
+    }
+}
+
+priv fn line_of(event: shape.AgentEvent) -> str {
+    match event {
+        .Started { session } => "started $session",
+        .Text { item, delta } => "text ${short(item)} $delta",
+        .TextDone { item, text } => "done ${short(item)} $text",
+        .Thinking { item, delta } => "thinking ${short(item)} $delta",
+        .ToolStarted { item, name, input } => "tool ${short(item)} $name $input",
+        .ToolDone { item, output, failed } => "result ${short(item)} $failed $output",
+        .Asked { request, item, name, input } => "asked ${short(item)} $name $input #$request",
+        .Finished { outcome, error, input_tokens, output_tokens } => {
+            let word = match outcome {
+                .Completed => "completed",
+                .Interrupted => "interrupted",
+                .Failed => "failed",
+            }
+            "finished $word $input_tokens $output_tokens $error"
+        },
+        .Exited { message } => "exited $message",
+    }
+}
+
+priv struct Seen { thread: str, line: str }
+
+priv fn next(events: std.sync.Channel<shape.Event>) -> Option<Seen> {
+    loop {
+        match events.recv_timeout(WAIT_NS) {
+            .Ok(event) => match event {
+                .Agent { thread, event: e, .. } => return .Some(Seen { thread: thread.clone(), line: line_of(e) }),
+                .Models { driver, options, problem } => {
+                    assert driver == "antigravity"
+                    if !problem.is_empty() { return .Some(Seen { thread: "", line: "models problem $problem" }) }
+                    assert options.contains("\"model\"")
+                },
+                _ => return .None,
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn until(events: std.sync.Channel<shape.Event>, end: str) -> Vec<str> {
+    let got: Vec<str> = []
+    loop {
+        let .Some(seen) = next(events) else {
+            got.push("nothing more")
+            return got
+        }
+        got.push(seen.line.clone())
+        if seen.line.starts_with(end) { return got }
+    }
+}
+
+priv fn turn(events: std.sync.Channel<shape.Event>) -> str {
+    std.text.join(until(events, "finished"), "\n")
+}
+
+priv fn request_of(line: str) -> str {
+    try {
+        let at = line.find("#acp-")? + 1
+        line[at..line.len()].clone()
+    } catch {
+        std.NotFound => "no request",
+    }
+}
+
+priv fn open(config: Config, events: std.sync.Channel<shape.Event>) -> Fleet needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    Fleet.new(config.clone(), events.sink())?
+}
+
+priv fn spec(thread: str, cwd: str, mode: str) -> Spec {
+    Spec { thread: thread.clone(), cwd: cwd.clone(), model: "", mode: mode.clone(), effort: "", resume: "" }
+}
+
+priv fn digits_after(text: str, key: str) -> u64 {
+    try {
+        let at = text.find(key)? + key.len()
+        let end = at
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        std.num.parse_u64(text[at..end])?
+    } catch {
+        std.NotFound => 0,
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.Channel.new<u64>(0)
+    let _ = never.recv_timeout(ms * 1_000_000)
+    std.sync.Channel.release(move never)
+}
+
+test "streaming text, thinking, tokens, and antigravity handshake args" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("stream")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "think")
+        let t1 = turn(events)
+        assert t1.contains("thinking think-1 hmm")
+        assert t1.contains("text msg-1 done")
+        assert t1.contains("finished completed 120 30")
+
+        let s = spec("t1", ".", "full-access")
+        s.model = "gemini-3.8-pro"
+        s.effort = "medium"
+        fleet.say(s, "args")
+        let t2 = turn(events)
+        assert t2.contains(r#""mode":"default""#)
+        assert t2.contains(r#""model":"gemini-3.8-pro""#)
+        assert t2.contains(r#""effort":"medium""#)
+        assert t2.contains(r#""writeTextFile":false"#)
+        assert t2.contains(r#""readTextFile":true"#)
+        assert t2.contains(r#""terminalCap":false"#)
+        // Forced file storage would hide a sign-in kept in the system's keyring.
+        assert t2.contains(r#""forceFile":"""#)
+        Fleet.close(move fleet)
+    }
+}
+
+test "tools, non-zero exitCode, plans, and 1 MiB output truncation" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("tools")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "tool")
+        let out = turn(events)
+        assert out.contains("tool tc-1 Bash")
+        assert out.contains("result tc-1 false a.txt")
+        assert out.contains("result tc-2 true boom")
+        assert out.contains("tool tc-3 Edit")
+        assert out.contains("tool tc-4 Write")
+        assert out.contains("- [x] Inspect")
+        assert out.contains("- [x] Plan step one")
+        assert out.contains("tool tc-6 mcp__docs__find")
+        assert out.contains("finished completed 120 30")
+
+        fleet.say(spec("t1", ".", "approval-required"), "big")
+        let big = turn(events)
+        assert big.contains("[output cut at 1 MiB]")
+        assert big.len() < 1_100_000
+        Fleet.close(move fleet)
+    }
+}
+
+test "approve, allow_for_session, deny, and question" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("perm")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+
+        fleet.say(spec("t1", ".", "approval-required"), "approve")
+        let a1 = until(events, "asked")
+        assert a1[a1.len() - 1].contains("Bash")
+        fleet.answer("t1", request_of(a1[a1.len() - 1]), true, "")
+        assert turn(events).contains("outcome=selected:once")
+
+        fleet.say(spec("t1", ".", "approval-required"), "approve")
+        let a2 = until(events, "asked")
+        fleet.allow_for_session("t1", request_of(a2[a2.len() - 1]))
+        assert turn(events).contains("outcome=selected:always")
+
+        fleet.say(spec("t1", ".", "approval-required"), "deny")
+        let a3 = until(events, "asked")
+        fleet.answer("t1", request_of(a3[a3.len() - 1]), false, "nope")
+        assert turn(events).contains("outcome=selected:no")
+
+        fleet.say(spec("t1", ".", "approval-required"), "question")
+        let q = until(events, "asked")
+        let q_line = q[q.len() - 1].clone()
+        assert q_line.contains("AskUserQuestion")
+        fleet.answer("t1", request_of(q_line), true, r#"{"Which colour?":"Blue"}"#)
+        assert turn(events).contains("choice=selected:opt_blue")
+
+        Fleet.close(move fleet)
+    }
+}
+
+test "stop cancels running turn and returns interrupted" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("stop")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "stop")
+        let _ = until(events, "text")
+        fleet.stop("t1")
+        let out = turn(events)
+        assert out.contains("finished interrupted")
+        Fleet.close(move fleet)
+    }
+}
+
+test "image attachments are sent as ACP image blocks" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("image")?
+        let att_dir = std.path.join(home, "attachments")
+        std.sys.Fs.make_dir_all(att_dir)?
+        let att_id = "t1-00000000-0000-4000-8000-000000000001"
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8]
+        std.sys.Fs.write(std.path.join(att_dir, "$att_id.png"), png)?
+        cfg.attachments_dir = att_dir
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        let attachments = "[{\"type\":\"image\",\"id\":\"$att_id\",\"name\":\"img1.png\",\"mimeType\":\"image/png\",\"sizeBytes\":12}]"
+        fleet.say_with(spec("t1", home, "approval-required"), "image", attachments)
+        let out = turn(events)
+        assert out.contains("images=image/png:12")
+        Fleet.close(move fleet)
+    }
+}
+
+test "client fs/read_text_file works and write/terminal/unknown are refused" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("clientfs")?
+        std.sys.Fs.write(std.path.join(home, "sample.txt"), std.bytes.of_str("a\nb\nc\nd"))?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", home, "approval-required"), "readfile sample.txt")
+        let r1 = turn(events)
+        assert r1.contains(r#""ok":"b\nc""#)
+        assert r1.contains(r#""badCode":-32602"#)
+
+        fleet.say(spec("t1", home, "approval-required"), "refusals")
+        let r2 = turn(events)
+        assert r2.contains(r#""wf":-32601"#)
+        assert r2.contains(r#""tr":-32601"#)
+        assert r2.contains(r#""un":-32601"#)
+        Fleet.close(move fleet)
+    }
+}
+
+test "two chats share one process concurrently" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("two")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("a", ".", "approval-required"), "hello")
+        let first = turn(events)
+        let pid1 = digits_after(first, "pid=")
+        assert pid1 > 0
+
+        fleet.say(spec("a", ".", "approval-required"), "slow A")
+        fleet.say(spec("b", ".", "approval-required"), "slow B")
+        let done_a = false
+        let done_b = false
+        while !done_a || !done_b {
+            let .Some(seen) = next(events) else { assert false; break }
+            if seen.line.starts_with("finished completed") {
+                if seen.thread == "a" { done_a = true }
+                if seen.thread == "b" { done_b = true }
+            }
+        }
+        fleet.say(spec("b", ".", "approval-required"), "hello")
+        let pid2 = digits_after(turn(events), "pid=")
+        assert pid1 == pid2
+        Fleet.close(move fleet)
+    }
+}
+
+test "crash mid-turn finishes failed and emits exited" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("crash")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "crash")
+        let out = turn(events)
+        assert out.contains("finished failed")
+        let next_ev = until(events, "exited")
+        assert next_ev[next_ev.len() - 1].contains("fatal boom")
+        Fleet.close(move fleet)
+    }
+}
+
+test "resume after idle close starts a new process and sends session/resume" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("idle")?
+        cfg.idle_ms = 80
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "args")
+        let first = turn(events)
+        let pid1 = digits_after(first, "\"pid\":")
+        assert first.contains(r#""how":"new""#)
+        assert pid1 > 0
+        pause(300)
+        fleet.say(spec("t1", ".", "approval-required"), "args")
+        let second = turn(events)
+        let pid2 = digits_after(second, "\"pid\":")
+        assert pid2 > 0
+        assert pid2 != pid1
+        assert second.contains(r#""how":"resume""#)
+        Fleet.close(move fleet)
+    }
+}
+
+test "not signed in reports clear error in Finished" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("unauth")?
+        cfg.env = ["FAKE_ACP_HOME=$home", "FAKE_ACP_UNAUTH=1"]
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "hello")
+        let out = turn(events)
+        assert out.contains("finished failed")
+        assert out.contains("isn't signed in")
+        Fleet.close(move fleet)
+    }
+}
+
+test "prompt steering works on agy >= 1.5.0" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("steer")?
+        cfg.env = ["FAKE_ACP_HOME=$home", "FAKE_ACP_VERSION=1.5.0"]
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "steer")
+        let _ = until(events, "text")
+        fleet.steer("t1", "m1", "hurry")
+        let out = turn(events)
+        assert out.contains("steered=hurry")
+        assert out.contains("result steer:m1 false")
+        assert out.contains("finished completed")
+        Fleet.close(move fleet)
+    }
+}
+
+test "a message sent mid-turn carries the turn on, and it ends once" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("handover")?
+        cfg.env = ["FAKE_ACP_HOME=$home", "FAKE_ACP_VERSION=1.6.3"]
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "handover")
+        let _ = until(events, "text")
+        fleet.steer("t1", "m1", "hurry")
+        let out = turn(events)
+        assert out.contains("result steer:m1 false")
+        assert out.contains("after=hurry")
+        assert out.contains("finished completed 127 33")
+        fleet.say(spec("t1", ".", "approval-required"), "hello")
+        assert turn(events).contains("finished completed 120 30")
+        Fleet.close(move fleet)
+    }
+}
+
+test "an edit is shown once its file is known, and an unknown option is never chosen" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("lateedit")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "full-access"), "lateedit")
+        let out = turn(events)
+        assert out.contains(r#"tool ed-1 Edit {"file_path":"/w/a.txt","old_string":"one","new_string":"two"}"#)
+        assert out.contains("result ed-1 false")
+        fleet.say(spec("t1", ".", "full-access"), "onlyno")
+        assert turn(events).contains("outcome=cancelled")
+        Fleet.close(move fleet)
+    }
+}
+
+test "models are listed without a message, and a signed-out agent says so" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, home) = config("models")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.list_models(home)
+        match events.recv_timeout(WAIT_NS) {
+            .Ok(event) => assert event is .Models { options, .. } && options.contains("gemini-3.8-flash"),
+            .Err(_) => assert false,
+        }
+        fleet.say(spec("t1", ".", "approval-required"), "hello")
+        assert turn(events).contains("finished completed")
+        Fleet.close(move fleet)
+        cfg.env = ["FAKE_ACP_HOME=$home", "FAKE_ACP_UNAUTH=1"]
+        // The first channel closed with the last fleet that could write to it.
+        let later = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move later)
+        let out = open(cfg, later)?
+        out.list_models(home)
+        let got = until(later, "models problem")
+        assert std.text.join(got, "|") == "models problem $ANTIGRAVITY_SIGN_IN_MSG"
+        Fleet.close(move out)
+    }
+}

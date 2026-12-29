@@ -1,0 +1,1296 @@
+/// Single-thread `epoll`/`kqueue` I/O engine owning all PTYs, history rings, coalescing buffers,
+/// ack-driven flow control, subprocess activity checks, and stream subscriptions.
+/// Sleeps with zero CPU and zero timers while terminals are idle.
+namespace term
+
+priv const WAKE_TOKEN: u64 = 18_446_744_073_709_551_615u64
+priv const POLL_BATCH: u64 = 64u64
+priv const MAX_WRITE_QUEUE_BYTES: u64 = 1_048_576u64
+priv const MAX_READS_PER_TURN: u64 = 4u64
+priv const EXIT_RETRY_NS: u64 = 5_000_000u64
+priv const EXIT_GIVEUP_NS: u64 = 500_000_000u64
+priv const HIGH_WATER: u64 = 8u64
+priv const LOW_WATER: u64 = 4u64
+
+priv linear struct Session {
+    key: str,
+    thread_id: str,
+    terminal_id: str,
+    cwd: str,
+    worktree_path: Option<str>,
+    token: u64,
+    fd: i32,
+    pty: Option<pty.Pty>,
+    status: Status,
+    pid: Option<u32>,
+    cols: u16,
+    rows: u16,
+    generation: str,
+    updated_at: str,
+    sequence: u64,
+    exit: ExitInfo,
+    error: Option<str>,
+    has_running: bool,
+    child_label: str,
+    history: History,
+    utf8_tail: std.bytes.Bytes,
+    pending_out: std.bytes.Bytes,
+    last_sent_ns: u64,
+    write_buf: std.bytes.Bytes,
+    write_off: u64,
+    registered: bool,
+    reg_read: bool,
+    reg_write: bool,
+    want_read: bool,
+    paused_since_ns: u64,
+    exiting: bool,
+    exit_start_ns: u64,
+    subs: Vec<Sub>,
+}
+
+pub linear struct EngineArg {
+    pub config: Config,
+    pub shell: str,
+    pub shell_args: Vec<str>,
+    pub inbox: std.sync.Channel<Inbox>,
+    pub events: std.sync.Sink<shape.Event>,
+    pub metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>>,
+    pub waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+}
+
+priv linear struct Engine {
+    config: Config,
+    shell: str,
+    shell_args: Vec<str>,
+    events: std.sync.Sink<shape.Event>,
+    metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>>,
+    poller: std.sys.Poller,
+    sessions: Vec<Session>,
+    meta_subs: Vec<Sub>,
+    next_token: u64,
+    scratch: std.bytes.Bytes,
+    stopping: bool,
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn env_unset_list() -> Vec<str> {
+    [
+        "PORT",
+        "ELECTRON_RENDERER_PORT",
+        "ELECTRON_RUN_AS_NODE",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "WINDOW",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+    ]
+}
+
+pub fn resolve_shell(config: Config) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let chosen: str = if !config.shell.trim().is_empty() {
+        config.shell.trim()
+    } else {
+        match std.sys.Env.var("SHELL") {
+            .Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                let has_bash: bool = (try std.sys.Fs.exists("/bin/bash")).ok() ?? false
+                if has_bash { "/bin/bash" } else { "/bin/sh" }
+            },
+        }
+    }
+    let name: str = std.path.file_name(chosen) ?? chosen
+    let args: Vec<str> = if name == "zsh" { ["-o", "nopromptsp"] } else { [] }
+    (chosen, args)
+}
+
+priv fn build_spawn_env(extra: Vec<(str, str)>) -> pty.EnvPolicy {
+    let set: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ]
+    for i in 0u64..extra.len() {
+        set.push((extra[i].0.clone(), extra[i].1.clone()))
+    }
+    pty.EnvPolicy.Overlay { set, unset: env_unset_list() }
+}
+
+priv fn effective_label(s: Session) -> str {
+    if s.has_running && !s.child_label.is_empty() {
+        s.child_label.clone()
+    } else {
+        terminal_label(s.terminal_id)
+    }
+}
+
+/// Reads `/proc/<pid>/stat` field 8 (`tpgid`) without polling or `unsafe` to detect foreground jobs.
+priv fn read_foreground_subprocess(pid_opt: Option<u32>) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(pid) = pid_opt else { return (false, "") }
+    let stat_bytes: Vec<u8> = try { std.sys.Fs.read("/proc/$pid/stat")? } catch { std.sys.IoError { .. } => return (false, "") }
+    let stat: str = std.text.from_utf8_lossy(stat_bytes.view_of())
+    let after: u64 = 0u64
+    for i in 0u64..stat.len() {
+        if stat.byte(i) == ')' { after = i + 2u64 }
+    }
+    if after == 0u64 || after >= stat.len() { return (false, "") }
+    let tail: str = stat[after..stat.len()].clone()
+    let fields: Vec<str> = tail.split(" ")
+    // After `comm)`, field 3 (`state`) is index 0, so field 8 (`tpgid`) is index 5.
+    if fields.len() < 6u64 { return (false, "") }
+    let tpgid: i64 = (try std.num.parse_i64(fields[5])).ok() ?? -1i64
+    if tpgid <= 0i64 || tpgid == pid.to_i64() {
+        return (false, "")
+    }
+    let comm_raw: str = (try std.sys.Fs.read_text("/proc/$tpgid/comm")).ok() ?? ""
+    let comm: str = truncate_label(comm_raw.trim())
+    (true, comm)
+}
+
+priv fn send_stream(sink: std.sync.Sink<shape.Event>, conn: u64, id: u64, move values: str) {
+    let _ = sink.send(shape.Event.Stream { conn, id, values })
+}
+
+priv fn send_meta_subs(sink: std.sync.Sink<shape.Event>, subs: Vec<Sub>, move values: str) {
+    let n: u64 = subs.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        send_stream(sink, subs[0].conn, subs[0].id, move values)
+        return
+    }
+    for i in 0u64..n {
+        send_stream(sink, subs[i].conn, subs[i].id, values.clone())
+    }
+}
+
+priv fn has_sub_at_or_below(subs: Vec<Sub>, limit: u64) -> bool {
+    for i in 0u64..subs.len() {
+        if !subs[i].lagging && subs[i].unacked <= limit { return true }
+    }
+    false
+}
+
+priv fn all_subs_lagging(subs: Vec<Sub>) -> bool {
+    if subs.len() == 0u64 { return false }
+    for i in 0u64..subs.len() {
+        if !subs[i].lagging { return false }
+    }
+    true
+}
+
+priv fn should_pause_read(s: Session) -> bool {
+    if s.subs.len() == 0u64 || all_subs_lagging(s.subs) {
+        false
+    } else if s.want_read {
+        !has_sub_at_or_below(s.subs, HIGH_WATER)
+    } else {
+        !has_sub_at_or_below(s.subs, LOW_WATER)
+    }
+}
+
+priv fn interest_for(need_read: bool, need_write: bool) -> std.sys.Interest {
+    if need_read && need_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if need_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+}
+
+priv fn sync_interest(mut poller: std.sys.Poller, mut s: Session) needs { std.sys.Poll } {
+    if s.fd < 0i32 || s.exiting {
+        if s.registered && s.fd >= 0i32 {
+            let _ = try std.sys.Poll.deregister(mut poller, s.fd)
+        }
+        s.registered = false
+        s.reg_read = false
+        s.reg_write = false
+        return
+    }
+    let need_read: bool = s.want_read
+    let need_write: bool = s.write_off < s.write_buf.len()
+    if !need_read && !need_write {
+        if s.registered {
+            let _ = try std.sys.Poll.deregister(mut poller, s.fd)
+            s.registered = false
+            s.reg_read = false
+            s.reg_write = false
+        }
+        return
+    }
+    if !s.registered {
+        if (try std.sys.Poll.register(mut poller, s.fd, std.sys.Token { raw: s.token }, interest_for(need_read, need_write))).is_ok() {
+            s.registered = true
+            s.reg_read = need_read
+            s.reg_write = need_write
+        }
+    } else if need_read != s.reg_read || need_write != s.reg_write {
+        if (try std.sys.Poll.modify(mut poller, s.fd, std.sys.Token { raw: s.token }, interest_for(need_read, need_write))).is_ok() {
+            s.reg_read = need_read
+            s.reg_write = need_write
+        }
+    }
+}
+
+priv fn update_pause_state(mut eng: Engine, mut s: Session) needs { std.sys.Poll, std.sys.Clock } {
+    let pause: bool = should_pause_read(s)
+    if pause && s.want_read {
+        s.want_read = false
+        s.paused_since_ns = std.sys.Clock.now()
+        sync_interest(mut eng.poller, mut s)
+    } else if !pause && !s.want_read {
+        s.want_read = true
+        s.paused_since_ns = 0u64
+        sync_interest(mut eng.poller, mut s)
+    }
+}
+
+/// Sends `values` to non-lagging subscribers. A lagging subscriber (> 8 behind while another keeps up)
+/// is skipped until it catches up to <= 4 and gets a fresh snapshot.
+priv fn emit_to_subs(mut eng: Engine, mut s: Session, move values: str) needs { std.sys.Poll, std.sys.Clock } {
+    let n: u64 = s.subs.len()
+    if n == 0u64 { return }
+    let has_active: bool = has_sub_at_or_below(s.subs, HIGH_WATER)
+    if !has_active {
+        update_pause_state(mut eng, mut s)
+        return
+    }
+    let send_count: u64 = 0u64
+    for i in 0u64..n {
+        if !s.subs[i].lagging && s.subs[i].unacked > HIGH_WATER {
+            s.subs[i].lagging = true
+        }
+        if !s.subs[i].lagging {
+            send_count += 1u64
+        }
+    }
+    if send_count == 0u64 { return }
+    let sent: u64 = 0u64
+    for i in 0u64..n {
+        if s.subs[i].lagging { continue }
+        sent += 1u64
+        if send_count == 1u64 {
+            send_stream(eng.events, s.subs[i].conn, s.subs[i].id, move values)
+            s.subs[i].unacked += 1u64
+            update_pause_state(mut eng, mut s)
+            return
+        }
+        send_stream(eng.events, s.subs[i].conn, s.subs[i].id, values.clone())
+        s.subs[i].unacked += 1u64
+    }
+    update_pause_state(mut eng, mut s)
+}
+
+priv fn session_to_meta(s: Session) -> SessionMeta {
+    SessionMeta {
+        key: s.key.clone(),
+        thread_id: s.thread_id.clone(),
+        terminal_id: s.terminal_id.clone(),
+        cwd: s.cwd.clone(),
+        worktree_path: s.worktree_path.clone(),
+        status: s.status,
+        pid: s.pid,
+        cols: s.cols,
+        rows: s.rows,
+        generation: s.generation.clone(),
+        updated_at: s.updated_at.clone(),
+        exit: s.exit,
+        error: s.error.clone(),
+        has_running: s.has_running,
+        child_label: s.child_label.clone(),
+    }
+}
+
+priv fn sync_meta(metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>>, s: Session) {
+    let m: SessionMeta = session_to_meta(s)
+    let k: str = m.key.clone()
+    std.sync.Shared.with_mutex(metas) { mut map =>
+        map.insert(k, move m)
+    }
+}
+
+priv fn remove_meta(metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>>, key: str) {
+    std.sync.Shared.with_mutex(metas) { mut map =>
+        let _ = map.remove(key)
+    }
+}
+
+priv fn push_snapshot_chunk(s: Session) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + s.history.byte_len())
+    out.push_str(r#"[{"type":"snapshot","snapshot":"#)
+    push_snapshot_json(
+        mut out,
+        s.thread_id,
+        s.terminal_id,
+        s.cwd,
+        s.worktree_path,
+        s.status,
+        s.pid,
+        s.history.to_str(),
+        s.exit,
+        s.updated_at,
+        s.sequence,
+        s.generation,
+        s.cols,
+        s.rows,
+        s.error,
+    )
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_restarted_chunk(s: Session) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + s.history.byte_len())
+    out.push_str(r#"[{"type":"restarted","threadId":"#)
+    out.push_str(std.json.encode(s.thread_id))
+    out.push_str(r#","terminalId":"#)
+    out.push_str(std.json.encode(s.terminal_id))
+    out.push_str(r#","sequence":"#)
+    out.push_u64(s.sequence)
+    out.push_str(r#","snapshot":"#)
+    push_snapshot_json(
+        mut out,
+        s.thread_id,
+        s.terminal_id,
+        s.cwd,
+        s.worktree_path,
+        s.status,
+        s.pid,
+        s.history.to_str(),
+        s.exit,
+        s.updated_at,
+        s.sequence,
+        s.generation,
+        s.cols,
+        s.rows,
+        s.error,
+    )
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn emit_metadata_upsert(sink: std.sync.Sink<shape.Event>, meta_subs: Vec<Sub>, s: Session) {
+    if meta_subs.len() == 0u64 { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"[{"type":"upsert","terminal":"#)
+    push_summary_json(
+        mut out,
+        s.thread_id,
+        s.terminal_id,
+        s.cwd,
+        s.worktree_path,
+        s.status,
+        s.pid,
+        s.exit,
+        s.has_running,
+        effective_label(s),
+        s.updated_at,
+    )
+    out.push_str("}]")
+    let msg: str = std.bytes.Bytes.into_str_lossy(move out)
+    send_meta_subs(sink, meta_subs, move msg)
+}
+
+priv fn emit_metadata_snapshot(sink: std.sync.Sink<shape.Event>, conn: u64, id: u64, sessions: Vec<Session>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + sessions.len() * 256u64)
+    out.push_str(r#"[{"type":"snapshot","terminals":["#)
+    for i in 0u64..sessions.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_summary_json(
+            mut out,
+            sessions[i].thread_id,
+            sessions[i].terminal_id,
+            sessions[i].cwd,
+            sessions[i].worktree_path,
+            sessions[i].status,
+            sessions[i].pid,
+            sessions[i].exit,
+            sessions[i].has_running,
+            effective_label(sessions[i]),
+            sessions[i].updated_at,
+        )
+    }
+    out.push_str(r#"],"managerId":"blood-term"}]"#)
+    send_stream(sink, conn, id, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn drop_pty(mut poller: std.sys.Poller, mut s: Session, force: bool) needs { std.sys.Poll, pty.PtySys, std.os.Libc } {
+    if s.registered && s.fd >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, s.fd)
+    }
+    s.fd = -1i32
+    s.registered = false
+    s.reg_read = false
+    s.reg_write = false
+    s.want_read = true
+    s.paused_since_ns = 0u64
+    s.exiting = false
+    let taken: Option<pty.Pty> = std.mem.replace(mut s.pty, .None)
+    match move taken {
+        .Some(p) => {
+            let st: pty.ExitStatus = if force { pty.Pty.kill_and_close(move p) } else { pty.Pty.close(move p) }
+            s.exit = ExitInfo.from_pty(st)
+        },
+        .None => (),
+    }
+}
+
+priv fn discard_session(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { pty: opt, .. } = move s
+    match move opt {
+        .Some(p) => { let _ = pty.Pty.kill_and_close(move p) },
+        .None => (),
+    }
+}
+
+priv fn put_pty(mut s: Session, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let old: Option<pty.Pty> = std.mem.replace(mut s.pty, .Some(move p))
+    match move old {
+        .Some(q) => { let _ = pty.Pty.kill_and_close(move q) },
+        .None => (),
+    }
+}
+
+priv fn take_session(mut sessions: Vec<Session>, idx: u64) -> Option<Session> {
+    if idx >= sessions.len() { return .None }
+    let last_idx: u64 = sessions.len() - 1u64
+    let last: Session = try { sessions.pop_linear()? } catch { std.NotFound { .. } => return .None }
+    if idx == last_idx {
+        .Some(move last)
+    } else {
+        .Some(std.mem.replace(mut sessions[idx], move last))
+    }
+}
+
+priv fn find_session_by_key(sessions: Vec<Session>, key: str) -> Option<u64> {
+    for i in 0u64..sessions.len() {
+        if sessions[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_session_by_token(sessions: Vec<Session>, tok: u64) -> Option<u64> {
+    for i in 0u64..sessions.len() {
+        if sessions[i].token == tok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn refresh_activity(mut eng: Engine, mut s: Session, force_idle: bool) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let (running, name) = if force_idle {
+        (false, "")
+    } else {
+        read_foreground_subprocess(s.pid)
+    }
+    if running == s.has_running && (!running || name == s.child_label) {
+        return
+    }
+    s.has_running = running
+    s.child_label = name
+    s.sequence += 1u64
+    s.updated_at = now_rfc3339()
+    sync_meta(eng.metas, s)
+    let lbl: str = effective_label(s)
+    if s.subs.len() > 0u64 && s.want_read {
+        let msg: str = activity_chunk_json(s.thread_id, s.terminal_id, s.sequence, s.has_running, lbl, s.cols, s.rows)
+        emit_to_subs(mut eng, mut s, move msg)
+    }
+    emit_metadata_upsert(eng.events, eng.meta_subs, s)
+}
+
+priv fn flush_output(mut eng: Engine, mut s: Session, force_eof: bool) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if force_eof && s.utf8_tail.len() > 0u64 {
+        let empty: Vec<u8> = []
+        utf8_push_bytes(mut s.utf8_tail, empty.view_of(), mut s.pending_out, true)
+    }
+    if s.pending_out.len() == 0u64 { return }
+    // Keep buffered output held while all active subscribers are paused, unless draining EOF or all lagging.
+    if !force_eof && s.subs.len() > 0u64 && !all_subs_lagging(s.subs) && !has_sub_at_or_below(s.subs, HIGH_WATER) {
+        update_pause_state(mut eng, mut s)
+        return
+    }
+    let text: str = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut s.pending_out, std.bytes.Bytes.new()))
+    s.last_sent_ns = std.sys.Clock.now()
+    s.history.push(text)
+    if s.subs.len() > 0u64 {
+        if !all_subs_lagging(s.subs) {
+            s.sequence += 1u64
+            s.updated_at = now_rfc3339()
+            let msg: str = output_chunk_json(s.thread_id, s.terminal_id, s.sequence, text)
+            emit_to_subs(mut eng, mut s, move msg)
+        }
+    }
+    if !force_eof && s.status is .Running {
+        refresh_activity(mut eng, mut s, false)
+    }
+}
+
+priv fn finish_exit(mut eng: Engine, mut s: Session) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    flush_output(mut eng, mut s, true)
+    drop_pty(mut eng.poller, mut s, false)
+    s.status = .Exited
+    s.pid = .None
+    s.has_running = false
+    s.child_label = ""
+    s.write_buf = std.bytes.Bytes.new()
+    s.write_off = 0u64
+    s.sequence += 1u64
+    s.updated_at = now_rfc3339()
+    sync_meta(eng.metas, s)
+    if s.subs.len() > 0u64 {
+        let msg: str = exited_chunk_json(s.thread_id, s.terminal_id, s.sequence, s.exit)
+        emit_to_subs(mut eng, mut s, move msg)
+    }
+    emit_metadata_upsert(eng.events, eng.meta_subs, s)
+}
+
+priv fn read_session(mut eng: Engine, mut s: Session) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let eof: bool = false
+    let reads: u64 = 0u64
+    while reads < MAX_READS_PER_TURN && s.pty.is_some() && s.want_read {
+        eng.scratch.clear()
+        let taken: Option<pty.Pty> = std.mem.replace(mut s.pty, .None)
+        let .Some(p) = move taken else { break }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(pty.Pty.read_some(mut p, mut eng.scratch)?)
+        } catch {
+            e => .Err(e),
+        }
+        put_pty(mut s, move p)
+        match read_res {
+            .Ok(0u64) => {
+                eof = true
+                break
+            },
+            .Ok(_) => {
+                reads += 1u64
+                utf8_push_bytes(mut s.utf8_tail, eng.scratch.view_of(), mut s.pending_out, false)
+                let now_ns: u64 = std.sys.Clock.now()
+                let quiet: bool = s.last_sent_ns == 0u64 || now_ns >= s.last_sent_ns + eng.config.coalesce_ns
+                if quiet || s.pending_out.len() >= eng.config.max_chunk_bytes {
+                    flush_output(mut eng, mut s, false)
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    break
+                }
+                eof = true
+                break
+            },
+        }
+    }
+    if eof {
+        flush_output(mut eng, mut s, true)
+        if s.registered && s.fd >= 0i32 {
+            let _ = try std.sys.Poll.deregister(mut eng.poller, s.fd)
+        }
+        s.fd = -1i32
+        s.registered = false
+        s.reg_read = false
+        s.reg_write = false
+        let taken: Option<pty.Pty> = std.mem.replace(mut s.pty, .None)
+        let .Some(p) = move taken else { return }
+        let waited: Option<pty.ExitStatus> = pty.Pty.try_wait(mut p)
+        put_pty(mut s, move p)
+        match waited {
+            .Some(st) => {
+                s.exit = ExitInfo.from_pty(st)
+                finish_exit(mut eng, mut s)
+            },
+            .None => {
+                s.exiting = true
+                s.exit_start_ns = std.sys.Clock.now()
+            },
+        }
+    }
+}
+
+priv fn write_session(mut eng: Engine, mut s: Session) needs { std.sys.Poll, pty.PtySys, std.os.Libc } {
+    if s.write_off >= s.write_buf.len() || s.pty.is_none() {
+        sync_interest(mut eng.poller, mut s)
+        return
+    }
+    let taken: Option<pty.Pty> = std.mem.replace(mut s.pty, .None)
+    let .Some(p) = move taken else { return }
+    let slice: [u8] = s.write_buf.view_of()[s.write_off..s.write_buf.len()]
+    let wr: Result<u64, std.sys.IoError> = try {
+        .Ok(pty.Pty.write_some(mut p, slice)?)
+    } catch {
+        e => .Err(e),
+    }
+    put_pty(mut s, move p)
+    match wr {
+        .Ok(n) => {
+            s.write_off += n
+            if s.write_off >= s.write_buf.len() {
+                s.write_buf = std.bytes.Bytes.new()
+                s.write_off = 0u64
+            } else if s.write_off >= 32_768u64 && s.write_off * 2u64 >= s.write_buf.len() {
+                s.write_buf.consume(s.write_off)
+                s.write_off = 0u64
+            }
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .WouldBlock) {
+                s.write_buf = std.bytes.Bytes.new()
+                s.write_off = 0u64
+            }
+        },
+    }
+    sync_interest(mut eng.poller, mut s)
+}
+
+priv fn spawn_into_session(
+    mut eng: Engine,
+    mut s: Session,
+    env: Vec<(str, str)>,
+) needs { std.sys.Poll, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let shell: str = eng.shell
+    let opts: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: s.cwd.clone(),
+        env: build_spawn_env(env),
+        size: pty.WinSize.new(s.rows, s.cols),
+    }
+    let spawned: Result<pty.Pty, std.sys.IoError> = try {
+        .Ok(pty.Pty.spawn(shell, eng.shell_args.view_of(), opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move spawned {
+        .Ok(p) => {
+            let pid_val: u32 = pty.ProcessId.raw(pty.Pty.process_id(p))
+            let raw_fd: i32 = pty.WaitHandle.as_raw_fd(pty.Pty.wait_handle(p)) ?? -1i32
+            let nb_ok: bool = if raw_fd >= 0i32 {
+                (try std.os.fcntl_nonblocking(raw_fd, true)).is_ok()
+            } else {
+                false
+            }
+            if raw_fd < 0i32 || !nb_ok {
+                let _ = pty.Pty.kill_and_close(move p)
+                s.status = .Error
+                s.pid = .None
+                s.error = .Some("Failed to configure PTY descriptor")
+            } else {
+                s.fd = raw_fd
+                s.want_read = true
+                s.paused_since_ns = 0u64
+                sync_interest(mut eng.poller, mut s)
+                if !s.registered {
+                    s.fd = -1i32
+                    let _ = pty.Pty.kill_and_close(move p)
+                    s.status = .Error
+                    s.pid = .None
+                    s.error = .Some("Failed to register PTY descriptor")
+                } else {
+                    put_pty(mut s, move p)
+                    s.pid = .Some(pid_val)
+                    s.status = .Running
+                    s.error = .None
+                    s.exit = ExitInfo.none()
+                    s.has_running = false
+                    s.child_label = ""
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind, path }) => {
+            s.status = .Error
+            s.pid = .None
+            s.error = .Some("Failed to start shell '$shell' ($path): ${std.text.show(kind)}")
+        },
+    }
+    s.sequence += 1u64
+    s.updated_at = now_rfc3339()
+    sync_meta(eng.metas, s)
+    if s.subs.len() > 0u64 {
+        let msg: str = match s.error {
+            .Some(e) => error_chunk_json(s.thread_id, s.terminal_id, s.sequence, e),
+            .None => push_restarted_chunk(s),
+        }
+        emit_to_subs(mut eng, mut s, move msg)
+    }
+    emit_metadata_upsert(eng.events, eng.meta_subs, s)
+}
+
+priv fn compute_shared_grid(subs: Vec<Sub>, fallback_cols: u16, fallback_rows: u16) -> (u16, u16) {
+    let min_cols: u16 = 0u16
+    let min_rows: u16 = 0u16
+    for i in 0u64..subs.len() {
+        if !subs[i].observe && subs[i].has_grid {
+            if min_cols == 0u16 || subs[i].cols < min_cols { min_cols = subs[i].cols }
+            if min_rows == 0u16 || subs[i].rows < min_rows { min_rows = subs[i].rows }
+        }
+    }
+    if min_cols == 0u16 || min_rows == 0u16 {
+        (fallback_cols, fallback_rows)
+    } else {
+        (min_cols, min_rows)
+    }
+}
+
+priv fn apply_grid_resize(mut eng: Engine, mut s: Session, cols: u16, rows: u16) needs { std.sys.Poll, std.sys.Clock, pty.PtySys } {
+    if cols == s.cols && rows == s.rows { return }
+    s.cols = cols
+    s.rows = rows
+    match s.pty {
+        .Some(p) => {
+            let _ = try pty.Pty.resize(p, pty.WinSize.new(rows, cols))
+        },
+        .None => (),
+    }
+    s.sequence += 1u64
+    s.updated_at = now_rfc3339()
+    sync_meta(eng.metas, s)
+    if s.subs.len() > 0u64 && s.want_read {
+        let msg: str = activity_chunk_json(s.thread_id, s.terminal_id, s.sequence, s.has_running, effective_label(s), s.cols, s.rows)
+        emit_to_subs(mut eng, mut s, move msg)
+    }
+}
+
+priv fn make_session(
+    move key: str,
+    move thread_id: str,
+    move terminal_id: str,
+    move cwd: str,
+    move worktree_path: Option<str>,
+    cols: u16,
+    rows: u16,
+    move generation: str,
+    move updated_at: str,
+    token: u64,
+    max_history: u64,
+) -> Session {
+    Session {
+        key,
+        thread_id,
+        terminal_id,
+        cwd,
+        worktree_path,
+        token,
+        fd: -1i32,
+        pty: .None,
+        status: .Starting,
+        pid: .None,
+        cols,
+        rows,
+        generation,
+        updated_at,
+        sequence: 0u64,
+        exit: ExitInfo.none(),
+        error: .None,
+        has_running: false,
+        child_label: "",
+        history: History.new(max_history),
+        utf8_tail: std.bytes.Bytes.new(),
+        pending_out: std.bytes.Bytes.new(),
+        last_sent_ns: 0u64,
+        write_buf: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        registered: false,
+        reg_read: false,
+        reg_write: false,
+        want_read: true,
+        paused_since_ns: 0u64,
+        exiting: false,
+        exit_start_ns: 0u64,
+        subs: [],
+    }
+}
+
+priv fn remove_sub_by_conn_id(mut subs: Vec<Sub>, conn: u64, id: u64) -> bool {
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < subs.len() {
+        if subs[i].conn == conn && subs[i].id == id {
+            let _ = try subs.swap_remove(i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+priv fn remove_sub_by_conn(mut subs: Vec<Sub>, conn: u64) -> bool {
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < subs.len() {
+        if subs[i].conn == conn {
+            let _ = try subs.swap_remove(i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+priv fn handle_inbox_item(mut eng: Engine, move item: Inbox) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    match move item {
+        .Open { key, thread_id, terminal_id, cwd, worktree_path, cols, rows, env, generation, updated_at } => {
+            match find_session_by_key(eng.sessions, key) {
+                .Some(idx) => {
+                    let .Some(s) = take_session(mut eng.sessions, idx) else { return }
+                    if s.status is .Running {
+                        eng.sessions.push_linear(move s)
+                        return
+                    }
+                    drop_pty(mut eng.poller, mut s, true)
+                    s.cwd = cwd
+                    s.worktree_path = worktree_path
+                    s.cols = cols
+                    s.rows = rows
+                    s.generation = generation
+                    s.updated_at = updated_at
+                    s.history.clear()
+                    s.utf8_tail = std.bytes.Bytes.new()
+                    s.pending_out = std.bytes.Bytes.new()
+                    s.last_sent_ns = 0u64
+                    s.write_buf = std.bytes.Bytes.new()
+                    s.write_off = 0u64
+                    s.status = .Starting
+                    s.error = .None
+                    s.exit = ExitInfo.none()
+                    s.has_running = false
+                    s.child_label = ""
+                    spawn_into_session(mut eng, mut s, env)
+                    eng.sessions.push_linear(move s)
+                },
+                .None => {
+                    let tok: u64 = eng.next_token
+                    eng.next_token += 1u64
+                    let s: Session = make_session(
+                        move key,
+                        move thread_id,
+                        move terminal_id,
+                        move cwd,
+                        move worktree_path,
+                        cols,
+                        rows,
+                        move generation,
+                        move updated_at,
+                        tok,
+                        eng.config.max_history_bytes,
+                    )
+                    spawn_into_session(mut eng, mut s, env)
+                    eng.sessions.push_linear(move s)
+                },
+            }
+        },
+        .Attach { key, thread_id, terminal_id, conn, id, observe, has_size, cols, rows, spawn_if_missing, restart_if_not_running, cwd, worktree_path, env, generation, updated_at } => {
+            let idx_opt: Option<u64> = find_session_by_key(eng.sessions, key)
+            let s: Session = match idx_opt {
+                .Some(idx) => {
+                    let .Some(existing) = take_session(mut eng.sessions, idx) else { return }
+                    if !observe && restart_if_not_running && !(existing.status is .Running) && !cwd.is_empty() {
+                        drop_pty(mut eng.poller, mut existing, true)
+                        existing.cwd = cwd
+                        existing.worktree_path = worktree_path
+                        if has_size {
+                            existing.cols = cols
+                            existing.rows = rows
+                        }
+                        existing.generation = generation
+                        existing.updated_at = updated_at
+                        existing.history.clear()
+                        existing.utf8_tail = std.bytes.Bytes.new()
+                        existing.pending_out = std.bytes.Bytes.new()
+                        existing.last_sent_ns = 0u64
+                        existing.status = .Starting
+                        existing.error = .None
+                        existing.exit = ExitInfo.none()
+                        existing.has_running = false
+                        existing.child_label = ""
+                        spawn_into_session(mut eng, mut existing, env)
+                    }
+                    move existing
+                },
+                .None => {
+                    if !spawn_if_missing || cwd.is_empty() {
+                        return
+                    }
+                    let tok: u64 = eng.next_token
+                    eng.next_token += 1u64
+                    let created: Session = make_session(
+                        move key,
+                        move thread_id,
+                        move terminal_id,
+                        move cwd,
+                        move worktree_path,
+                        cols,
+                        rows,
+                        move generation,
+                        move updated_at,
+                        tok,
+                        eng.config.max_history_bytes,
+                    )
+                    spawn_into_session(mut eng, mut created, env)
+                    move created
+                },
+            }
+            // Flush buffered output before taking the snapshot so nothing is missing or doubled.
+            flush_output(mut eng, mut s, false)
+            let sub: Sub = Sub {
+                conn,
+                id,
+                observe,
+                has_grid: !observe && has_size,
+                cols,
+                rows,
+                unacked: 1u64,
+                lagging: false,
+            }
+            s.subs.push(sub)
+            if !observe && has_size && s.status is .Running {
+                let (gc, gr) = compute_shared_grid(s.subs, s.cols, s.rows)
+                apply_grid_resize(mut eng, mut s, gc, gr)
+            }
+            send_stream(eng.events, conn, id, push_snapshot_chunk(s))
+            update_pause_state(mut eng, mut s)
+            eng.sessions.push_linear(move s)
+        },
+        .Write { key, data, expected_pid } => {
+            let .Some(idx) = find_session_by_key(eng.sessions, key) else { return }
+            let .Some(s) = take_session(mut eng.sessions, idx) else { return }
+            if s.status is .Running {
+                let pid_ok: bool = match expected_pid {
+                    .Some(want) => s.pid == .Some(want),
+                    .None => true,
+                }
+                if pid_ok && data.len() > 0u64 {
+                    let pending: u64 = s.write_buf.len() - s.write_off
+                    if pending + data.len() <= MAX_WRITE_QUEUE_BYTES {
+                        s.write_buf.push_bytes(data.view_of())
+                        write_session(mut eng, mut s)
+                    }
+                }
+            }
+            eng.sessions.push_linear(move s)
+        },
+        .Resize { key, conn, cols, rows } => {
+            let .Some(idx) = find_session_by_key(eng.sessions, key) else { return }
+            let .Some(s) = take_session(mut eng.sessions, idx) else { return }
+            for i in 0u64..s.subs.len() {
+                if s.subs[i].conn == conn && !s.subs[i].observe {
+                    s.subs[i].has_grid = true
+                    s.subs[i].cols = cols
+                    s.subs[i].rows = rows
+                }
+            }
+            if s.status is .Running {
+                let (gc, gr) = compute_shared_grid(s.subs, cols, rows)
+                apply_grid_resize(mut eng, mut s, gc, gr)
+            }
+            eng.sessions.push_linear(move s)
+        },
+        .Clear { key, generation, updated_at } => {
+            let .Some(idx) = find_session_by_key(eng.sessions, key) else { return }
+            let .Some(s) = take_session(mut eng.sessions, idx) else { return }
+            s.pending_out = std.bytes.Bytes.new()
+            s.last_sent_ns = 0u64
+            s.utf8_tail = std.bytes.Bytes.new()
+            s.history.clear()
+            s.generation = generation
+            s.sequence += 1u64
+            s.updated_at = updated_at
+            sync_meta(eng.metas, s)
+            if s.subs.len() > 0u64 {
+                let msg: str = cleared_chunk_json(s.thread_id, s.terminal_id, s.sequence)
+                emit_to_subs(mut eng, mut s, move msg)
+            }
+            eng.sessions.push_linear(move s)
+        },
+        .Close { thread_id, terminal_id } => {
+            let i: u64 = 0u64
+            while i < eng.sessions.len() {
+                let hit: bool = match terminal_id {
+                    .Some(tid) => eng.sessions[i].thread_id == thread_id && eng.sessions[i].terminal_id == tid,
+                    .None => eng.sessions[i].thread_id == thread_id,
+                }
+                if hit {
+                    let .Some(s) = take_session(mut eng.sessions, i) else { break }
+                    let closed_key: str = s.key.clone()
+                    let tid_out: str = s.terminal_id.clone()
+                    let th_out: str = s.thread_id.clone()
+                    drop_pty(mut eng.poller, mut s, true)
+                    remove_meta(eng.metas, closed_key)
+                    s.sequence += 1u64
+                    if s.subs.len() > 0u64 {
+                        let msg: str = closed_chunk_json(th_out, tid_out, s.sequence)
+                        send_meta_subs(eng.events, s.subs, move msg)
+                    }
+                    if eng.meta_subs.len() > 0u64 {
+                        let rm: str = metadata_remove_json(th_out, tid_out)
+                        send_meta_subs(eng.events, eng.meta_subs, move rm)
+                    }
+                    discard_session(move s)
+                } else {
+                    i += 1u64
+                }
+            }
+        },
+        .SubMetadata { conn, id } => {
+            eng.meta_subs.push(Sub { conn, id, observe: true, has_grid: false, cols: 0u16, rows: 0u16, unacked: 0u64, lagging: false })
+            emit_metadata_snapshot(eng.events, conn, id, eng.sessions)
+        },
+        .Leave { conn, id } => {
+            let _ = remove_sub_by_conn_id(mut eng.meta_subs, conn, id)
+            let n: u64 = eng.sessions.len()
+            for i in 0u64..n {
+                let .Some(s) = take_session(mut eng.sessions, 0u64) else { break }
+                let changed: bool = remove_sub_by_conn_id(mut s.subs, conn, id)
+                if changed {
+                    if s.status is .Running {
+                        let (gc, gr) = compute_shared_grid(s.subs, s.cols, s.rows)
+                        apply_grid_resize(mut eng, mut s, gc, gr)
+                    }
+                    update_pause_state(mut eng, mut s)
+                    if s.want_read && s.pending_out.len() > 0u64 {
+                        flush_output(mut eng, mut s, false)
+                    }
+                }
+                eng.sessions.push_linear(move s)
+            }
+        },
+        .LeaveAll { conn } => {
+            let _ = remove_sub_by_conn(mut eng.meta_subs, conn)
+            let n: u64 = eng.sessions.len()
+            for i in 0u64..n {
+                let .Some(s) = take_session(mut eng.sessions, 0u64) else { break }
+                let changed: bool = remove_sub_by_conn(mut s.subs, conn)
+                if changed {
+                    if s.status is .Running {
+                        let (gc, gr) = compute_shared_grid(s.subs, s.cols, s.rows)
+                        apply_grid_resize(mut eng, mut s, gc, gr)
+                    }
+                    update_pause_state(mut eng, mut s)
+                    if s.want_read && s.pending_out.len() > 0u64 {
+                        flush_output(mut eng, mut s, false)
+                    }
+                }
+                eng.sessions.push_linear(move s)
+            }
+        },
+        .Acked { conn, id } => {
+            let n: u64 = eng.sessions.len()
+            for i in 0u64..n {
+                let .Some(s) = take_session(mut eng.sessions, 0u64) else { break }
+                let caught_up_idx: Option<u64> = .None
+                let touched: bool = false
+                for j in 0u64..s.subs.len() {
+                    if s.subs[j].conn == conn && s.subs[j].id == id {
+                        touched = true
+                        if s.subs[j].unacked > 0u64 {
+                            s.subs[j].unacked -= 1u64
+                        }
+                        if s.subs[j].lagging && s.subs[j].unacked <= LOW_WATER {
+                            caught_up_idx = .Some(j)
+                        }
+                    }
+                }
+                if touched {
+                    if caught_up_idx is .Some(j) {
+                        // Flush pending output to history and healthy subs BEFORE clearing lagging,
+                        // so the fresh snapshot covers it with nothing missed or doubled.
+                        flush_output(mut eng, mut s, false)
+                        s.subs[j].lagging = false
+                        let snap: str = push_snapshot_chunk(s)
+                        send_stream(eng.events, s.subs[j].conn, s.subs[j].id, move snap)
+                        s.subs[j].unacked += 1u64
+                    }
+                    let was_paused: bool = !s.want_read
+                    update_pause_state(mut eng, mut s)
+                    if was_paused && s.want_read && s.pending_out.len() > 0u64 {
+                        flush_output(mut eng, mut s, false)
+                    }
+                }
+                eng.sessions.push_linear(move s)
+            }
+        },
+        .Shutdown => {
+            eng.stopping = true
+        },
+    }
+}
+
+priv fn drain_inbox(mut eng: Engine, inbox: std.sync.Channel<Inbox>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    loop {
+        match inbox.try_recv() {
+            .Ok(item) => handle_inbox_item(mut eng, move item),
+            .Err(_) => break,
+        }
+        if eng.stopping { break }
+    }
+}
+
+priv fn min_opt(a: Option<u64>, b: u64) -> Option<u64> {
+    match a {
+        .Some(cur) if cur <= b => .Some(cur),
+        _ => .Some(b),
+    }
+}
+
+priv fn process_timers(mut eng: Engine) -> Option<u64> needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let best: Option<u64> = .None
+    let n: u64 = eng.sessions.len()
+    for i in 0u64..n {
+        let .Some(s) = take_session(mut eng.sessions, 0u64) else { break }
+        if !s.want_read && s.paused_since_ns > 0u64 {
+            let stall_due: u64 = s.paused_since_ns + eng.config.stall_timeout_ns
+            if now_ns >= stall_due {
+                // Mark every stuck subscriber lagging so a sleeping laptop cannot freeze a build forever.
+                for j in 0u64..s.subs.len() {
+                    if !s.subs[j].lagging && s.subs[j].unacked > HIGH_WATER {
+                        s.subs[j].lagging = true
+                    }
+                }
+                s.want_read = true
+                s.paused_since_ns = 0u64
+                sync_interest(mut eng.poller, mut s)
+                if s.pending_out.len() > 0u64 {
+                    flush_output(mut eng, mut s, false)
+                }
+            } else {
+                best = min_opt(best, stall_due - now_ns)
+            }
+        }
+        if s.want_read && s.pending_out.len() > 0u64 {
+            let due: u64 = s.last_sent_ns + eng.config.coalesce_ns
+            if s.last_sent_ns == 0u64 || now_ns >= due {
+                flush_output(mut eng, mut s, false)
+            } else {
+                best = min_opt(best, due - now_ns)
+            }
+        }
+        if s.exiting {
+            let elapsed: u64 = if now_ns > s.exit_start_ns { now_ns - s.exit_start_ns } else { 0u64 }
+            let taken: Option<pty.Pty> = std.mem.replace(mut s.pty, .None)
+            match move taken {
+                .Some(p) => {
+                    let waited: Option<pty.ExitStatus> = pty.Pty.try_wait(mut p)
+                    put_pty(mut s, move p)
+                    match waited {
+                        .Some(st) => {
+                            s.exit = ExitInfo.from_pty(st)
+                            finish_exit(mut eng, mut s)
+                        },
+                        .None => {
+                            if elapsed >= EXIT_GIVEUP_NS {
+                                finish_exit(mut eng, mut s)
+                            } else {
+                                best = min_opt(best, EXIT_RETRY_NS)
+                            }
+                        },
+                    }
+                },
+                .None => {
+                    finish_exit(mut eng, mut s)
+                },
+            }
+        }
+        eng.sessions.push_linear(move s)
+    }
+    best
+}
+
+priv fn release_waker_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move opt =>
+        match move opt {
+            .Some(w) => w.release(),
+            .None => (),
+        }
+    }
+}
+
+pub fn run_engine(move arg: EngineArg) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let EngineArg { config, shell, shell_args, inbox, events, metas, waker_slot } = move arg
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
+            std.sync.Sink.release(move events)
+            std.sync.Shared.release_mutex(move metas)
+            release_waker_slot(move waker_slot)
+            return
+        },
+    }
+    let waker_opt: Option<std.sys.Waker> = (try poller.waker(std.sys.Token { raw: WAKE_TOKEN })).ok()
+    match move waker_opt {
+        .Some(w) => {
+            let prev: Option<std.sys.Waker> = std.sync.Shared.with_mutex(waker_slot) { mut slot =>
+                std.mem.replace(mut slot, .Some(move w))
+            }
+            match move prev {
+                .Some(old) => old.release(),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let eng: Engine = Engine {
+        config,
+        shell,
+        shell_args,
+        events,
+        metas,
+        poller,
+        sessions: Vec.new_linear<Session>(),
+        meta_subs: [],
+        next_token: 1u64,
+        scratch: std.bytes.Bytes.with_capacity(65_536u64),
+        stopping: false,
+    }
+
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(POLL_BATCH)
+    drain_inbox(mut eng, inbox)
+
+    while !eng.stopping {
+        let timeout_ns: Option<u64> = process_timers(mut eng)
+        let _ = try std.sys.Poll.wait(mut eng.poller, mut poll_events, timeout_ns)
+        let woke: bool = false
+        for ei in 0u64..poll_events.len() {
+            let ev: std.sys.PollEvent = poll_events[ei]
+            if ev.token.raw == WAKE_TOKEN {
+                woke = true
+                continue
+            }
+            let .Some(idx) = find_session_by_token(eng.sessions, ev.token.raw) else { continue }
+            let .Some(s) = take_session(mut eng.sessions, idx) else { continue }
+            if (ev.readable || ev.hangup || ev.error) && s.want_read {
+                read_session(mut eng, mut s)
+            }
+            if ev.writable && s.pty.is_some() {
+                write_session(mut eng, mut s)
+            }
+            eng.sessions.push_linear(move s)
+        }
+        if woke {
+            drain_inbox(mut eng, inbox)
+        }
+    }
+
+    let old_waker: Option<std.sys.Waker> = std.sync.Shared.with_mutex(waker_slot) { mut slot =>
+        std.mem.replace(mut slot, .None)
+    }
+    match move old_waker {
+        .Some(w) => w.release(),
+        .None => (),
+    }
+    release_waker_slot(move waker_slot)
+
+    let Engine { poller: pol, sessions, events: ev_sink, metas: m_ref, .. } = move eng
+    std.Vec.drain_with(move sessions) { move s =>
+        drop_pty(mut pol, mut s, true)
+        discard_session(move s)
+    }
+    let _ = try std.sys.Poll.close(mut pol)
+    std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
+    std.sync.Sink.release(move ev_sink)
+    std.sync.Shared.release_mutex(move m_ref)
+}

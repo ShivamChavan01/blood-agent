@@ -1,0 +1,155 @@
+/// Answers that don't depend on any chat: the configuration, and "nothing here" for features
+/// stage 1 doesn't have. The texts in `app/data` come from T3 Code (MIT, notice in `app/data/LICENSE`).
+namespace coreapp
+
+/// Facts about this machine that the templates in `app/data` need.
+pub struct Place {
+    pub data_dir: str,
+    pub home: str,
+    pub cwd: str,
+    pub host: str,
+    pub environment_id: str,
+    pub claude_version: str,
+    pub codex_version: str,
+    pub antigravity_version: str,
+}
+
+/// The templates with this machine's facts filled in. Only the time is added per answer.
+pub struct Fixed {
+    pub environment: str,
+    /// The configuration without the settings and shortcuts, which can change.
+    priv config: str,
+    /// The settings and shortcuts someone starts with.
+    pub defaults: str,
+    /// The entries of `claude` and `codex`, separated by commas.
+    priv providers: str,
+    priv antigravity: str,
+    /// Whether we have its models, or are waiting for them.
+    priv antigravity_known: bool,
+    priv antigravity_version: str,
+    priv home: str,
+    priv welcome: str,
+    priv id: str,
+}
+
+pub enum Reply {
+    /// One answer, then the request is over.
+    Value(str),
+    /// A first list of values on a subscription that stays open.
+    Open(str),
+    /// A subscription with nothing to say yet.
+    Quiet,
+    /// Not a fixed answer.
+    Unknown,
+}
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// The inside of a JSON string, for a placeholder in the middle of one.
+priv fn inside(s: str) -> str {
+    let q: str = quoted(s)
+    q[1u64..(q.len() - 1u64)].clone()
+}
+
+priv fn fill(template: str, p: Place) -> str {
+    template
+        .replace("@DATA@", inside(p.data_dir))
+        .replace("@HOME@", inside(p.home))
+        .replace("@CWD@", inside(p.cwd))
+        .replace("@HOST@", inside(p.host))
+        .replace("@ENV@", inside(p.environment_id))
+        .replace("@CODEX@", inside(p.codex_version))
+        .replace("@CLAUDE@", inside(p.claude_version))
+}
+
+pub fn Fixed.load(template_dir: str, p: Place) -> Fixed needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let environment: str = fill(std.sys.Fs.read_text(std.path.join(template_dir, "environment.json"))?, p)
+    let claude: str = fill(std.sys.Fs.read_text(std.path.join(template_dir, "claude.json"))?, p)
+    let other = fill(std.sys.Fs.read_text(std.path.join(template_dir, "codex.json"))?, p)
+    let available: Vec<str> = []
+    if p.claude_version != "unknown" { available.push(move claude) }
+    if p.codex_version != "unknown" { available.push(move other) }
+    let providers = std.text.join(available, ",")
+    let config: str = fill(std.sys.Fs.read_text(std.path.join(template_dir, "config.json"))?, p)
+        .replace("\"@ENVIRONMENT@\"", environment)
+    // T3 Code keeps Antigravity off until someone turns it on. Here it is on when `agy` is installed.
+    if p.antigravity_version != "unknown" {
+        config = config.replace("\"providerInstances\":{}", "\"providerInstances\":{\"antigravity\":{\"driver\":\"antigravity\",\"enabled\":true}}")
+    }
+    let defaults: str = config.clone()
+    config = part(config, "config")
+    config = config.replace(part(config, "settings"), "@SETTINGS@").replace(part(config, "keybindings"), "@KEYS@")
+    let project: str = std.path.file_name(p.cwd) ?? p.cwd
+    let welcome: str = "[{\"version\":1,\"sequence\":1,\"type\":\"welcome\",\"payload\":{\"environment\":$environment,\"cwd\":${quoted(p.cwd)},\"projectName\":${quoted(project)}}}]"
+    Fixed {
+        environment, config, defaults, providers, antigravity: "", antigravity_known: false, antigravity_version: p.antigravity_version.clone(), home: p.home.clone(),
+        welcome, id: p.environment_id.clone(),
+    }
+}
+
+/// Antigravity's models, as it last listed them. `options` is empty when it hasn't, and `problem` then
+/// says why, if we know.
+pub fn Fixed.set_antigravity(mut f: Fixed, options: str, problem: str) {
+    if f.antigravity_version == "unknown" { return }
+    f.antigravity_known = !options.is_empty()
+    f.antigravity = acp.antigravity_provider_entry(f.antigravity_version, "@NOW@", f.home, options, problem)
+}
+
+/// True when Antigravity is here and hasn't told its models. Then it is time to ask, once.
+pub fn Fixed.ask_antigravity(mut f: Fixed) -> bool {
+    if f.antigravity_version == "unknown" || f.antigravity_known { return false }
+    f.antigravity_known = true
+    true
+}
+
+/// Every agent on this machine, as a JSON array.
+pub fn Fixed.available(f: Fixed, now: str) -> str {
+    let between = if f.providers.is_empty() || f.antigravity.is_empty() { "" } else { "," }
+    "[${f.providers}$between${f.antigravity}]".replace("@NOW@", now)
+}
+
+/// The cookie's name is only known once the port is open.
+pub fn Fixed.set_cookie(mut f: Fixed, name: str) {
+    f.config = f.config.replace("@COOKIE@", inside(name))
+}
+
+/// The editors found on this machine, as a JSON array. Finding them takes a moment, so it is done once.
+pub fn Fixed.set_editors(mut f: Fixed, editors: str) {
+    f.config = f.config.replace("\"availableEditors\":[]", "\"availableEditors\":$editors")
+}
+
+/// The whole configuration the screen starts with.
+pub fn Fixed.config(f: Fixed, now: str, settings: str, keybindings: str) -> str {
+    f.config.replace("\"@PROVIDERS@\"", f.available(now)).replace("@NOW@", now).replace("@KEYS@", keybindings).replace("@SETTINGS@", settings)
+}
+
+/// The JSON of one field of an object.
+priv fn part(json: str, name: str) -> str {
+    let raw: Option<str> = try { .Some(std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?)) } catch { _ => .None }
+    raw ?? "{}"
+}
+
+pub fn Fixed.answer(f: Fixed, tag: str, payload: str, now: str) -> Reply {
+    match tag {
+        "subscribeServerLifecycle" => .Open(f.welcome.clone()),
+        "server.refreshProviders" => .Value("{\"providers\":${f.available(now)}}"),
+        "server.getProviderRuntimeModeLimits" => .Value("{\"limits\":[]}"),
+        "server.reportClientActivity" | "preview.reportProfiles" => .Value("null"),
+        "peerLinks.names" => .Value("{\"links\":[]}"),
+        "preview.list" => .Value("{\"sessions\":[],\"serverEpoch\":\"${f.id}\",\"revision\":0}"),
+        "subscribeProjectClones" => .Open("[[]]"),
+        "subscribeHtmlPreviewTheme" => .Open("[true]"),
+        "subscribeDiscoveredLocalServers" => .Open("[{\"servers\":[],\"scannedAt\":\"$now\",\"configuredUrlProbing\":false}]"),
+        "scheduledTasks.subscribe" => .Open("[{\"tasks\":[],\"timeZone\":\"UTC\"}]"),
+        "orchestration.subscribePromptSuggestion" => .Open("[null]"),
+        "subscribePreviewEvents" => .Quiet,
+        "provider.install.subscribe" => .Open("[{\"driver\":${instance(payload)},\"operationId\":null,\"phase\":\"idle\",\"downloadedBytes\":0,\"totalBytes\":null,\"version\":null,\"installedVersion\":null,\"canRemove\":false,\"message\":null}]"),
+        "provider.auth.subscribe" => .Open("[{\"instanceId\":${instance(payload)},\"phase\":\"idle\",\"flowId\":null,\"authorizationUrl\":null,\"expiresAt\":null,\"message\":null,\"interaction\":null,\"credentialOwner\":\"provider\"}]"),
+        _ => .Unknown,
+    }
+}
+
+priv fn instance(payload: str) -> str {
+    let id: Option<str> = try { std.json.Cursor.new(payload).opt_str("instanceId")? } catch { _ => .None }
+    quoted(id ?? "claudeAgent")
+}

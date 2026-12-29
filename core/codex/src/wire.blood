@@ -1,0 +1,192 @@
+/// The JSON-RPC lines written to `codex app-server`'s stdin.
+namespace codex
+
+priv fn text_of(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    text_of(move out)
+}
+
+/// Appends `,"key":"value"`, or nothing for an empty value.
+priv fn optional(mut out: std.bytes.Bytes, key: str, value: str) {
+    if value.len() == 0 { return }
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn request_line(id: u64, method: str, params: str) -> str {
+    "{\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
+}
+
+/// Notifications nobody here reads. Command output is among them: Codex sends it whole when the
+/// command ends, so its pieces would only pile up.
+priv const UNWANTED: str = r#"["account/rateLimits/updated","item/commandExecution/outputDelta","item/fileChange/outputDelta","item/fileChange/patchUpdated","item/mcpToolCall/progress","item/reasoning/summaryPartAdded","mcpServer/startupStatus/updated","remoteControl/status/changed","thread/readState/changed","thread/settings/updated","thread/status/changed","turn/diff/updated","turn/plan/updated"]"#
+
+priv fn initialize_line(id: u64) -> str {
+    request_line(id, "initialize", "{\"clientInfo\":{\"name\":\"blood\",\"title\":\"Blood\",\"version\":\"0.0.1\"},\"capabilities\":{\"experimentalApi\":true,\"optOutNotificationMethods\":$UNWANTED}}")
+}
+
+priv const INITIALIZED_LINE: str = "{\"method\":\"initialized\"}\n"
+
+priv fn account_line(id: u64) -> str {
+    request_line(id, "account/read", "{\"refreshToken\":false}")
+}
+
+/// In front of a thread that is to be left alone, and gone on from in a copy.
+priv const COPY: str = "fork:"
+
+/// `thread/start`, or `thread/resume` when `resume` names a thread, or `thread/fork` for a copy of one.
+priv fn open_line(id: u64, spec: Spec, resume: str) -> str {
+    let policy = policy_of(spec.mode)
+    let copy = resume.starts_with(COPY)
+    let source = if copy { resume[COPY.len()..resume.len()].clone() } else { resume.clone() }
+    let last = ""
+    if copy && (try std.text.find(source, "@")).ok() is .Some(at) {
+        last = source[at + 1..source.len()].clone()
+        source = source[0..at].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"cwd\":")
+    std.json.push_str(mut out, spec.cwd)
+    optional(mut out, "model", spec.model)
+    if resume.len() > 0 {
+        optional(mut out, "threadId", source)
+        optional(mut out, "lastTurnId", last)
+        // The chat already has the history, and it can be long.
+        out.push_str(",\"excludeTurns\":true")
+    }
+    out.push_str(",\"approvalPolicy\":")
+    out.push_str(policy.approval)
+    optional(mut out, "approvalsReviewer", policy.reviewer)
+    optional(mut out, "sandbox", policy.sandbox)
+    out.push_str("}")
+    request_line(id, if copy { "thread/fork" } else if resume.len() > 0 { "thread/resume" } else { "thread/start" }, text_of(move out))
+}
+
+/// Builds Codex `input` JSON array matching T3 Code's `CodexAdapter.ts`:
+/// text block with `[Attached <type> "<name>" is saved at: ...]` references, followed by
+/// `{"type":"image","url":"data:<mime>;base64,<data>"}` for each supported image.
+priv fn codex_input_json(prompt: str, attachments: str, attachments_dir: str) -> str needs { std.sys.Fs } {
+    if attachments.is_empty() || attachments == "[]" || attachments == "null" {
+        let out = std.bytes.Bytes.with_capacity(prompt.len() + 64u64)
+        out.push_str(r#"[{"type":"text","text":"#)
+        std.json.push_str(mut out, prompt)
+        out.push_str(r#","text_elements":[]}]"#)
+        return text_of(move out)
+    }
+    let text = prompt.clone()
+    let media = std.bytes.Bytes.new()
+    let cur = std.json.Cursor.new(attachments)
+    let is_arr = (try cur.kind()).ok() == .Some(.Array)
+    if is_arr {
+        loop {
+            let next = (try cur.next_elem()).ok() ?? .None
+            let .Some(item) = next else { break }
+            let att_type = (try item.str_or("type", "")).ok() ?? ""
+            let att_id = (try item.str_or("id", "")).ok() ?? ""
+            let name = (try item.str_or("name", "")).ok() ?? ""
+            let mime = (try item.str_or("mimeType", "")).ok() ?? ""
+            let path_opt: Option<str> = if attachments_dir.is_empty() {
+                .None
+            } else {
+                attach.resolve_by_id(attachments_dir, att_id)
+            }
+            let context = match path_opt {
+                .Some(ref_path) => "[Attached $att_type \"$name\" is saved at: $ref_path]",
+                .None => "[Attached $att_type \"$name\" is unavailable: could not resolve a saved path for attachment '$att_id'.]",
+            }
+            if !text.is_empty() {
+                text.push("\n\n")
+            }
+            text.push(context)
+            let .Some(path) = path_opt else { continue }
+            if att_type == "image" && attach.is_supported_image_mime(mime) {
+                let raw_opt = (try std.sys.Fs.read_regular_bounded(path, attach.MAX_IMAGE_BYTES)).ok()
+                if raw_opt is .Some(raw) {
+                    let bytes = raw.view_of()
+                    let media_type = attach.image_mime_from_bytes(bytes) ?? attach.base_mime_type(mime)
+                    let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+                    media.push_str(r#",{"type":"image","url":"#)
+                    std.json.push_str(mut media, "data:$media_type;base64,$b64")
+                    media.push_byte(125u8)
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + media.len() + 64u64)
+    out.push_str(r#"[{"type":"text","text":"#)
+    std.json.push_str(mut out, text)
+    out.push_str(r#","text_elements":[]}"#)
+    out.push_bytes(media.view_of())
+    out.push_byte(93u8)
+    text_of(move out)
+}
+
+/// `model` is the model the thread is on, used when `spec` names none.
+priv fn turn_line(id: u64, thread: str, spec: Spec, model: str, prompt: str, attachments: str, attachments_dir: str) -> str needs { std.sys.Fs } {
+    let policy = policy_of(spec.mode)
+    let input_json = codex_input_json(prompt, attachments, attachments_dir)
+    let out = std.bytes.Bytes.with_capacity(input_json.len() + 768)
+    out.push_str("{\"threadId\":")
+    std.json.push_str(mut out, thread)
+    out.push_str(",\"input\":")
+    out.push_str(input_json)
+    out.push_str(",\"summary\":\"auto\"")
+    optional(mut out, "cwd", spec.cwd)
+    optional(mut out, "model", spec.model)
+    optional(mut out, "effort", spec.effort)
+    out.push_str(",\"approvalPolicy\":")
+    out.push_str(policy.approval)
+    optional(mut out, "approvalsReviewer", policy.reviewer)
+    out.push_str(",\"sandboxPolicy\":")
+    out.push_str(policy.sandbox_policy)
+    let used = if spec.model.len() > 0 { spec.model.clone() } else { model.clone() }
+    // Sent both ways, so leaving plan mode takes effect.
+    if used.len() > 0 {
+        out.push_str(",\"collaborationMode\":{\"mode\":")
+        std.json.push_str(mut out, if spec.mode == "plan" { "plan" } else { "default" })
+        out.push_str(",\"settings\":{\"model\":")
+        std.json.push_str(mut out, used)
+        optional(mut out, "reasoning_effort", spec.effort)
+        out.push_str("}}")
+    }
+    out.push_str("}")
+    request_line(id, "turn/start", text_of(move out))
+}
+
+priv fn steer_line(id: u64, thread: str, turn: str, steer: PendingSteer, attachments_dir: str) -> str needs { std.sys.Fs } {
+    let input_json = codex_input_json(steer.prompt, steer.attachments, attachments_dir)
+    let out = std.bytes.Bytes.with_capacity(input_json.len() + 256)
+    out.push_str("{\"threadId\":")
+    std.json.push_str(mut out, thread)
+    out.push_str(",\"expectedTurnId\":")
+    std.json.push_str(mut out, turn)
+    out.push_str(",\"input\":")
+    out.push_str(input_json)
+    optional(mut out, "clientUserMessageId", steer.message)
+    out.push_str("}")
+    request_line(id, "turn/steer", text_of(move out))
+}
+
+priv fn interrupt_line(id: u64, thread: str, turn: str) -> str {
+    request_line(id, "turn/interrupt", "{\"threadId\":${json_string(thread)},\"turnId\":${json_string(turn)}}")
+}
+
+priv fn unsubscribe_line(id: u64, thread: str) -> str {
+    request_line(id, "thread/unsubscribe", "{\"threadId\":${json_string(thread)}}")
+}
+
+/// Answers a request of Codex's. `rpc` is its id as JSON.
+priv fn result_line(rpc: str, result: str) -> str {
+    "{\"id\":$rpc,\"result\":$result}\n"
+}
+
+priv fn refusal_line(rpc: str, message: str) -> str {
+    "{\"id\":$rpc,\"error\":{\"code\":-32601,\"message\":${json_string(message)}}}\n"
+}

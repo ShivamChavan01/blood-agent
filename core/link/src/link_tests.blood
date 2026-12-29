@@ -1,0 +1,802 @@
+/// Tests for envelope parsing/building, auth, path traversal, WebSocket loopback round trip,
+/// and slow client 16 MiB queue dropping.
+namespace link
+
+test "envelope parses Request, Interrupt, Ack, Ping and preserves raw payload slice" {
+    let raw = r#"{"_tag":"Request","id":42,"tag":"orchestration.subscribeShell","payload":{"compactShell":true,"nested":{"a":[1,2,3]}},"headers":[]}"#
+    let env = parse_client_envelope(raw)?
+    assert env == ClientEnvelope.Request {
+        id: 42u64,
+        tag: "orchestration.subscribeShell",
+        payload: r#"{"compactShell":true,"nested":{"a":[1,2,3]}}"#,
+    }
+
+    let intr = parse_client_envelope(r#"{"_tag":"Interrupt","requestId":7}"#)?
+    assert intr == ClientEnvelope.Interrupt { request_id: 7u64 }
+
+    let ack = parse_client_envelope(r#"{"_tag":"Ack","requestId":9}"#)?
+    assert ack == ClientEnvelope.Ack { request_id: 9u64 }
+
+    let ping = parse_client_envelope(r#"{"_tag":"Ping"}"#)?
+    assert ping == ClientEnvelope.Ping
+}
+
+test "envelope builders match contract shapes" {
+    assert build_chunk(3u64, r#"[{"kind":"ok"}]"#) == r#"{"_tag":"Chunk","requestId":3,"values":[{"kind":"ok"}]}"#
+    assert build_succeed(5u64, "null") == r#"{"_tag":"Exit","requestId":5,"exit":{"_tag":"Success","value":null}}"#
+    assert build_fail(6u64, r#"{"msg":"boom"}"#) == r#"{"_tag":"Exit","requestId":6,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"msg":"boom"}}]}}"#
+    assert pong_json() == r#"{"_tag":"Pong"}"#
+}
+
+test "auth pairing token is single-use, wrong token refused, session survives restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("link-auth-")?
+        let dir = tmp.path().clone()
+        defer { let _ = try tmp.close() }
+
+        let a1 = Auth.new(dir, 4888u16)?
+        defer a1.release()
+        let tok = a1.initial_token()
+        assert !tok.is_empty()
+
+        // Wrong token fails.
+        assert a1.exchange_pairing_token("wrong-token") is .None
+
+        // Valid token succeeds once.
+        let issued = a1.exchange_pairing_token(tok) ?? fail std.NotFound {}
+        assert a1.verify_session(issued.token) is .Some(_)
+
+        // Reusing the same token fails.
+        assert a1.exchange_pairing_token(tok) is .None
+
+        // Minting another pairing token works once.
+        let tok2 = a1.new_pairing_token()?
+        assert tok2 != tok
+        assert a1.exchange_pairing_token(tok2) is .Some(_)
+        assert a1.exchange_pairing_token(tok2) is .None
+
+        // Raw session token must not appear in sessions.txt.
+        let saved = std.sys.Fs.read_text(std.path.join(dir, "sessions.txt"))?
+        assert !saved.contains(issued.token)
+        assert saved.contains(sha256_hex(issued.token))
+
+        // Session file mode must be 0600 (owner rw only).
+        let st = std.sys.Fs.stat(std.path.join(dir, "sessions.txt"))?
+        if st.mode != 0u16 {
+            assert (st.mode & 0o077u16) == 0u16
+        }
+
+        // Restart: fresh Auth loads hashed session from disk.
+        let a2 = Auth.new(dir, 4888u16)?
+        defer a2.release()
+        assert a2.verify_session(issued.token) is .Some(_)
+        assert a2.verify_session("bogus-session") is .None
+    }
+}
+
+test "auth refuses non-loopback or wrong-port Origin and Host" {
+    assert check_same_origin(.Some("127.0.0.1:4800"), .Some("http://127.0.0.1:4800"), 4800u16)
+    assert check_same_origin(.Some("localhost:4800"), .Some("http://localhost:4800"), 4800u16)
+    assert check_same_origin(.Some("[::1]:4800"), .Some("http://[::1]:4800"), 4800u16)
+    assert check_same_origin(.Some("127.0.0.1:4800"), .None, 4800u16)
+
+    assert !check_same_origin(.Some("127.0.0.1:4800"), .Some("http://evil.example:4800"), 4800u16)
+    assert !check_same_origin(.Some("127.0.0.1:4800"), .Some("http://127.0.0.1:9999"), 4800u16)
+    assert !check_same_origin(.Some("evil.example:4800"), .None, 4800u16)
+    assert !check_same_origin(.Some("127.0.0.1:4801"), .Some("http://127.0.0.1:4801"), 4800u16)
+    assert !check_same_origin(.None, .Some("http://127.0.0.1:4800"), 4800u16)
+}
+
+test "static rejects raw, encoded, and symlink path traversal" {
+    assert is_safe_url_path("/assets/app-123.js")
+    assert is_safe_url_path("/pair")
+    assert !is_safe_url_path("/../secret")
+    assert !is_safe_url_path("/assets/%2e%2e/secret")
+    assert !is_safe_url_path("/assets/..%2fsecret")
+    assert !is_safe_url_path("/assets/%252e%252e/secret")
+    assert !is_safe_url_path("/assets/foo\\bar")
+    assert !is_safe_url_path("/assets/foo%00bar")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("link-static-")?
+        let root = tmp.path().clone()
+        defer { let _ = try tmp.close() }
+        let client_dir = std.path.join(root, "client")
+        std.sys.Fs.make_dir_all(std.path.join(client_dir, "assets"))?
+        std.sys.write_text(std.path.join(client_dir, "index.html"), "<html>ok</html>")?
+        std.sys.write_text(std.path.join(client_dir, "assets/app.js"), "console.log(1)")?
+        let secret = std.path.join(root, "secret.txt")
+        std.sys.write_text(secret, "TOPSECRET")?
+        let link_path = std.path.join(client_dir, "leak.txt")
+        let _ = try std.sys.Fs.symlink(secret, link_path)
+
+        let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+        let dummy_head = http.RequestHead {
+            method: .Get,
+            target: empty_span,
+            path_len: 0u32,
+            minor: 1u8,
+            headers: empty_span,
+            header_count: 0u32,
+            content_length: 0u64,
+            chunked: false,
+            keep_alive: false,
+        }
+        let dummy_req = http.Request.from_wire(http.WireRequest { head: dummy_head, body: empty_span }, std.bytes.Bytes.new())
+
+        let r_idx = serve_client_file(client_dir, "/pair", dummy_req)
+        assert r_idx.status == 200u16
+        assert (r_idx.header("Cache-Control") ?? "") == "no-cache"
+
+        let r_asset = serve_client_file(client_dir, "/assets/app.js", dummy_req)
+        assert r_asset.status == 200u16
+        assert (r_asset.header("Cache-Control") ?? "").contains("immutable")
+
+        let r_trav = serve_client_file(client_dir, "/../secret.txt", dummy_req)
+        assert r_trav.status == 400u16
+
+        let r_enc = serve_client_file(client_dir, "/%2e%2e/secret.txt", dummy_req)
+        assert r_enc.status == 400u16
+
+        let r_sym = serve_client_file(client_dir, "/leak.txt", dummy_req)
+        assert r_sym.status == 403u16 || r_sym.status == 404u16
+    }
+}
+
+priv fn raw_tcp_exchange(port: u16, req_text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req_text)?
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut buf, 16_384u64)?
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn extract_cookie_pair(http_resp: str) -> str {
+    let lines = http_resp.lines()
+    for i in 0u64..lines.len() {
+        let l = lines[i]
+        if l.starts_with("Set-Cookie: ") || l.starts_with("set-cookie: ") {
+            let val: view str = l[12..]
+            let semi = (try val.find(";")).ok() ?? val.len()
+            let pair: view str = val[0..semi]
+            return pair.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn read_one_ws_text(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let dec = http.ws_decode_frame(rx.view_of(), 1_048_576u64)
+        match move dec {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    return std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                }
+            },
+            .Incomplete => {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
+                if n == 0u64 { return "" }
+            },
+            _ => return "",
+        }
+    }
+}
+
+test "HTTP auth, Origin rejection, 426, and WebSocket round trip over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("link-ws-")?
+        let root = tmp.path().clone()
+        defer { let _ = try tmp.close() }
+        let client_dir = std.path.join(root, "client")
+        let data_dir = std.path.join(root, "data")
+        std.sys.Fs.make_dir_all(client_dir)?
+        std.sys.write_text(std.path.join(client_dir, "index.html"), "<html>hi</html>")?
+
+        let ch: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        let hub = Hub.new()
+        defer hub.release()
+        let cfg = Config {
+            port: 0u16,
+            client_dir,
+            environment_json: r#"{"environmentId":"test-env"}"#,
+            data_dir,
+        }
+        let (bound, handle) = bind(cfg, move sink, hub.share())?
+        defer handle.release()
+        let port = handle.port()
+        let token = hub.pairing_token()
+        let bch: std.sync.Channel<BoundLink> = std.sync.Channel.new(1u64)
+        match bch.try_send(move bound) {
+            .Ok(()) => {},
+            .Err(err) => {
+                match move err {
+                    .Full { item } => item.close(),
+                    .Closed { item } => item.close(),
+                }
+            },
+        }
+        defer {
+            std.sync.Channel.close_drain(move bch) { move b => b.close() }
+        }
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try bch.recv()) {
+                    .Ok(b) => { let _ = try { b.run()? } catch { _ => () } },
+                    .Err(_) => {},
+                }
+            }
+            defer {
+                handle.shutdown()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            // 1. Wrong orchestrationProtocol -> 426.
+            let r426 = raw_tcp_exchange(port, "GET /ws?orchestrationProtocol=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+            assert r426.starts_with("HTTP/1.1 426")
+
+            // 2. Signed-out session check.
+            let r_unauth = raw_tcp_exchange(port, "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+            assert r_unauth.contains(r#""authenticated":false"#)
+
+            // 3. Bad Origin on POST browser-session -> 403.
+            let bad_body = "{\"credential\":\"$token\"}"
+            let r_orig = raw_tcp_exchange(port, "POST /api/auth/browser-session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: ${bad_body.len()}\r\nConnection: close\r\n\r\n$bad_body")?
+            assert r_orig.starts_with("HTTP/1.1 403")
+
+            // 4. Valid pairing token -> 200 + Set-Cookie.
+            let r_login = raw_tcp_exchange(port, "POST /api/auth/browser-session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${bad_body.len()}\r\nConnection: close\r\n\r\n$bad_body")?
+            assert r_login.starts_with("HTTP/1.1 200")
+            let cookie = extract_cookie_pair(r_login)
+            assert cookie.starts_with("t3_session_")
+
+            // 5. Connect WebSocket with valid session cookie.
+            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+            let ws_fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move ws_fd)
+            let up_req = "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            std.sys.Net.send(ws_fd, up_req)?
+            let rx = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(ws_fd, mut rx, 4096u64)?
+            let rx_str = std.text.from_utf8_slice(rx.view_of())?
+            let head_end = (try rx_str.find("\r\n\r\n")).ok() ?? fail std.NotFound {}
+            let head_str = std.text.from_utf8_slice(rx.view_range(0u64, head_end))?
+            assert head_str.starts_with("HTTP/1.1 101")
+            assert head_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            rx.consume(head_end + 4u64)
+
+            // Opened event arrives.
+            let ev_open = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            let conn_id = match ev_open {
+                .Opened { conn } => conn,
+                _ => fail std.NotFound {},
+            }
+
+            // JSON Ping answered directly with Pong.
+            let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            let ping_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, r#"{"_tag":"Ping"}"#, .Some(mask))
+            std.sys.Net.send(ws_fd, ping_frame.view_of())?
+            let pong_msg = read_one_ws_text(ws_fd, mut rx)?
+            assert pong_msg == r#"{"_tag":"Pong"}"#
+
+            // Request delivered to owner with raw payload; Hub.chunk + Hub.succeed delivered back.
+            let req_json = r#"{"_tag":"Request","id":11,"tag":"ping.op","payload":{"x":99},"headers":[]}"#
+            let req_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, req_json, .Some(mask))
+            std.sys.Net.send(ws_fd, req_frame.view_of())?
+            let ev_req = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            match ev_req {
+                .Request { conn, id, tag, payload } => {
+                    assert conn == conn_id
+                    assert id == 11u64
+                    assert tag == "ping.op"
+                    assert payload == r#"{"x":99}"#
+                },
+                _ => assert false,
+            }
+
+            hub.chunk(conn_id, 11u64, r#"[{"step":1}]"#)
+            let chunk_msg = read_one_ws_text(ws_fd, mut rx)?
+            assert chunk_msg == r#"{"_tag":"Chunk","requestId":11,"values":[{"step":1}]}"#
+
+            hub.succeed(conn_id, 11u64, r#"{"done":true}"#)
+            let exit_msg = read_one_ws_text(ws_fd, mut rx)?
+            assert exit_msg == r#"{"_tag":"Exit","requestId":11,"exit":{"_tag":"Success","value":{"done":true}}}"#
+
+            // Fragmented Request (2 frames).
+            let f1 = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, r#"{"_tag":"Request","id":12,"tag":"frag","#, .Some(mask))
+            let f2 = http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, r#""payload":{"ok":true},"headers":[]}"#, .Some(mask))
+            std.sys.Net.send(ws_fd, f1.view_of())?
+            std.sys.Net.send(ws_fd, f2.view_of())?
+            let ev_frag = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            match ev_frag {
+                .Request { conn, id, tag, payload } => {
+                    assert conn == conn_id
+                    assert id == 12u64
+                    assert tag == "frag"
+                    assert payload == r#"{"ok":true}"#
+                },
+                _ => assert false,
+            }
+
+            // Close frame triggers Closed event exactly once.
+            let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .Some(mask))
+            std.sys.Net.send(ws_fd, close_frame.view_of())?
+            let ev_close = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            match ev_close {
+                .Closed { conn } => assert conn == conn_id,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "slow client exceeding 16 MiB outbound queue is dropped" {
+    let hub = Hub.new()
+    defer hub.release()
+    let conn = hub_alloc_conn(hub)
+    let big = std.bytes.Bytes.with_capacity(1_048_576u64)
+    for _ in 0u64..1_048_576u64 { big.push_byte(97u8) }
+    let big_str = std.bytes.Bytes.into_str_lossy(move big)
+    let chunk_val = "[\"$big_str\"]"
+    for _ in 0u64..18u64 {
+        hub.chunk(conn, 1u64, chunk_val)
+    }
+    let marked_closing = std.sync.Shared.with_mutex(hub.inner) { st =>
+        match st.queues.get_view(conn) {
+            .Some(q) => q.closing && q.queued_bytes == 0u64,
+            .None => false,
+        }
+    }
+    assert marked_closing
+}
+
+priv fn raw_tcp_read_all(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65_536u64)?
+        if n == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn http_get_full(port: u16, path: str, extra_headers: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n${extra_headers}Connection: close\r\n\r\n")?
+    let raw = raw_tcp_read_all(fd)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn hex_number(s: str) -> Option<u64> {
+    let n: u64 = 0u64
+    let digits: [u8] = s
+    for i in 0u64..digits.len() {
+        let b: u8 = digits[i]
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 } else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 } else { return .None }
+        n = n * 16u64 + d.to_u64()
+    }
+    .Some(n)
+}
+
+priv fn dechunk_body(raw_body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let bytes: [u8] = raw_body
+    loop {
+        let crlf: i64 = -1i64
+        let i = pos
+        while i + 1u64 < bytes.len() {
+            if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 { crlf = i.to_i64(); break }
+            i += 1u64
+        }
+        if crlf < 0i64 { break }
+        let sz_s: view str = raw_body[pos..crlf.to_u64()]
+        let sz = hex_number(sz_s.to_owned()) ?? break
+        pos = crlf.to_u64() + 2u64
+        if sz == 0u64 { break }
+        if pos + sz > bytes.len() { break }
+        out.push_bytes(bytes[pos..(pos + sz)])
+        pos += sz + 2u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "streaming upload, auth/origin checks, expired/altered link, Range, and SVG/HTML CSP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("link-att-")?
+        let root = tmp.path().clone()
+        defer { let _ = try tmp.close() }
+        let client_dir = std.path.join(root, "client")
+        let data_dir = std.path.join(root, "data")
+        std.sys.Fs.make_dir_all(client_dir)?
+        std.sys.write_text(std.path.join(client_dir, "index.html"), "<html>ok</html>")?
+
+        let ch: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        let hub = Hub.new()
+        defer hub.release()
+        let cfg = Config {
+            port: 0u16,
+            client_dir,
+            environment_json: r#"{"environmentId":"test-env"}"#,
+            data_dir,
+        }
+        let (bound, handle) = bind(cfg, move sink, hub.share())?
+        defer handle.release()
+        let kept = bound.files()
+        defer kept.release()
+        let port = handle.port()
+        let pair_tok = hub.pairing_token()
+
+        let bch: std.sync.Channel<BoundLink> = std.sync.Channel.new(1u64)
+        match bch.try_send(move bound) {
+            .Ok(()) => {},
+            .Err(err) => {
+                match move err {
+                    .Full { item } => item.close(),
+                    .Closed { item } => item.close(),
+                }
+            },
+        }
+        defer {
+            std.sync.Channel.close_drain(move bch) { move b => b.close() }
+        }
+        let store = kept.share()
+        defer store.release()
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try bch.recv()) {
+                    .Ok(b) => { let _ = try { b.run()? } catch { _ => () } },
+                    .Err(_) => {},
+                }
+            }
+            defer {
+                handle.shutdown()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            // Sign in to get a session cookie.
+            let login_body = "{\"credential\":\"$pair_tok\"}"
+            let r_login = raw_tcp_exchange(port, "POST /api/auth/browser-session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${login_body.len()}\r\nConnection: close\r\n\r\n$login_body")?
+            assert r_login.starts_with("HTTP/1.1 200")
+            let cookie = extract_cookie_pair(r_login)
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+            // Upload an SVG (inline CSP test) and HTML (sandbox without allow-same-origin).
+            let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+            let svg_up = store.create_upload_url("{\"type\":\"file\",\"name\":\"evil.svg\",\"mimeType\":\"image/svg+xml\",\"sizeBytes\":${svg.len()}}", now_ms, false)
+            assert svg_up.ok
+            let svg_id = std.json.Cursor.new(svg_up.body).str_or("attachmentId", "")?
+            let svg_path = std.json.Cursor.new(svg_up.body).str_or("relativeUrl", "")?
+
+            // 1. Unauthenticated upload -> 401.
+            let r_noauth_up = raw_tcp_exchange(port, "POST $svg_path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nContent-Length: ${svg.len()}\r\nConnection: close\r\n\r\n$svg")?
+            assert r_noauth_up.starts_with("HTTP/1.1 401")
+
+            // 2. Bad origin upload -> 403.
+            let r_orig_up = raw_tcp_exchange(port, "POST $svg_path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.example\r\nCookie: $cookie\r\nContent-Length: ${svg.len()}\r\nConnection: close\r\n\r\n$svg")?
+            assert r_orig_up.starts_with("HTTP/1.1 403")
+
+            // 3. Altered upload token -> 404.
+            let r_bad_tok = raw_tcp_exchange(port, "POST ${svg_path}Z HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie\r\nContent-Length: ${svg.len()}\r\nConnection: close\r\n\r\n$svg")?
+            assert r_bad_tok.starts_with("HTTP/1.1 404")
+
+            // 4. Valid authenticated SVG upload -> 204.
+            let r_svg_ok = raw_tcp_exchange(port, "POST $svg_path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie\r\nContent-Length: ${svg.len()}\r\nConnection: close\r\n\r\n$svg")?
+            assert r_svg_ok.starts_with("HTTP/1.1 204")
+
+            // 5. Large 5 MiB streamed upload (in 64 KiB chunks) -> 204.
+            let big_total: u64 = 5u64 * 1024u64 * 1024u64
+            let big_up = store.create_upload_url("{\"type\":\"file\",\"name\":\"large.bin\",\"mimeType\":\"application/octet-stream\",\"sizeBytes\":$big_total}", now_ms, false)
+            let big_id = std.json.Cursor.new(big_up.body).str_or("attachmentId", "")?
+            let big_url = std.json.Cursor.new(big_up.body).str_or("relativeUrl", "")?
+            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+            let ufd = std.sys.Net.connect(addr, .None)?
+            let big_resp = try {
+                std.sys.Net.send(ufd, "POST $big_url HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie\r\nContent-Length: $big_total\r\nConnection: close\r\n\r\n")?
+                let piece = std.bytes.Bytes.with_capacity(65_536u64)
+                for _ in 0u64..65_536u64 { piece.push_byte(0x5au8) }
+                let left = big_total
+                while left > 0u64 {
+                    let take = if left > 65_536u64 { 65_536u64 } else { left }
+                    std.sys.Net.send(ufd, piece.view_range(0u64, take))?
+                    left -= take
+                }
+                std.text.from_utf8_lossy(raw_tcp_read_all(ufd)?.view_of())
+            }
+            std.sys.Net.close_quiet(move ufd)
+            assert (big_resp? ).starts_with("HTTP/1.1 204")
+
+            // Verify asset URL for SVG has nosniff + SVG CSP.
+            let svg_asset = store.create_asset_url("{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"$svg_id\",\"fileName\":\"evil.svg\",\"disposition\":\"inline\"}}", now_ms) ?? fail std.NotFound {}
+            let svg_aurl = std.json.Cursor.new(svg_asset.body).str_or("relativeUrl", "")?
+
+            // 6. Unauthenticated GET asset -> 401.
+            let r_noauth_get = http_get_full(port, svg_aurl, "")?
+            assert r_noauth_get.starts_with("HTTP/1.1 401")
+
+            // 7. Altered asset token -> 404.
+            let r_bad_asset = http_get_full(port, svg_aurl.replace("/evil.svg", "X/evil.svg"), "Cookie: $cookie\r\n")?
+            assert r_bad_asset.starts_with("HTTP/1.1 404")
+
+            // 8. Authenticated SVG GET -> 200 + nosniff + CSP sandbox without allow-same-origin.
+            let r_svg = http_get_full(port, svg_aurl, "Cookie: $cookie\r\n")?
+            assert r_svg.starts_with("HTTP/1.1 200")
+            assert r_svg.contains("X-Content-Type-Options: nosniff")
+            assert r_svg.contains("default-src 'none'")
+            assert r_svg.contains("sandbox")
+            assert !r_svg.contains("allow-same-origin")
+
+            // 9. Range request on large.bin -> 206 partial content.
+            let big_asset = store.create_asset_url("{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"$big_id\",\"fileName\":\"large.bin\"}}", now_ms) ?? fail std.NotFound {}
+            let big_aurl = std.json.Cursor.new(big_asset.body).str_or("relativeUrl", "")?
+            let r_range = http_get_full(port, big_aurl, "Cookie: $cookie\r\nRange: bytes=0-9\r\n")?
+            assert r_range.starts_with("HTTP/1.1 206")
+            assert r_range.contains("Content-Range: bytes 0-9/$big_total")
+            assert r_range.contains("Content-Disposition: attachment;")
+            assert r_range.contains("X-Content-Type-Options: nosniff")
+            let sep = (try r_range.find("\r\n\r\n")).ok() ?? fail std.NotFound {}
+            let body_part: view str = r_range[(sep + 4u64)..]
+            let decoded = dechunk_body(body_part.to_owned())
+            assert decoded.len() == 10u64
+
+            // 10. Unsatisfiable Range -> 416.
+            let r_416 = http_get_full(port, big_aurl, "Cookie: $cookie\r\nRange: bytes=999999999-\r\n")?
+            assert r_416.starts_with("HTTP/1.1 416")
+        }
+    }
+}
+
+priv fn http_post_json(port: u16, path: str, cookie: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ck = if cookie.is_empty() { "" } else { "Cookie: $cookie\r\n" }
+    raw_tcp_exchange(port, "POST $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n${ck}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+priv fn http_response_body(resp: str) -> str {
+    let sep = (try resp.find("\r\n\r\n")).ok() ?? return ""
+    let head: view str = resp[0u64..sep]
+    let rest: view str = resp[(sep + 4u64)..]
+    if !head.contains("chunked") { return rest.to_owned() }
+    dechunk_body(rest.to_owned())
+}
+
+test "pairing links: create, list live, single-use, case-insensitive, revoke, hashed-only persistence, and legacy sessions.txt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("link-pair-")?
+        let dir = tmp.path().clone()
+        defer { let _ = try tmp.close() }
+
+        // Seed a legacy 3-column sessions.txt and verify it still loads.
+        let legacy_hash = sha256_hex("legacy-raw-token")
+        let future_s = (std.sys.Clock.wall().ns / 1_000_000_000i64) + 3600i64
+        std.sys.write_text(std.path.join(dir, "sessions.txt"), "$legacy_hash legacy-sid $future_s\n")?
+
+        let a = Auth.new(dir, 4725u16)?
+        defer a.release()
+        assert a.verify_session("legacy-raw-token") is .Some(_)
+
+        // Create a 12-char pairing link (5-minute TTL).
+        let link = a.create_pairing_link("Laptop B", ALL_GRANTS, .None)?
+        assert link.credential.len() == 12u64
+        assert link.label == "Laptop B"
+
+        // Raw pairing code must NOT appear on disk; only its SHA-256 hex digest.
+        let saved_links = std.sys.Fs.read_text(std.path.join(dir, "pairing_links.txt"))?
+        assert !saved_links.contains(link.credential)
+        assert saved_links.contains(sha256_hex(link.credential))
+
+        // Verify mode 0600 on pairing_links.txt.
+        let st = std.sys.Fs.stat(std.path.join(dir, "pairing_links.txt"))?
+        if st.mode != 0u16 {
+            assert (st.mode & 0o077u16) == 0u16
+        }
+
+        // Snapshot lists the new pairing link.
+        let snap = a.access_snapshot_json("legacy-sid")
+        assert snap.contains("\"id\":\"${link.id}\"")
+        assert snap.contains("\"label\":\"Laptop B\"")
+
+        // Exchange works case-insensitively once, and fails on second try.
+        let lower_code = ""
+        for i in 0u64..link.credential.len() {
+            let b = link.credential.byte(i)
+            let out_b = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(out_b)
+            lower_code.push(std.bytes.Bytes.into_str_lossy(move one))
+        }
+        let issued = a.exchange_pairing_token(lower_code) ?? fail std.NotFound {}
+        assert a.exchange_pairing_token(link.credential) is .None
+        assert a.verify_session(issued.token) is .Some(_)
+
+        // Revoking a second link stops it from being exchanged.
+        let link2 = a.create_pairing_link("Phone", "orchestration:read", .None)?
+        assert a.revoke_pairing_link(link2.id, .None)
+        assert !a.revoke_pairing_link(link2.id, .None)
+        assert a.exchange_pairing_token(link2.credential) is .None
+    }
+}
+
+test "sharing & access HTTP + live subscribeAuthAccess stream + instant WS disconnect on revoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("link-access-")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path().clone()
+        let client_dir = std.path.join(dir, "client")
+        std.sys.Fs.make_dir_all(client_dir)?
+        std.sys.write_text(std.path.join(client_dir, "index.html"), "<html>ok</html>")?
+
+        let ch: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        let hub = Hub.new()
+        defer hub.release()
+        let cfg = Config {
+            port: 4726u16,
+            client_dir,
+            environment_json: r#"{"environmentId":"env-test"}"#,
+            data_dir: dir,
+        }
+        let (bound, handle) = bind(cfg, move sink, hub.share())?
+        defer handle.release()
+        let bch: std.sync.Channel<BoundLink> = std.sync.Channel.new(1u64)
+        match bch.try_send(move bound) {
+            .Ok(()) => {},
+            .Err(err) => {
+                match move err {
+                    .Full { item } => item.close(),
+                    .Closed { item } => item.close(),
+                }
+            },
+        }
+        defer {
+            std.sync.Channel.close_drain(move bch) { move b => b.close() }
+        }
+        let port = handle.port()
+        let tok1 = hub.pairing_token()
+        let tok2 = hub.new_pairing_token()?
+        assert !tok1.is_empty() && !tok2.is_empty()
+
+        scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                match (try bch.recv()) {
+                    .Ok(b) => { let _ = try { b.run()? } catch { _ => () } },
+                    .Err(_) => {},
+                }
+            }
+            defer {
+                handle.shutdown()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // Login session A and session B.
+            let login_a = http_post_json(port, "/api/auth/browser-session", "", "{\"credential\":\"$tok1\"}")?
+            assert login_a.starts_with("HTTP/1.1 200")
+            let cookie_a = extract_cookie_pair(login_a)
+            let login_b = http_post_json(port, "/api/auth/browser-session", "", "{\"credential\":\"$tok2\"}")?
+            assert login_b.starts_with("HTTP/1.1 200")
+            let cookie_b = extract_cookie_pair(login_b)
+
+            // Fetch own sessionId for A and B.
+            let sess_a_resp = http_get_full(port, "/api/auth/session", "Cookie: $cookie_a\r\n")?
+            let sid_a = std.json.Cursor.new(http_response_body(sess_a_resp)).str_or("sessionId", "")?
+            let sess_b_resp = http_get_full(port, "/api/auth/session", "Cookie: $cookie_b\r\n")?
+            let sid_b = std.json.Cursor.new(http_response_body(sess_b_resp)).str_or("sessionId", "")?
+            assert !sid_a.is_empty() && !sid_b.is_empty() && sid_a != sid_b
+
+            // Open WS for session A and WS for session B.
+            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+            let ws_a = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move ws_a)
+            std.sys.Net.send(ws_a, "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie_a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+            let rx_a = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(ws_a, mut rx_a, 4096u64)?
+            let head_end_a = (try std.text.from_utf8_slice(rx_a.view_of())?.find("\r\n\r\n")).ok() ?? fail std.NotFound {}
+            assert std.text.from_utf8_slice(rx_a.view_range(0u64, head_end_a))?.starts_with("HTTP/1.1 101")
+            rx_a.consume(head_end_a + 4u64)
+
+            let ws_b = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move ws_b)
+            std.sys.Net.send(ws_b, "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nCookie: $cookie_b\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+            let rx_b = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(ws_b, mut rx_b, 4096u64)?
+            let head_end_b = (try std.text.from_utf8_slice(rx_b.view_of())?.find("\r\n\r\n")).ok() ?? fail std.NotFound {}
+            assert std.text.from_utf8_slice(rx_b.view_range(0u64, head_end_b))?.starts_with("HTTP/1.1 101")
+            rx_b.consume(head_end_b + 4u64)
+
+            let _ = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            let _ = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+
+            // Subscribe to auth access on session A.
+            let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            let sub_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, r#"{"_tag":"Request","id":55,"tag":"subscribeAuthAccess","payload":{},"headers":[]}"#, .Some(mask))
+            std.sys.Net.send(ws_a, sub_frame.view_of())?
+            let snap_msg = read_one_ws_text(ws_a, mut rx_a)?
+            assert snap_msg.contains("\"type\":\"snapshot\"")
+            assert snap_msg.contains(sid_a)
+            assert snap_msg.contains(sid_b)
+
+            // Cannot revoke own current session -> 403 current_session_revoke_not_allowed.
+            let self_rev = http_post_json(port, "/api/auth/clients/revoke", cookie_a, "{\"sessionId\":\"$sid_a\"}")?
+            assert self_rev.starts_with("HTTP/1.1 403")
+            assert self_rev.contains("current_session_revoke_not_allowed")
+
+            // Create pairing link via HTTP -> live pairingLinkUpserted arrives on WS A.
+            let created_resp = http_post_json(port, "/api/auth/pairing-token", cookie_a, "{\"label\":\"Tablet\"}")?
+            assert created_resp.starts_with("HTTP/1.1 200")
+            let created_id = std.json.Cursor.new(http_response_body(created_resp)).str_or("id", "")?
+            let up_msg = read_one_ws_text(ws_a, mut rx_a)?
+            assert up_msg.contains("\"type\":\"pairingLinkUpserted\"")
+            assert up_msg.contains(created_id)
+
+            // Revoke pairing link via HTTP -> live pairingLinkRemoved arrives on WS A.
+            let rev_link_resp = http_post_json(port, "/api/auth/pairing-links/revoke", cookie_a, "{\"id\":\"$created_id\"}")?
+            assert rev_link_resp.starts_with("HTTP/1.1 200")
+            assert rev_link_resp.contains("\"revoked\":true")
+            let rm_link_msg = read_one_ws_text(ws_a, mut rx_a)?
+            assert rm_link_msg.contains("\"type\":\"pairingLinkRemoved\"")
+            assert rm_link_msg.contains(created_id)
+
+            // Revoke session B via HTTP -> live clientRemoved arrives on WS A AND WS B is closed immediately.
+            let rev_b_resp = http_post_json(port, "/api/auth/clients/revoke", cookie_a, "{\"sessionId\":\"$sid_b\"}")?
+            assert rev_b_resp.starts_with("HTTP/1.1 200")
+            assert rev_b_resp.contains("\"revoked\":true")
+            let rm_b_msg = read_one_ws_text(ws_a, mut rx_a)?
+            assert rm_b_msg.contains("\"type\":\"clientRemoved\"")
+            assert rm_b_msg.contains(sid_b)
+
+            // Session B's open WS must close (Closed event delivered to owner) and its cookie is rejected.
+            let closed_ev = ch.recv_timeout(2_000_000_000u64).ok() ?? fail std.NotFound {}
+            assert closed_ev is .Closed { .. }
+            let after_rev = http_get_full(port, "/api/auth/session", "Cookie: $cookie_b\r\n")?
+            assert after_rev.contains("\"authenticated\":false")
+
+            // Unauthenticated POST to pairing-token is rejected with 401.
+            let unauth_post = http_post_json(port, "/api/auth/pairing-token", "", "{}")?
+            assert unauth_post.starts_with("HTTP/1.1 401")
+        }
+    }
+}
+
+test "a browser may do only what its link allowed, and passes on no more than it has" {
+    let read = "orchestration:read,filesystem:read,access:read"
+    for tag in ["orchestration.subscribeShell", "orchestration.searchThreads", "subscribeVcsStatus", "projects.readFile", "subscribeAuthAccess", "vcs.listRefs"] {
+        assert missing_grant(read, tag, "{}") == ""
+        assert missing_grant(ALL_GRANTS, tag, "{}") == ""
+    }
+    for tag in ["orchestration.dispatchCommand", "orchestration.launchThread", "projects.writeFile", "projects.mutate", "terminal.open", "terminal.write", "git.runStackedAction", "vcs.switchRef", "server.updateSettings", "attachments.createUploadUrl", "something.new"] {
+        assert missing_grant(read, tag, "{}") != ""
+        assert missing_grant(ALL_GRANTS, tag, "{}") == ""
+    }
+    assert missing_grant("orchestration:read", "assets.createUrl", r#"{"resource":{"_tag":"attachment","attachmentId":"a"}}"#) == ""
+    assert missing_grant("orchestration:read", "assets.createUrl", r#"{"resource":{"_tag":"workspace-file","path":"/etc/passwd"}}"#) == "filesystem:read"
+    assert missing_grant("", "orchestration.subscribeShell", "{}") == "orchestration:read"
+    assert granted(read, ["orchestration:read", "orchestration:read"]) == .Some("orchestration:read")
+    assert granted(read, ["orchestration:read", "terminal:operate"]) is .None
+    assert granted(ALL_GRANTS, ["made:up"]) is .None
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("link-grants-")?
+        defer { let _ = try tmp.close() }
+        let a = Auth.new(tmp.path(), 4727u16)?
+        defer a.release()
+        let link = a.create_pairing_link("Tablet", read, .None)?
+        let used = a.exchange_pairing_token_with_hub(link.credential, "Mozilla/5.0 (Linux; Android 16; Pixel) AppleWebKit/537.36 Chrome/150.0 Mobile Safari/537.36", .None) ?? fail std.NotFound {}
+        assert used.grants == read
+        // It is still limited after a restart.
+        let b = Auth.new(tmp.path(), 4727u16)?
+        defer b.release()
+        let info = b.verify_session(used.token) ?? fail std.NotFound {}
+        assert info.grants == read
+        let shown = b.access_snapshot_json(info.session_id)
+        assert shown.contains(r#""permissions":["orchestration:read","filesystem:read","access:read"]"#)
+        assert shown.contains(r#""client":{"deviceType":"mobile","label":"Tablet","os":"Android","browser":"Chrome"}"#)
+    }
+}

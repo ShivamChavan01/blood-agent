@@ -1,0 +1,189 @@
+/// Tiny demo binary (`link.demo.main`) for verifying T3 Code's real web screen against `link`.
+/// Serves `client_dir` (defaulting to the nightly client directory on the test machine), answers
+/// `subscribeServerConfig` with the first recorded value from `fixtures/screen/first-start.jsonl`,
+/// answers `orchestration.subscribeShell` with its recorded chunk values, and answers every other
+/// request with a Failure envelope.
+namespace link.demo
+
+priv const DEFAULT_CLIENT_DIR: str = "/data/home/t3night/home/runtime/versions/0.1.19-nightly.20261228.6924/client"
+priv const DEFAULT_FIXTURES_DIR: str = "fixtures/screen"
+
+priv struct RecordedAnswers {
+    priv environment_json: str,
+    priv server_config_values: str,
+    priv shell_values_list: Vec<str>,
+    priv lifecycle_values: str,
+}
+
+/// Loads `environment_json` from `http.json` and the recorded chunk `values` arrays from
+/// `first-start.jsonl`.
+priv fn load_recorded(fixtures_dir: str) -> RecordedAnswers needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let http_path = std.path.join(fixtures_dir, "http.json")
+    let http_text = std.sys.Fs.read_text(http_path)?
+    let hcur = std.json.Cursor.new(http_text)
+    let env_json = ""
+    while hcur.next_elem()? is .Some(item) {
+        let u = item.opt_str("url")? ?? ""
+        if u == "/.well-known/t3/environment" {
+            let resp_raw = item.field("response")?.raw()?
+            env_json = std.text.from_utf8_slice(resp_raw)?
+            break
+        }
+    }
+    let fs_path = std.path.join(fixtures_dir, "first-start.jsonl")
+    let fs_text = std.sys.Fs.read_text(fs_path)?
+    let server_config_values = "[]"
+    let shell_values_list: Vec<str> = []
+    let lifecycle_values = "[]"
+    let lines = fs_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let lcur = std.json.Cursor.new(line)
+        let dir = lcur.opt_str("dir")? ?? ""
+        if dir != "down" { continue }
+        let data = lcur.field("data")?
+        let tag = data.opt_str("_tag")? ?? ""
+        if tag != "Chunk" { continue }
+        let rid = data.field("requestId")?.as_u64()?
+        let vals_raw = data.field("values")?.raw()?
+        let vals = std.text.from_utf8_slice(vals_raw)?
+        if rid == 0u64 {
+            shell_values_list.push(vals)
+        } else if rid == 1u64 && server_config_values == "[]" {
+            server_config_values = vals
+        } else if rid == 2u64 && lifecycle_values == "[]" {
+            lifecycle_values = vals
+        }
+    }
+    RecordedAnswers {
+        environment_json: env_json,
+        server_config_values,
+        shell_values_list,
+        lifecycle_values,
+    }
+}
+
+priv linear struct OwnerArg {
+    priv ch: std.sync.Channel<shape.Event>,
+    priv hub: link.Hub,
+    priv server_config_values: str,
+    priv shell_values_list: Vec<str>,
+    priv lifecycle_values: str,
+}
+
+priv fn owner_loop(move a: OwnerArg) {
+    let OwnerArg { ch, hub, server_config_values, shell_values_list, lifecycle_values } = move a
+    loop {
+        let ev = match (try ch.recv()) {
+            .Ok(e) => e,
+            .Err(_) => break,
+        }
+        match move ev {
+            .Request { conn, id, tag, payload: _ } => {
+                if tag == "subscribeServerConfig" {
+                    hub.chunk(conn, id, server_config_values)
+                } else if tag == "orchestration.subscribeShell" {
+                    for i in 0u64..shell_values_list.len() {
+                        hub.chunk(conn, id, shell_values_list[i])
+                    }
+                } else if tag == "subscribeServerLifecycle" {
+                    hub.chunk(conn, id, lifecycle_values)
+                } else {
+                    hub.fail(conn, id, r#"{"_tag":"NotImplemented","message":"demo server"}"#)
+                }
+            },
+            .Stop => break,
+            _ => {},
+        }
+    }
+    std.sync.Channel.release(move ch)
+    hub.release()
+}
+
+/// Starts the demo server. Optional CLI args: `[port] [client_dir] [data_dir] [fixtures_dir]`.
+pub fn main() -> u8 needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Threads, std.sys.Env
+} {
+    provide { std.tasks.PoolTasks } {
+        run_demo()
+    }
+}
+
+priv fn run_demo() -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Threads, std.sys.Env
+} {
+    let args = std.os.args()
+    let port: u16 = if args.len() > 0u64 {
+        (std.num.parse_u64(args[0]) ?? 4890u64).to_u16()
+    } else {
+        4890u16
+    }
+    let client_dir = if args.len() > 1u64 { args[1].clone() } else { DEFAULT_CLIENT_DIR }
+    let data_dir = if args.len() > 2u64 { args[2].clone() } else { "/tmp/blood-link-demo-data" }
+    let fixtures_dir = if args.len() > 3u64 { args[3].clone() } else { DEFAULT_FIXTURES_DIR }
+    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    let url_path = std.path.join(data_dir, "pair-url.txt")
+
+    let rec_opt: Option<RecordedAnswers> = try load_recorded(fixtures_dir)
+    let .Some(rec) = rec_opt else {
+        let _ = try std.sys.write_text(std.path.join(data_dir, "error.txt"), "failed to load fixtures from $fixtures_dir\n")
+        return 1u8
+    }
+    let ch: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+    let sink = ch.sink()
+    let hub = link.Hub.new()
+    let cfg = link.Config {
+        port,
+        client_dir,
+        environment_json: rec.environment_json,
+        data_dir: data_dir.clone(),
+    }
+    let (bound, handle) = try {
+        link.bind(cfg, move sink, hub.share())?
+    } catch {
+        e => {
+            let _ = try std.sys.write_text(std.path.join(data_dir, "error.txt"), "failed to bind: $e\n")
+            std.sync.Channel.release(move ch)
+            hub.release()
+            return 1u8
+        },
+    }
+    let actual_port = handle.port()
+    let token = hub.pairing_token()
+    let _ = try std.sys.write_text(url_path, "http://127.0.0.1:$actual_port/pair#token=$token\n")
+
+    let owner_arg = OwnerArg {
+        ch: move ch,
+        hub: hub.share(),
+        server_config_values: rec.server_config_values,
+        shell_values_list: rec.shell_values_list,
+        lifecycle_values: rec.lifecycle_values,
+    }
+    let owner_thread = match std.sys.Thread.spawn(move owner_arg, { move oa => owner_loop(move oa) }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let OwnerArg { ch: ech, hub: ehub, .. } = move e.arg
+            std.sync.Channel.release(move ech)
+            ehub.release()
+            bound.close()
+            handle.release()
+            hub.release()
+            return 1u8
+        },
+    }
+    let run_res: Option<()> = try {
+        bound.run()?
+        ()
+    }
+    std.sys.Thread.join(move owner_thread)
+    handle.release()
+    hub.release()
+    if run_res is .None {
+        let _ = try std.sys.write_text(std.path.join(data_dir, "error.txt"), "server error\n")
+        return 1u8
+    }
+    0u8
+}

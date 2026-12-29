@@ -1,0 +1,68 @@
+/// Splits an agent's output into lines without copying them. The child's stdout is read straight
+/// into `bytes`, and each line is a range of it.
+namespace acp
+
+@derive(Eq, Show, Copy)
+pub struct LineSpan { pub from: u64, pub to: u64 }
+
+pub struct LineBuffer {
+    /// Read new output onto the end of this.
+    pub bytes: std.bytes.Bytes,
+    /// A longer line is thrown away, so a broken agent can't take all memory.
+    priv limit: u64,
+    /// Where the unfinished line begins.
+    priv start: u64,
+    /// Bytes before this hold no newline we haven't seen, so a long line is scanned once.
+    priv scanned: u64,
+    /// The unfinished line is already over the limit.
+    priv dropping: bool,
+    /// The longest the buffer has been, which is what it still holds on to.
+    priv peak: u64,
+}
+
+pub fn LineBuffer.new(limit: u64) -> LineBuffer {
+    LineBuffer { bytes: std.bytes.Bytes.with_capacity(8192), limit, start: 0, scanned: 0, dropping: false, peak: 0 }
+}
+
+/// The next whole line that isn't blank, without its line ending. The span holds until `compact`.
+pub fn LineBuffer.next_line(mut b: LineBuffer) -> Option<LineSpan> {
+    let len = b.bytes.len()
+    if len > b.peak { b.peak = len }
+    while b.scanned < len {
+        let hit = std.bytes.find_byte(b.bytes.view_of(), b.scanned, len, '\n')
+        if hit == len {
+            b.scanned = len
+            break
+        }
+        let from = b.start
+        let to = if hit > from && b.bytes.byte(hit - 1) == '\r' { hit - 1 } else { hit }
+        let keep = !b.dropping && from < to && to - from <= b.limit
+        b.dropping = false
+        b.start = hit + 1
+        b.scanned = hit + 1
+        if keep { return .Some(LineSpan { from, to }) }
+    }
+    if b.scanned - b.start > b.limit {
+        b.dropping = true
+        b.start = b.scanned
+    }
+    .None
+}
+
+/// The bytes of a line. Borrowed, not copied.
+pub fn LineBuffer.line(b: LineBuffer, span: LineSpan) -> [u8] {
+    b.bytes.view_range(span.from, span.to)
+}
+
+/// Drops the lines already handed out. Call after `next_line` returns `None`.
+pub fn LineBuffer.compact(mut b: LineBuffer) {
+    if b.start == 0 { return }
+    b.bytes.consume(b.start)
+    b.scanned -= b.start
+    b.start = 0
+}
+
+/// Whether the buffer has ever held more than `size` bytes.
+pub fn LineBuffer.grown(b: LineBuffer, size: u64) -> bool {
+    b.peak > size
+}

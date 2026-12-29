@@ -1,0 +1,515 @@
+/// The records the screen draws, field for field as T3 Code's `orchestrationV2.ts` names them.
+/// The screen validates strictly: a field without `omit_empty` is always written, `null` included.
+namespace chat
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Thread {
+    created_by: str = "user",
+    creation_source: str = "web",
+    id: str,
+    project_id: str,
+    title: str,
+    provider_instance_id: str,
+    @std.Json(raw: true)
+    model_selection: str,
+    runtime_mode: str,
+    interaction_mode: str,
+    branch: Option<str>,
+    worktree_path: Option<str>,
+    @std.Json(raw: true)
+    pull_requests: str = "[]",
+    active_provider_thread_id: Option<str>,
+    lineage: Lineage,
+    @std.Json(raw: true)
+    forked_from: str = "null",
+    created_at: str,
+    updated_at: str,
+    archived_at: Option<str>,
+    settled_override: Option<str>,
+    settled_at: Option<str>,
+    snoozed_until: Option<str>,
+    snoozed_at: Option<str>,
+    last_visited_at: Option<str>,
+    deleted_at: Option<str>,
+    @std.Json(omit_empty: true)
+    unsettled_at: Option<str>,
+    @std.Json(omit_empty: true)
+    pinned_at: Option<str>,
+    @std.Json(omit_empty: true)
+    pin_order_key: Option<str>,
+    @std.Json(omit_empty: true)
+    active_order_key: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    active_order_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    auto_settle_disabled_at: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    issues: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    group: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    tool_overrides: str = "",
+    /// `null` once a title has been generated or given up.
+    @std.Json(raw: true, omit_empty: true)
+    title_regeneration: str = "",
+    /// Outcome of the most recent title regeneration request.
+    @std.Json(raw: true, omit_empty: true)
+    last_title_regeneration: str = "",
+    @std.Json(omit_empty: true)
+    title_renamed: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    rollback_request_id: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    rollback_failure: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Lineage {
+    parent_thread_id: Option<str>,
+    relationship_to_parent: Option<str>,
+    root_thread_id: str,
+    @std.Json(omit_empty: true)
+    side_chat: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    side_chat_context_thread_id: Option<str> = .None,
+}
+
+/// An id a provider gave something.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Ref {
+    driver: str,
+    native_id: str,
+    strength: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Run {
+    id: str,
+    thread_id: str,
+    ordinal: u64,
+    provider_instance_id: str,
+    @std.Json(raw: true)
+    model_selection: str,
+    provider_thread_id: Option<str>,
+    user_message_id: str,
+    root_node_id: str,
+    active_attempt_id: str,
+    status: str,
+    queue_position: Option<u64>,
+    requested_at: str,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+    checkpoint_id: Option<str>,
+    context_handoff_id: Option<str>,
+    @std.Json(raw: true, omit_empty: true)
+    workspace_preparation: str,
+    @std.Json(omit_empty: true)
+    queue_held: Option<bool> = .None,
+    /// Send this queued message into that run once its turn is under way.
+    @std.Json(omit_empty: true)
+    steer_when_ready_run_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Attempt {
+    id: str,
+    @std.Json(omit_empty: true)
+    native_thread_id: Option<str>,
+    run_id: str,
+    attempt_ordinal: u64,
+    root_node_id: str,
+    provider_instance_id: str,
+    provider_thread_id: Option<str>,
+    provider_turn_id: Option<str>,
+    reason: str = "initial",
+    status: str,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+    @std.Json(raw: true, omit_empty: true)
+    started_modes: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Node {
+    id: str,
+    thread_id: str,
+    run_id: Option<str>,
+    parent_node_id: Option<str>,
+    root_node_id: str,
+    kind: str,
+    status: str,
+    counts_for_run: bool,
+    provider_thread_id: Option<str>,
+    provider_turn_id: Option<str>,
+    native_item_ref: Option<Ref>,
+    runtime_request_id: Option<str>,
+    checkpoint_scope_id: Option<str>,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ProviderThread {
+    id: str,
+    driver: str,
+    provider_instance_id: str,
+    provider_session_id: Option<str>,
+    app_thread_id: str,
+    owner_node_id: Option<str>,
+    native_thread_ref: Option<Ref>,
+    native_conversation_head_ref: Option<str>,
+    status: str,
+    first_run_ordinal: Option<u64>,
+    last_run_ordinal: Option<u64>,
+    @std.Json(raw: true)
+    handoff_ids: str = "[]",
+    @std.Json(raw: true)
+    forked_from: str = "null",
+    @std.Json(raw: true)
+    pending_background_tasks: str = "[]",
+    @std.Json(raw: true)
+    context_usage: str = "null",
+    native_metadata: Option<Metadata>,
+    goal: Option<str>,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(std.Json)
+struct Metadata {
+    title: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Session {
+    id: str,
+    driver: str,
+    provider_instance_id: str,
+    status: str,
+    cwd: str,
+    model: str,
+    @std.Json(raw: true)
+    capabilities: str,
+    startup_phase: str = "launch",
+    created_at: str,
+    updated_at: str,
+    last_error: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ProviderTurn {
+    id: str,
+    provider_thread_id: str,
+    node_id: str,
+    run_attempt_id: str,
+    native_turn_ref: Option<Ref>,
+    ordinal: u64,
+    status: str,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+    @std.Json(omit_empty: true)
+    model: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    token_usage: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    turn_token_usage: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Message {
+    created_by: str,
+    creation_source: str,
+    id: str,
+    thread_id: str,
+    run_id: Option<str>,
+    node_id: Option<str>,
+    role: str,
+    text: str,
+    @std.Json(raw: true)
+    attachments: str = "[]",
+    streaming: bool,
+    created_at: str,
+    updated_at: str,
+}
+
+/// Every kind of timeline item. The fields after `kind` belong to some kinds only.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Item {
+    id: str,
+    thread_id: str,
+    run_id: Option<str>,
+    node_id: Option<str>,
+    provider_thread_id: Option<str>,
+    provider_turn_id: Option<str>,
+    native_item_ref: Option<Ref>,
+    parent_item_id: Option<str>,
+    ordinal: u64,
+    status: str,
+    title: Option<str>,
+    started_at: Option<str>,
+    completed_at: Option<str>,
+    updated_at: str,
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty: true)
+    created_by: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    creation_source: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    message_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    input_intent: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    attachments: str = "",
+    @std.Json(omit_empty: true)
+    streaming: Option<bool> = .None,
+    /// A JSON value: a command is a string, a tool call an object.
+    @std.Json(raw: true, omit_empty: true)
+    input: str = "",
+    @std.Json(omit_empty: true)
+    description: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    output: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    output_omitted: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    exit_code: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    file_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    operation: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    old_str: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    new_str: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    patterns: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    results: str = "",
+    @std.Json(omit_empty: true)
+    tool_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    tool_non_execution_kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    request_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    request_kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    prompt: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    message: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    checkpoint_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    scope_id: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    files: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    failure: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    questions: str = "",
+    @std.Json(raw: true, omit_empty: true)
+    question_answer: str = "",
+    @std.Json(omit_empty: true)
+    context_handoff_id: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    from_provider_thread_ids: str = "",
+    @std.Json(omit_empty: true)
+    to_provider_thread_id: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    from_provider_instance_ids: str = "",
+    @std.Json(omit_empty: true)
+    to_provider_instance_id: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    from_model_selections: str = "",
+    @std.Json(omit_empty: true)
+    to_model: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    strategy: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RuntimeRequest {
+    id: str,
+    node_id: str,
+    provider_turn_id: Option<str>,
+    native_request_ref: Option<Ref>,
+    kind: str,
+    status: str,
+    @std.Json(raw: true)
+    response_capability: str,
+    created_at: str,
+    resolved_at: Option<str>,
+    @std.Json(omit_empty: true)
+    decision: Option<str>,
+    @std.Json(raw: true, omit_empty: true)
+    answers: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Scope {
+    id: str,
+    thread_id: str,
+    run_id: Option<str>,
+    node_id: str,
+    parent_scope_id: Option<str>,
+    provider_thread_id: Option<str>,
+    kind: str = "root_run",
+    ordinal_within_parent: u64,
+    advances_app_run_count: bool = true,
+    cwd: str,
+    created_at: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Checkpoint {
+    id: str,
+    thread_id: str,
+    scope_id: str,
+    run_id: Option<str>,
+    node_id: str,
+    parent_checkpoint_id: Option<str>,
+    ordinal_within_scope: u64,
+    app_run_ordinal: Option<u64>,
+    @std.Json(rename: "ref")
+    git_ref: str,
+    status: str,
+    @std.Json(raw: true)
+    files: str,
+    captured_at: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PendingRequest {
+    id: str,
+    kind: str,
+    created_at: str,
+}
+
+/// A thread as the sidebar lists it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Shell {
+    created_by: str,
+    creation_source: str,
+    id: str,
+    project_id: str,
+    title: str,
+    provider_instance_id: str,
+    @std.Json(raw: true)
+    model_selection: str,
+    runtime_mode: str,
+    interaction_mode: str,
+    branch: Option<str>,
+    worktree_path: Option<str>,
+    @std.Json(raw: true)
+    pull_requests: str,
+    lineage: Lineage,
+    @std.Json(raw: true)
+    forked_from: str,
+    active_provider_thread_id: Option<str>,
+    latest_run_id: Option<str>,
+    latest_run_requested_at: Option<str>,
+    latest_run_started_at: Option<str>,
+    latest_run_completed_at: Option<str>,
+    latest_run_stop_requested: bool,
+    latest_run_background_wake: bool = false,
+    latest_run_quiet: bool = false,
+    latest_run_permission_denied: bool = false,
+    active_run_id: Option<str>,
+    activity_run_started_at: Option<str>,
+    activity_run_status: Option<str>,
+    blocked_on_thread_wait: bool = false,
+    @std.Json(omit_empty: true)
+    handoff_blocked: Option<bool>,
+    status: str,
+    last_error: Option<str>,
+    last_error_class: Option<str>,
+    last_error_code: Option<str>,
+    usage_limit_reset_at: Option<str>,
+    pending_runtime_request: Option<PendingRequest>,
+    pending_guest_message_count: u64 = 0,
+    latest_visible_message: Option<str>,
+    latest_user_message_at: Option<str>,
+    latest_user_authored_message_at: Option<str>,
+    has_actionable_proposed_plan: bool = false,
+    @std.Json(raw: true)
+    pending_background_tasks: str = "[]",
+    @std.Json(raw: true)
+    provider_instance_history: str,
+    goal: Option<str>,
+    item_count: u64,
+    visible_item_count: u64,
+    created_at: str,
+    updated_at: str,
+    archived_at: Option<str>,
+    settled_override: Option<str>,
+    settled_at: Option<str>,
+    unsettled_at: Option<str>,
+    snoozed_until: Option<str>,
+    snoozed_at: Option<str>,
+    limit_recovery: Option<str>,
+    pinned_at: Option<str>,
+    auto_settle_disabled_at: Option<str>,
+    pin_order_key: Option<str>,
+    @std.Json(omit_empty: true)
+    active_order_key: Option<str>,
+    @std.Json(omit_empty: true)
+    active_order_at: Option<str>,
+    @std.Json(raw: true, omit_empty: true)
+    issues: str,
+    @std.Json(raw: true, omit_empty: true)
+    group: str,
+    @std.Json(raw: true, omit_empty: true)
+    tool_overrides: str,
+    last_result_at: Option<str>,
+    last_visited_at: Option<str>,
+    opens: Option<str>,
+    @std.Json(raw: true)
+    title_regeneration: str,
+    @std.Json(raw: true)
+    last_title_regeneration: str,
+    deleted_at: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ProjectShell {
+    id: str,
+    title: str,
+    has_custom_title: bool = false,
+    workspace_root: str,
+    repository_identity: Option<str>,
+    @std.Json(raw: true)
+    default_model_selection: str = "null",
+    default_thread_env_mode: Option<str>,
+    auto_pull: bool = false,
+    favicon_path: Option<str>,
+    @std.Json(raw: true)
+    project_icon: str = "null",
+    @std.Json(raw: true)
+    scripts: str = "[]",
+    @std.Json(raw: true)
+    tracked_folders: str = "[]",
+    pinned_at: Option<str>,
+    archived_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+}

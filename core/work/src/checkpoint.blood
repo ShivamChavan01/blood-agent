@@ -1,0 +1,252 @@
+/// Hidden Git checkpoint snapshots (`refs/blood-core/<thread>/turn/<ordinal>`).
+///
+/// Uses a dedicated index file inside `<git_dir>/blood-core/<thread>.index`, so the user's
+/// `.git/index`, branch, stash, and files are never touched during `capture`.
+namespace work
+
+const CHECKPOINT_DIFF_MAX_BYTES: u64 = 10_000_000u64
+const COMMIT_ENV: [str; 4] = [
+    "GIT_AUTHOR_NAME=blood-core",
+    "GIT_AUTHOR_EMAIL=blood-core@local",
+    "GIT_COMMITTER_NAME=blood-core",
+    "GIT_COMMITTER_EMAIL=blood-core@local",
+]
+const TRUNCATED_MARKER: str = "\n\n[truncated]"
+
+/// Result of `capture`. `files` is a JSON array of changed files since the previous ordinal.
+pub struct CaptureResult {
+    pub commit: str,
+    pub files: str,
+}
+
+pub fn checkpoint_ref(thread: str, ordinal: u64) -> str {
+    "refs/blood-core/$thread/turn/$ordinal"
+}
+
+priv fn thread_index_path(repo: RepoInfo, thread: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let dir: str = std.path.join(repo.git_dir, "blood-core")
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        e => fail io_error("create checkpoint index dir", e),
+    }
+    let idx: str = std.path.join(dir, "$thread.index")
+    let exists: bool = try {
+        std.sys.Fs.exists(idx)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        let user_idx: str = std.path.join(repo.git_dir, "index")
+        let user_exists: bool = try {
+            std.sys.Fs.exists(user_idx)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if user_exists {
+            // Seed once from the user's index so Git's stat cache avoids re-hashing unchanged files.
+            let _ = try {
+                std.sys.Fs.copy_file(user_idx, idx)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+        }
+    }
+    idx
+}
+
+/// Captures the working tree (including untracked non-ignored files) as a commit under
+/// `refs/blood-core/<thread>/turn/<ordinal>` without touching the user's index, branch, or files.
+/// When nothing changed since the previous ordinal, returns the previous commit without creating
+/// a new commit object.
+pub fn capture(cwd: str, thread: str, ordinal: u64) -> CaptureResult needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    validate_ref_segment(thread.clone(), "thread")?
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let .Some(repo) = repo_opt else {
+        fail make_error(.NotARepo, "not a git repository")
+    }
+    let index_file: str = thread_index_path(repo.clone(), thread.clone())?
+    let ref_name: str = checkpoint_ref(thread.clone(), ordinal)
+
+    // Stage all non-ignored files into our private index (stat cache makes unchanged runs fast).
+    let _ = run_git_write(repo.root, index_file, [], ["add", "-A", "--", ":/"], "stage checkpoint files")?
+    let tree_sha: str = run_git_write(repo.root, index_file, [], ["write-tree"], "write checkpoint tree")?.trim()
+
+    let prev_info: Option<(str, str)> = if ordinal > 0u64 {
+        read_commit_and_tree(repo.root, checkpoint_ref(thread, ordinal - 1u64))?
+    } else {
+        .None
+    }
+
+    match prev_info {
+        .Some((prev_commit, prev_tree)) if prev_tree == tree_sha => {
+            // Fast path: tree is identical, do not create a new commit object.
+            let already_same: bool = if ref_exists_fast(repo.common_dir, ref_name) {
+                match read_commit_and_tree(repo.root, ref_name)? {
+                    .Some((cur_commit, _)) => cur_commit == prev_commit,
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if !already_same {
+                let _ = run_git_write(repo.root, "", [], ["update-ref", ref_name.clone(), prev_commit.clone()], "update checkpoint ref")?
+            }
+            return CaptureResult { commit: prev_commit.clone(), files: "[]" }
+        },
+        _ => (),
+    }
+
+    let commit_args: Vec<str> = ["commit-tree", tree_sha]
+    match prev_info.clone() {
+        .Some((prev_commit, _)) => {
+            commit_args.push("-p")
+            commit_args.push(prev_commit)
+        },
+        .None => (),
+    }
+    commit_args.push("-m")
+    commit_args.push("blood-core $thread turn $ordinal")
+    let commit_sha: str = run_git_write(repo.root.clone(), "", COMMIT_ENV, commit_args.view_of(), "commit checkpoint")?.trim()
+    let _ = run_git_write(repo.root.clone(), "", [], ["update-ref", ref_name, commit_sha.clone()], "save checkpoint ref")?
+
+    let files_json: str = match prev_info {
+        .Some((prev_commit, _)) => diff_files_json(repo.root, prev_commit, commit_sha.clone())?,
+        .None => "[]",
+    }
+    CaptureResult { commit: commit_sha, files: files_json }
+}
+
+/// Returns JSON for `orchestration.getTurnDiff` / `orchestration.getFullThreadDiff`.
+pub fn turn_diff(cwd: str, thread: str, from: u64, to: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    validate_ref_segment(thread.clone(), "thread")?
+    if from > to {
+        fail make_error(.BadInput, "from turn ($from) cannot be greater than to turn ($to)")
+    }
+    if from == to {
+        let j: JsonBuf = JsonBuf.new(96u64)
+        j.raw("{\"threadId\":")
+        j.str_val(thread)
+        j.raw(",\"fromTurnCount\":")
+        j.u64_val(from)
+        j.raw(",\"toTurnCount\":")
+        j.u64_val(to)
+        j.raw(",\"diff\":\"\"}")
+        return j.into_str()
+    }
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let .Some(repo) = repo_opt else {
+        fail make_error(.NotARepo, "not a git repository")
+    }
+    let from_ref: str = checkpoint_ref(thread.clone(), from)
+    let to_ref: str = checkpoint_ref(thread.clone(), to)
+    ensure_ref_exists(repo.root.clone(), from_ref.clone())?
+    ensure_ref_exists(repo.root.clone(), to_ref.clone())?
+
+    let (raw, truncated) = run_git_read_bytes(
+        repo.root,
+        ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--patch", from_ref, to_ref, "--"],
+        CHECKPOINT_DIFF_MAX_BYTES,
+        "diff checkpoints",
+    )?
+    let diff: str = if truncated {
+        let budget: u64 = if CHECKPOINT_DIFF_MAX_BYTES > TRUNCATED_MARKER.len() {
+            CHECKPOINT_DIFF_MAX_BYTES - TRUNCATED_MARKER.len()
+        } else {
+            0u64
+        }
+        let body: str = truncate_utf8_str(decode_utf8_safe_trunc(raw, true), budget)
+        "$body$TRUNCATED_MARKER"
+    } else {
+        std.sys.decode_utf8_lossy(raw)
+    }
+
+    let j: JsonBuf = JsonBuf.new(diff.len() + 128u64)
+    j.raw("{\"threadId\":")
+    j.str_val(thread)
+    j.raw(",\"fromTurnCount\":")
+    j.u64_val(from)
+    j.raw(",\"toTurnCount\":")
+    j.u64_val(to)
+    j.raw(",\"diff\":")
+    j.str_val(diff)
+    j.byte('}')
+    j.into_str()
+}
+
+/// Restores the working tree exactly to `refs/blood-core/<thread>/turn/<ordinal>`.
+/// Removes files created after the snapshot, never deletes ignored files, and leaves the user's
+/// `.git/index` untouched. The state just before is kept as `refs/blood-core/<thread>/undo`, so
+/// work done since the last snapshot is never lost for good.
+pub fn restore(cwd: str, thread: str, ordinal: u64) needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    validate_ref_segment(thread.clone(), "thread")?
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let .Some(repo) = repo_opt else {
+        fail make_error(.NotARepo, "not a git repository")
+    }
+    let ref_name: str = checkpoint_ref(thread.clone(), ordinal)
+    ensure_ref_exists(repo.root.clone(), ref_name.clone())?
+
+    let index_file: str = thread_index_path(repo.clone(), thread.clone())?
+    // Populate our private index with all current non-ignored files so `read-tree --reset -u`
+    // deletes files added after the snapshot while leaving ignored files untouched.
+    let _ = run_git_write(repo.root.clone(), index_file.clone(), [], ["add", "-A", "--", ":/"], "scan current files before restore")?
+    let tree: str = run_git_write(repo.root, index_file, [], ["write-tree"], "write undo tree")?.trim()
+    let undo: str = run_git_write(repo.root, "", COMMIT_ENV, ["commit-tree", tree, "-m", "blood-core before restore"], "save undo commit")?.trim()
+    let _ = run_git_write(repo.root, "", [], ["update-ref", "refs/blood-core/$thread/undo", undo], "save undo ref")?
+    let _ = run_git_write(repo.root, index_file, [], ["read-tree", "--reset", "-u", ref_name], "restore checkpoint files")?
+}
+
+priv fn read_commit_and_tree(root: str, ref_name: str) -> Option<(str, str)> needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(root, "", true, [], ["show", "-s", "--format=%H%n%T", ref_name.clone()], 1024u64)?
+    if !(out.status is .Code(0)) {
+        return .None
+    }
+    let lines: Vec<str> = std.sys.decode_utf8_lossy(out.stdout).lines()
+    if lines.len() < 2u64 { return .None }
+    let commit: str = lines[0].trim()
+    let tree: str = lines[1].trim()
+    if commit.is_empty() || tree.is_empty() { return .None }
+    .Some((commit, tree))
+}
+
+priv fn ensure_ref_exists(root: str, ref_name: str) needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(root, "", true, [], ["rev-parse", "--verify", "--quiet", ref_name.clone()], 256u64)?
+    if !(out.status is .Code(0)) {
+        fail make_error(.RefNotFound, "checkpoint ref '$ref_name' not found")
+    }
+}
+
+priv fn diff_files_json(root: str, from_commit: str, to_commit: str) -> str needs { std.sys.Process } fails { WorkError } {
+    let (raw, _trunc) = run_git_read_bytes(
+        root,
+        ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--numstat", "-z", from_commit.clone(), to_commit.clone(), "--"],
+        16_777_216u64,
+        "list checkpoint changes",
+    )?
+    let entries: Vec<NumstatEntry> = parse_numstat_z(raw.view_of())
+    entries.sort_by { a, b => cmp_str(a.path, b.path) }
+    let j: JsonBuf = JsonBuf.new(entries.len() * 64u64 + 8u64)
+    j.byte('[')
+    for i in 0u64..entries.len() {
+        if i > 0u64 { j.byte(',') }
+        let e: NumstatEntry = entries[i]
+        j.byte('{')
+        j.key(false, "path")
+        j.str_val(e.path)
+        match e.previous_path {
+            .Some(prev) => {
+                j.key(true, "previousPath")
+                j.str_val(prev)
+            },
+            .None => (),
+        }
+        j.key(true, "additions")
+        j.u64_val(if e.is_binary { 0u64 } else { e.additions })
+        j.key(true, "deletions")
+        j.u64_val(if e.is_binary { 0u64 } else { e.deletions })
+        j.byte('}')
+    }
+    j.byte(']')
+    j.into_str()
+}

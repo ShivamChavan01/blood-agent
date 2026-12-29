@@ -1,0 +1,131 @@
+/// The agents of a chat. Each keeps its own conversation, so changing back to one resumes it and only
+/// tells it what happened while it was away.
+namespace chat
+
+/// What a chat knows about an agent that doesn't have the turn: the same fields `Row` has for the one that does.
+@derive(std.Json)
+struct Away {
+    driver: str,
+    provider: Option<ProviderThread> = .None,
+    session: Option<Session> = .None,
+    knows: u64 = 0,
+    resume_at: str = "",
+    fork_of: str = "",
+    aside: bool = false,
+}
+
+fn agent_of(row: Row) -> str {
+    if row.provider is .Some(provider) { return provider.provider_instance_id.clone() }
+    if row.fork_of.len() != 0 { row.fork_driver.clone() } else { "" }
+}
+
+/// The last run whose agent knows everything up to it. A chat saved before this was kept says it by its last turn.
+fn knows_of(row: Row) -> u64 {
+    if row.knows != 0 || row.untold { return row.knows }
+    if row.provider is .Some(provider) {
+        if provider.native_thread_ref.is_some() { return provider.last_run_ordinal ?? 0 }
+    }
+    0
+}
+
+/// Give the turn after run `before` to `driver`, and keep the conversation of the agent that had it.
+fn change_agent(mut row: Row, driver: str, before: u64) {
+    let old = Away { driver: agent_of(row), knows: knows_of(row), resume_at: row.resume_at.clone(), fork_of: row.fork_of.clone(), aside: row.aside }
+    old.provider = std.mem.replace(mut row.provider, .None)
+    old.session = std.mem.replace(mut row.session, .None)
+    let next = Away { driver: driver.clone(), aside: row.thread.lineage.side_chat == .Some(true) }
+    let others: Vec<Away> = []
+    for other in row.away {
+        if other.driver == driver { next = other.clone() } else { others.push(other.clone()) }
+    }
+    others.push(move old)
+    row.away = move others
+    let Away { provider, session, knows, resume_at, fork_of, aside, .. } = move next
+    row.provider = move provider
+    row.session = move session
+    row.resume_at = move resume_at
+    row.fork_of = move fork_of
+    row.fork_driver = driver.clone()
+    row.aside = aside
+    row.knows = knows
+    row.since = before
+    row.untold = knows < before
+}
+
+/// The agent's conversation is gone, so the next prompt tells it everything.
+fn forget_conversation(mut row: Row) {
+    row.fork_of = ""
+    row.resume_at = ""
+    row.knows = 0
+    row.since = row.started
+    row.untold = true
+    if std.mem.replace(mut row.provider, .None) is .Some(provider) {
+        provider.native_thread_ref = .None
+        row.provider = .Some(move provider)
+    }
+}
+
+/// The conversation as a fleet takes it: `session`, `session@point`, or `fork:session@point`.
+priv fn resume_text(provider: Option<ProviderThread>, resume_at: str, fork_of: str) -> str {
+    let session = ""
+    if provider is .Some(known) {
+        if known.native_thread_ref is .Some(native) { session = native.native_id.clone() }
+    }
+    if session.len() == 0 { return if fork_of.len() != 0 { "fork:${fork_of}" } else { "" } }
+    if resume_at.len() != 0 { "${session}@${resume_at}" } else { session }
+}
+
+/// What the next turn of `driver` resumes, or empty.
+fn resume_of(row: Row, driver: str) -> str {
+    if agent_of(row) == driver { return resume_text(row.provider, row.resume_at, row.fork_of) }
+    for other in row.away {
+        if other.driver == driver { return resume_text(other.provider, other.resume_at, other.fork_of) }
+    }
+    ""
+}
+
+/// Every agent that has had a turn in the chat, the current one last.
+fn agents_so_far(row: Row) -> Vec<str> {
+    let out: Vec<str> = []
+    for other in row.away {
+        if other.provider.is_some() { out.push(other.driver.clone()) }
+    }
+    let now = if row.provider is .Some(provider) { provider.provider_instance_id.clone() } else { row.thread.provider_instance_id.clone() }
+    if !out.contains(now) { out.push(now) }
+    out
+}
+
+/// Cut an agent's conversation where run `ordinal` ended, as far as it can be. What is cut too short
+/// is made up for by telling it.
+fn cut(mut agent: Away, records: Vec<(str, str)>, ordinal: u64, at: str) {
+    let .Some(provider) = std.mem.replace(mut agent.provider, .None) else {
+        // A copy nobody has used yet, made of runs before any that can be dropped.
+        return
+    }
+    let last = provider.last_run_ordinal ?? 0
+    if agent.knows > ordinal || last > ordinal {
+        let source = if provider.native_thread_ref is .Some(native) { native.native_id.clone() } else { agent.fork_of.split("@")[0].clone() }
+        let nowhere: (str, u64) = ("", 0)
+        let (anchor, reached) = if source.len() == 0 { nowhere } else { anchor_of(records, provider.id, ordinal) }
+        agent.resume_at = ""
+        agent.fork_of = ""
+        agent.knows = if reached < agent.knows { reached } else { agent.knows }
+        if anchor.len() == 0 {
+            provider.native_thread_ref = .None
+        } else if provider.driver == "claudeAgent" && provider.native_thread_ref.is_some() {
+            agent.resume_at = anchor
+        } else if provider.driver == "claudeAgent" || provider.driver == "codex" {
+            // Codex goes on in a copy cut there.
+            agent.fork_of = "${source}@${anchor}"
+            provider.native_thread_ref = .None
+        } else {
+            agent.knows = 0
+            provider.native_thread_ref = .None
+        }
+    }
+    provider.status = "idle"
+    provider.last_run_ordinal = if ordinal == 0 { .None } else if last > ordinal { .Some(ordinal) } else { .Some(last) }
+    provider.context_usage = "null"
+    provider.updated_at = at.clone()
+    agent.provider = .Some(move provider)
+}

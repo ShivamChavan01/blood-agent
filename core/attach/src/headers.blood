@@ -1,0 +1,321 @@
+/// Asset response security headers, MIME resolution, byte-range parsing, and image dimensions.
+namespace attach
+
+/// Security policy for SVG and XML documents: no script execution, sandboxed opaque origin.
+pub const SVG_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+
+/// Security policy for HTML documents: opaque origin (NO `allow-same-origin`), so scripts cannot
+/// touch cookies, storage, or APIs on our origin.
+pub const HTML_CSP: str = "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+
+/// Security policy for downloads.
+pub const DOWNLOAD_CSP: str = "default-src 'none'; sandbox"
+
+/// Computed headers for serving an asset safely.
+pub struct AssetHeaders {
+    pub content_type: str,
+    pub cache_control: str,
+    pub content_security_policy: str,
+    pub content_disposition: str,
+    pub nosniff: bool,
+}
+
+priv fn is_xml_document_mime(mime: str) -> bool {
+    let m = base_mime_type(mime)
+    m == "text/xml"
+        || m == "application/xml"
+        || m == "image/svg+xml"
+        || m.ends_with("+xml")
+        || m.contains("/xml-")
+}
+
+priv fn is_valid_mime_token(mime: str) -> bool {
+    let m = base_mime_type(mime)
+    let slash = (try m.find("/")).ok() ?? return false
+    if slash == 0u64 || slash + 1u64 >= m.len() { return false }
+    let bytes: [u8] = m
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if i == slash { continue }
+        let ok = is_ascii_lower_alnum(b)
+            || b == 33u8 || b == 35u8 || b == 36u8 || b == 38u8
+            || b == 94u8 || b == 46u8 || b == 43u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_download_mime(mime: str) -> bool {
+    let m = base_mime_type(mime)
+    is_valid_mime_token(m) && m != "text/html" && !is_xml_document_mime(m)
+}
+
+/// Resolves the inline MIME type for an asset path matching T3 `http.ts`.
+pub fn inline_asset_mime(file_path: str, claimed_mime: str) -> str {
+    let claimed = base_mime_type(claimed_mime)
+    if !claimed.is_empty() && is_valid_mime_token(claimed) {
+        return claimed
+    }
+    let ext = file_ext_lower(file_path)
+    match ext {
+        ".svg" => return "image/svg+xml",
+        ".png" => return "image/png",
+        ".jpg" | ".jpeg" | ".jfif" => return "image/jpeg",
+        ".gif" => return "image/gif",
+        ".webp" => return "image/webp",
+        ".avif" => return "image/avif",
+        ".bmp" => return "image/bmp",
+        ".ico" => return "image/x-icon",
+        ".tif" | ".tiff" => return "image/tiff",
+        ".heic" => return "image/heic",
+        ".heif" => return "image/heif",
+        ".apng" => return "image/apng",
+        ".icns" => return "image/icns",
+        ".pdf" => return "application/pdf",
+        ".html" | ".htm" => return "text/html",
+        ".mp4" => return "video/mp4",
+        ".webm" => return "video/webm",
+        ".mov" => return "video/quicktime",
+        ".mp3" => return "audio/mpeg",
+        ".wav" => return "audio/wav",
+        ".ogg" => return "audio/ogg",
+        ".flac" => return "audio/flac",
+        ".m4a" => return "audio/mp4",
+        ".txt" | ".log" | ".md" => return "text/plain",
+        ".json" => return "application/json",
+        _ => {},
+    }
+    std.mime.from_path(file_path) ?? "application/octet-stream"
+}
+
+/// Builds a sanitized `Content-Disposition: attachment; ...` header matching T3 `downloadContentDisposition`.
+pub fn download_content_disposition(file_name: str) -> str {
+    if file_name.is_empty() { return "attachment" }
+    let bytes: [u8] = file_name
+    let san = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        // Replace control chars, quotes, and backslashes with '_'.
+        if b < 0x20u8 || b == 0x7fu8 || b == 34u8 || b == 92u8 {
+            san.push_byte(95u8)
+        } else {
+            san.push_byte(b)
+        }
+    }
+    let sanitized = std.bytes.Bytes.into_str_lossy(move san)
+    let sb: [u8] = sanitized
+    let ascii = std.bytes.Bytes.with_capacity(sb.len())
+    let needs_ext = false
+    for i in 0u64..sb.len() {
+        let b = sb[i]
+        if b < 0x20u8 || b > 0x7eu8 {
+            ascii.push_byte(95u8)
+            needs_ext = true
+        } else if b == 37u8 && i + 2u64 < sb.len() && is_ascii_hex(sb[i + 1u64]) && is_ascii_hex(sb[i + 2u64]) {
+            ascii.push_byte(95u8)
+            needs_ext = true
+        } else {
+            ascii.push_byte(b)
+        }
+    }
+    let ascii_fallback = std.bytes.Bytes.into_str_lossy(move ascii)
+    if !needs_ext {
+        return "attachment; filename=\"$ascii_fallback\""
+    }
+    let ext = std.bytes.Bytes.with_capacity(sb.len() * 3u64)
+    for i in 0u64..sb.len() {
+        let b = sb[i]
+        let unreserved = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            ext.push_byte(b)
+        } else {
+            ext.push_byte(37u8)
+            ext.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            ext.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+        }
+    }
+    let ext_name = std.bytes.Bytes.into_str_lossy(move ext)
+    "attachment; filename=\"$ascii_fallback\"; filename*=UTF-8''$ext_name"
+}
+
+/// Computes safe HTTP headers for serving an asset file.
+pub fn asset_headers(file_path: str, claimed_mime: str, download: bool, file_name: str) -> AssetHeaders {
+    let is_media = base_mime_type(claimed_mime).starts_with("audio/") || base_mime_type(claimed_mime).starts_with("video/")
+    let cache = if is_media { "private, no-store" } else { "private, max-age=3600" }
+    if download {
+        let safe_ct = if is_safe_download_mime(claimed_mime) {
+            base_mime_type(claimed_mime)
+        } else {
+            "application/octet-stream"
+        }
+        return AssetHeaders {
+            content_type: safe_ct,
+            cache_control: cache,
+            content_security_policy: DOWNLOAD_CSP,
+            content_disposition: download_content_disposition(file_name),
+            nosniff: true,
+        }
+    }
+    let mime = inline_asset_mime(file_path, claimed_mime)
+    if mime == "text/html" {
+        return AssetHeaders {
+            content_type: "text/html; charset=utf-8",
+            cache_control: cache,
+            content_security_policy: HTML_CSP,
+            content_disposition: "",
+            nosniff: true,
+        }
+    }
+    let csp = if is_xml_document_mime(mime) { SVG_CSP } else { "" }
+    AssetHeaders {
+        content_type: mime,
+        cache_control: cache,
+        content_security_policy: csp,
+        content_disposition: "",
+        nosniff: true,
+    }
+}
+
+/// Parsed HTTP `Range: bytes=...` header result.
+@derive(std.Eq)
+pub enum ByteRange {
+    Full,
+    Range { offset: u64, len: u64, content_range: str },
+    Unsatisfiable,
+}
+
+/// Parses a single HTTP byte range matching T3 `assetByteRange`.
+pub fn parse_byte_range(header: str, size: u64) -> ByteRange {
+    let t = header.trim()
+    if !lower_ascii(t).starts_with("bytes=") { return .Full }
+    let spec: view str = t[6..]
+    let dash = (try spec.find("-")).ok() ?? return .Full
+    let first_s: view str = spec[0..dash]
+    let last_s: view str = spec[(dash + 1u64)..]
+    let first_t = first_s.trim()
+    let last_t = last_s.trim()
+    if first_t.is_empty() && last_t.is_empty() { return .Full }
+    // Multi-range headers are ignored (serve full body).
+    if last_t.contains(",") { return .Full }
+    if first_t.is_empty() {
+        let suffix = (try std.num.parse_u64(last_t)).ok() ?? return .Full
+        if suffix == 0u64 || size == 0u64 { return .Unsatisfiable }
+        let start = if suffix >= size { 0u64 } else { size - suffix }
+        let end = size - 1u64
+        return .Range {
+            offset: start,
+            len: end - start + 1u64,
+            content_range: "bytes $start-$end/$size",
+        }
+    }
+    let start = (try std.num.parse_u64(first_t)).ok() ?? return .Full
+    if start >= size { return .Unsatisfiable }
+    let end = if last_t.is_empty() {
+        size - 1u64
+    } else {
+        let parsed_last = (try std.num.parse_u64(last_t)).ok() ?? return .Full
+        if parsed_last < start { return .Full }
+        if parsed_last >= size { size - 1u64 } else { parsed_last }
+    }
+    .Range {
+        offset: start,
+        len: end - start + 1u64,
+        content_range: "bytes $start-$end/$size",
+    }
+}
+
+/// Reads PNG/GIF/JPEG/WebP dimensions from the first 64 KiB of an image file.
+pub fn read_image_dimensions(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_regular_bounded(path, 65_536u64)).ok() ?? return .None
+    parse_image_dimensions(raw.view_of())
+}
+
+priv fn u16_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 8) | b[off + 1u64].to_u32()
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8)
+}
+
+priv fn u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1u64].to_u32() << 16)
+        | (b[off + 2u64].to_u32() << 8)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn u24_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8) | (b[off + 2u64].to_u32() << 16)
+}
+
+pub fn parse_image_dimensions(b: [u8]) -> Option<(u32, u32)> {
+    // PNG IHDR
+    if b.len() >= 24u64
+        && b[0] == 0x89u8 && b[1] == 0x50u8 && b[2] == 0x4eu8 && b[3] == 0x47u8
+        && b[12] == 0x49u8 && b[13] == 0x48u8 && b[14] == 0x44u8 && b[15] == 0x52u8
+    {
+        let w = u32_be(b, 16u64)
+        let h = u32_be(b, 20u64)
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+    }
+    // GIF
+    if b.len() >= 10u64
+        && b[0] == 0x47u8 && b[1] == 0x49u8 && b[2] == 0x46u8 && b[3] == 0x38u8
+    {
+        let w = u16_le(b, 6u64)
+        let h = u16_le(b, 8u64)
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+    }
+    // WebP (VP8X / VP8 / VP8L)
+    if b.len() >= 30u64
+        && b[0] == 0x52u8 && b[1] == 0x49u8 && b[2] == 0x46u8 && b[3] == 0x46u8
+        && b[8] == 0x57u8 && b[9] == 0x45u8 && b[10] == 0x42u8 && b[11] == 0x50u8
+    {
+        if b[12] == 0x56u8 && b[13] == 0x50u8 && b[14] == 0x38u8 && b[15] == 0x58u8 {
+            let w = u24_le(b, 24u64) + 1u32
+            let h = u24_le(b, 27u64) + 1u32
+            if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        }
+        if b[12] == 0x56u8 && b[13] == 0x50u8 && b[14] == 0x38u8 && b[15] == 0x20u8 {
+            let w = u16_le(b, 26u64) & 0x3fffu32
+            let h = u16_le(b, 28u64) & 0x3fffu32
+            if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        }
+        if b[12] == 0x56u8 && b[13] == 0x50u8 && b[14] == 0x38u8 && b[15] == 0x4cu8 {
+            let bits = b[21].to_u32()
+                | (b[22].to_u32() << 8)
+                | (b[23].to_u32() << 16)
+                | (b[24].to_u32() << 24)
+            let w = (bits & 0x3fffu32) + 1u32
+            let h = ((bits >> 14) & 0x3fffu32) + 1u32
+            if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+        }
+    }
+    // JPEG SOF markers
+    if b.len() >= 4u64 && b[0] == 0xffu8 && b[1] == 0xd8u8 {
+        let i: u64 = 2u64
+        while i + 9u64 < b.len() {
+            if b[i] != 0xffu8 {
+                i += 1u64
+                continue
+            }
+            let marker = b[i + 1u64]
+            if marker == 0xd8u8 || marker == 0xd9u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+                i += 2u64
+                continue
+            }
+            if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
+                let h = u16_be(b, i + 5u64)
+                let w = u16_be(b, i + 7u64)
+                if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+                return .None
+            }
+            if i + 3u64 >= b.len() { break }
+            let seg_len = u16_be(b, i + 2u64).to_u64()
+            if seg_len < 2u64 { break }
+            i += 2u64 + seg_len
+        }
+    }
+    .None
+}

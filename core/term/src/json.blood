@@ -1,0 +1,578 @@
+/// Request payload parsing and JSON builders matching T3 Code's `packages/contracts/src/terminal.ts`.
+namespace term
+
+pub const DEFAULT_COLS: u16 = 120u16
+pub const DEFAULT_ROWS: u16 = 30u16
+pub const MAX_COLS: u64 = 1000u64
+pub const MAX_ROWS: u64 = 500u64
+pub const MAX_WRITE_LEN: u64 = 65_536u64
+
+pub struct OpenArgs {
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub cwd: str,
+    pub worktree_path: Option<str>,
+    pub cols: u16,
+    pub rows: u16,
+    pub env: Vec<(str, str)>,
+}
+
+pub struct AttachArgs {
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub cwd: Option<str>,
+    pub worktree_path: Option<str>,
+    pub has_size: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub env: Vec<(str, str)>,
+    pub restart_if_not_running: bool,
+    pub resume: bool,
+}
+
+pub struct WriteArgs {
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub data: Vec<u8>,
+    pub expected_pid: Option<u32>,
+}
+
+pub struct ResizeArgs {
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+pub struct SessionRef {
+    pub thread_id: str,
+    pub terminal_id: str,
+}
+
+pub struct CloseArgs {
+    pub thread_id: str,
+    pub terminal_id: Option<str>,
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_u32(mut out: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(n) => out.push_u64(n.to_u64()),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_i64(mut out: std.bytes.Bytes, present: bool, v: i64) {
+    if present { out.push_i64(v) } else { out.push_str("null") }
+}
+
+priv fn clamp_cols(v: Option<u64>) -> u16 {
+    match v {
+        .Some(n) => {
+            if n < 1u64 { 1u16 } else if n > MAX_COLS { MAX_COLS.to_u16() } else { n.to_u16() }
+        },
+        .None => DEFAULT_COLS,
+    }
+}
+
+priv fn clamp_rows(v: Option<u64>) -> u16 {
+    match v {
+        .Some(n) => {
+            if n < 1u64 { 1u16 } else if n > MAX_ROWS { MAX_ROWS.to_u16() } else { n.to_u16() }
+        },
+        .None => DEFAULT_ROWS,
+    }
+}
+
+priv fn parse_opt_bool(cur: std.json.Cursor, key: str) -> bool {
+    let got: Option<bool> = try {
+        match cur.opt_field(key)? {
+            .Some(fc) => .Some(fc.as_bool()?),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? false
+}
+
+priv fn parse_opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        match cur.opt_field(key)? {
+            .Some(fc) => {
+                if fc.kind()? is .Null { .None } else { .Some(fc.as_u64()?) }
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_opt_nonempty_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let got: Option<str> = try {
+        match cur.opt_field(key)? {
+            .Some(fc) => {
+                if fc.kind()? is .Null { .None } else { .Some(fc.as_str()?) }
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match got {
+        .Some(s) => {
+            let t: str = s.trim()
+            if t.is_empty() { .None } else { .Some(s) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_env_object(cur: std.json.Cursor) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parsed: Option<()> = try {
+        let .Some(ec) = cur.opt_field("env")? else { return out }
+        if !(ec.kind()? is .Object) { return out }
+        let it: std.json.Cursor = ec
+        while it.next_field()? is .Some(f) {
+            let k: str = std.text.from_utf8_lossy(f.key_raw)
+            if k.is_empty() { continue }
+            if f.value.kind()? is .Str {
+                out.push((k, f.value.as_str()?))
+            }
+        }
+        .Some(())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let _ = parsed
+    out
+}
+
+/// Decodes T3 Code's `binary: true` payload where each UTF-16 code unit (<= 0xFF) encodes one raw byte.
+priv fn decode_binary_utf8(s: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let it: std.text.Chars = s.chars()
+    for cp in it {
+        if cp <= 255u32 {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_open(payload: str) -> OpenArgs fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    let terminal_id: str = cur.field("terminalId")?.as_str()?.trim()
+    let cwd: str = cur.field("cwd")?.as_str()?
+    if thread_id.is_empty() || terminal_id.is_empty() || cwd.trim().is_empty() {
+        fail std.json.Bad { at: 0u64, expected: "non-empty threadId, terminalId, cwd", found: std.json.Token.Str }
+    }
+    OpenArgs {
+        thread_id,
+        terminal_id,
+        cwd,
+        worktree_path: parse_opt_nonempty_str(cur, "worktreePath"),
+        cols: clamp_cols(parse_opt_u64(cur, "cols")),
+        rows: clamp_rows(parse_opt_u64(cur, "rows")),
+        env: parse_env_object(cur),
+    }
+}
+
+pub fn parse_attach(payload: str) -> AttachArgs fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    let terminal_id: str = cur.field("terminalId")?.as_str()?.trim()
+    if thread_id.is_empty() || terminal_id.is_empty() {
+        fail std.json.Bad { at: 0u64, expected: "non-empty threadId, terminalId", found: std.json.Token.Str }
+    }
+    let cols_opt: Option<u64> = parse_opt_u64(cur, "cols")
+    let rows_opt: Option<u64> = parse_opt_u64(cur, "rows")
+    AttachArgs {
+        thread_id,
+        terminal_id,
+        cwd: parse_opt_nonempty_str(cur, "cwd"),
+        worktree_path: parse_opt_nonempty_str(cur, "worktreePath"),
+        has_size: cols_opt.is_some() && rows_opt.is_some(),
+        cols: clamp_cols(cols_opt),
+        rows: clamp_rows(rows_opt),
+        env: parse_env_object(cur),
+        restart_if_not_running: parse_opt_bool(cur, "restartIfNotRunning"),
+        resume: parse_opt_bool(cur, "resume"),
+    }
+}
+
+pub fn parse_session_ref(payload: str) -> SessionRef fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    let terminal_id: str = cur.field("terminalId")?.as_str()?.trim()
+    if thread_id.is_empty() || terminal_id.is_empty() {
+        fail std.json.Bad { at: 0u64, expected: "non-empty threadId, terminalId", found: std.json.Token.Str }
+    }
+    SessionRef { thread_id, terminal_id }
+}
+
+pub fn parse_write(payload: str) -> WriteArgs fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    let terminal_id: str = cur.field("terminalId")?.as_str()?.trim()
+    let raw: str = cur.field("data")?.as_str()?
+    if thread_id.is_empty() || terminal_id.is_empty() {
+        fail std.json.Bad { at: 0u64, expected: "non-empty threadId, terminalId", found: std.json.Token.Str }
+    }
+    let is_binary: bool = parse_opt_bool(cur, "binary")
+    let data: Vec<u8> = if is_binary {
+        decode_binary_utf8(raw)
+    } else {
+        std.bytes.of_str(raw)
+    }
+    let expected_pid: Option<u32> = match parse_opt_u64(cur, "expectedPid") {
+        .Some(p) if p > 0u64 && p <= 4_294_967_295u64 => .Some(p.to_u32()),
+        _ => .None,
+    }
+    WriteArgs { thread_id, terminal_id, data, expected_pid }
+}
+
+pub fn parse_resize(payload: str) -> ResizeArgs fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    let terminal_id: str = cur.field("terminalId")?.as_str()?.trim()
+    let cols: u64 = cur.field("cols")?.as_u64()?
+    let rows: u64 = cur.field("rows")?.as_u64()?
+    if thread_id.is_empty() || terminal_id.is_empty() || cols < 1u64 || cols > MAX_COLS || rows < 1u64 || rows > MAX_ROWS {
+        fail std.json.Bad { at: 0u64, expected: "valid resize bounds", found: std.json.Token.Str }
+    }
+    ResizeArgs { thread_id, terminal_id, cols: cols.to_u16(), rows: rows.to_u16() }
+}
+
+pub fn parse_close(payload: str) -> CloseArgs fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(payload)
+    let thread_id: str = cur.field("threadId")?.as_str()?.trim()
+    if thread_id.is_empty() {
+        fail std.json.Bad { at: 0u64, expected: "non-empty threadId", found: std.json.Token.Str }
+    }
+    CloseArgs {
+        thread_id,
+        terminal_id: parse_opt_nonempty_str(cur, "terminalId"),
+    }
+}
+
+/// Appends a plain full `TerminalSessionSnapshot` JSON object to `out`.
+pub fn push_snapshot_json(
+    mut out: std.bytes.Bytes,
+    thread_id: str,
+    terminal_id: str,
+    cwd: str,
+    worktree_path: Option<str>,
+    status: Status,
+    pid: Option<u32>,
+    history: str,
+    exit: ExitInfo,
+    updated_at: str,
+    sequence: u64,
+    generation: str,
+    cols: u16,
+    rows: u16,
+    error: Option<str>,
+) {
+    let label: str = terminal_label(terminal_id)
+    out.push_str(r#"{"threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","cwd":"#)
+    push_json_str(mut out, cwd)
+    out.push_str(r#","worktreePath":"#)
+    push_opt_str(mut out, worktree_path)
+    out.push_str(r#","status":"#)
+    push_json_str(mut out, status.as_str())
+    out.push_str(r#","pid":"#)
+    push_opt_u32(mut out, pid)
+    out.push_str(r#","supportsConditionalWrites":true,"history":"#)
+    push_json_str(mut out, history)
+    out.push_str(r#","exitCode":"#)
+    push_opt_i64(mut out, exit.has_code, exit.code)
+    out.push_str(r#","exitSignal":"#)
+    push_opt_i64(mut out, exit.has_signal, exit.signal)
+    out.push_str(r#","label":"#)
+    push_json_str(mut out, label)
+    out.push_str(r#","updatedAt":"#)
+    push_json_str(mut out, updated_at)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str(r#","sessionGeneration":"#)
+    push_json_str(mut out, generation)
+    out.push_str(r#","cols":"#)
+    out.push_u64(cols.to_u64())
+    out.push_str(r#","rows":"#)
+    out.push_u64(rows.to_u64())
+    if error is .Some(msg) && !msg.is_empty() {
+        out.push_str(r#","error":"#)
+        push_json_str(mut out, msg)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn push_summary_json(
+    mut out: std.bytes.Bytes,
+    thread_id: str,
+    terminal_id: str,
+    cwd: str,
+    worktree_path: Option<str>,
+    status: Status,
+    pid: Option<u32>,
+    exit: ExitInfo,
+    has_running: bool,
+    label: str,
+    updated_at: str,
+) {
+    out.push_str(r#"{"threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","cwd":"#)
+    push_json_str(mut out, cwd)
+    out.push_str(r#","worktreePath":"#)
+    push_opt_str(mut out, worktree_path)
+    out.push_str(r#","status":"#)
+    push_json_str(mut out, status.as_str())
+    out.push_str(r#","pid":"#)
+    push_opt_u32(mut out, pid)
+    out.push_str(r#","exitCode":"#)
+    push_opt_i64(mut out, exit.has_code, exit.code)
+    out.push_str(r#","exitSignal":"#)
+    push_opt_i64(mut out, exit.has_signal, exit.signal)
+    out.push_str(r#","hasRunningSubprocess":"#)
+    out.push_str(if has_running { "true" } else { "false" })
+    out.push_str(r#","label":"#)
+    push_json_str(mut out, label)
+    out.push_str(r#","updatedAt":"#)
+    push_json_str(mut out, updated_at)
+    out.push_byte(125u8)
+}
+
+pub fn meta_snapshot_json(meta: SessionMeta) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    push_snapshot_json(
+        mut out,
+        meta.thread_id,
+        meta.terminal_id,
+        meta.cwd,
+        meta.worktree_path,
+        meta.status,
+        meta.pid,
+        "",
+        meta.exit,
+        meta.updated_at,
+        0u64,
+        meta.generation,
+        meta.cols,
+        meta.rows,
+        meta.error,
+    )
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn output_chunk_json(thread_id: str, terminal_id: str, sequence: u64, data: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + data.len())
+    out.push_str(r#"[{"type":"output","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str(r#","data":"#)
+    push_json_str(mut out, data)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn exited_chunk_json(thread_id: str, terminal_id: str, sequence: u64, exit: ExitInfo) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(r#"[{"type":"exited","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str(r#","exitCode":"#)
+    push_opt_i64(mut out, exit.has_code, exit.code)
+    out.push_str(r#","exitSignal":"#)
+    push_opt_i64(mut out, exit.has_signal, exit.signal)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn closed_chunk_json(thread_id: str, terminal_id: str, sequence: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(r#"[{"type":"closed","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn cleared_chunk_json(thread_id: str, terminal_id: str, sequence: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(r#"[{"type":"cleared","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn error_chunk_json(thread_id: str, terminal_id: str, sequence: u64, message: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    out.push_str(r#"[{"type":"error","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str(r#","message":"#)
+    push_json_str(mut out, message)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn activity_chunk_json(
+    thread_id: str,
+    terminal_id: str,
+    sequence: u64,
+    has_running: bool,
+    label: str,
+    cols: u16,
+    rows: u16,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64 + label.len())
+    out.push_str(r#"[{"type":"activity","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","sequence":"#)
+    out.push_u64(sequence)
+    out.push_str(r#","hasRunningSubprocess":"#)
+    out.push_str(if has_running { "true" } else { "false" })
+    out.push_str(r#","label":"#)
+    push_json_str(mut out, label)
+    out.push_str(r#","cols":"#)
+    out.push_u64(cols.to_u64())
+    out.push_str(r#","rows":"#)
+    out.push_u64(rows.to_u64())
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn metadata_remove_json(thread_id: str, terminal_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(r#"[{"type":"remove","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str("}]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// --- Typed errors matching `packages/contracts/src/terminal.ts` ---
+
+pub fn err_cwd_not_found(cwd: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + cwd.len())
+    out.push_str(r#"{"_tag":"TerminalCwdNotFoundError","cwd":"#)
+    push_json_str(mut out, cwd)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_cwd_not_dir(cwd: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + cwd.len())
+    out.push_str(r#"{"_tag":"TerminalCwdNotDirectoryError","cwd":"#)
+    push_json_str(mut out, cwd)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_cwd_stat(cwd: str, cause: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + cwd.len() + cause.len())
+    out.push_str(r#"{"_tag":"TerminalCwdStatError","cwd":"#)
+    push_json_str(mut out, cwd)
+    out.push_str(r#","cause":"#)
+    push_json_str(mut out, cause)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_session_lookup(thread_id: str, terminal_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + thread_id.len() + terminal_id.len())
+    out.push_str(r#"{"_tag":"TerminalSessionLookupError","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_not_running(thread_id: str, terminal_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + thread_id.len() + terminal_id.len())
+    out.push_str(r#"{"_tag":"TerminalNotRunningError","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_process_changed() -> str {
+    r#"{"_tag":"TerminalProcessChangedError"}"#
+}
+
+pub fn err_write(thread_id: str, terminal_id: str, pid: u32, cause: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + cause.len())
+    out.push_str(r#"{"_tag":"TerminalWriteError","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","terminalPid":"#)
+    out.push_u64(pid.to_u64())
+    out.push_str(r#","cause":"#)
+    push_json_str(mut out, cause)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn err_resize(thread_id: str, terminal_id: str, pid: u32, cols: u16, rows: u16, cause: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(144u64 + cause.len())
+    out.push_str(r#"{"_tag":"TerminalResizeError","threadId":"#)
+    push_json_str(mut out, thread_id)
+    out.push_str(r#","terminalId":"#)
+    push_json_str(mut out, terminal_id)
+    out.push_str(r#","terminalPid":"#)
+    out.push_u64(pid.to_u64())
+    out.push_str(r#","cols":"#)
+    out.push_u64(cols.to_u64())
+    out.push_str(r#","rows":"#)
+    out.push_u64(rows.to_u64())
+    out.push_str(r#","cause":"#)
+    push_json_str(mut out, cause)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

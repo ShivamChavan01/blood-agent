@@ -1,0 +1,991 @@
+/// Unit and real-PTY integration tests for `core/term`.
+namespace term
+
+priv fn json_field_str(json: str, key: str) -> str {
+    let got: Option<str> = try { std.json.Cursor.new(json).opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    got ?? ""
+}
+
+priv fn json_is_null_field(json: str, key: str) -> bool {
+    let got: Option<bool> = try {
+        match std.json.Cursor.new(json).opt_field(key)? {
+            .Some(fc) => .Some(fc.kind()? is .Null),
+            .None => .Some(true),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? false
+}
+
+priv fn json_field_i64(json: str, key: str) -> Option<i64> {
+    try {
+        match std.json.Cursor.new(json).opt_field(key)? {
+            .Some(fc) => if fc.kind()? is .Null { .None } else { .Some(fc.as_i64()?) },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_first_elem(array_json: str) -> str {
+    let got: Option<str> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(array_json)
+        match c.next_elem()? {
+            .Some(el) => .Some(std.text.from_utf8_slice(el.raw()?) ?? ""),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? ""
+}
+
+priv fn json_first_event_type(array_json: str) -> str {
+    json_field_str(json_first_elem(array_json), "type")
+}
+
+priv fn json_first_output_data(array_json: str) -> str {
+    let el: str = json_first_elem(array_json)
+    if json_field_str(el, "type") != "output" { return "" }
+    json_field_str(el, "data")
+}
+
+priv fn json_first_snapshot_history(array_json: str) -> str {
+    let got: Option<str> = try {
+        let el: std.json.Cursor = std.json.Cursor.new(json_first_elem(array_json))
+        let snap: std.json.Cursor = el.field("snapshot")?
+        .Some(snap.field("history")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? ""
+}
+
+priv fn json_first_snapshot_status(array_json: str) -> str {
+    let got: Option<str> = try {
+        let el: std.json.Cursor = std.json.Cursor.new(json_first_elem(array_json))
+        let snap: std.json.Cursor = el.field("snapshot")?
+        .Some(snap.field("status")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? ""
+}
+
+priv fn json_first_snapshot_error(array_json: str) -> str {
+    let got: Option<str> = try {
+        let el: std.json.Cursor = std.json.Cursor.new(json_first_elem(array_json))
+        let snap: std.json.Cursor = el.field("snapshot")?
+        snap.opt_str("error")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got ?? ""
+}
+
+priv fn wait_for_stream_match(
+    events: std.sync.Channel<shape.Event>,
+    want_conn: u64,
+    want_id: u64,
+    needle: str,
+    timeout_ns: u64,
+) -> (bool, str) needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    let seen: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now - start >= timeout_ns {
+            return (false, std.bytes.Bytes.into_str_lossy(move seen))
+        }
+        let rem: u64 = timeout_ns - (now - start)
+        let got: Option<shape.Event> = events.recv_timeout(rem).ok()
+        let .Some(ev) = got else {
+            return (false, std.bytes.Bytes.into_str_lossy(move seen))
+        }
+        match ev {
+            .Stream { conn, id, values } if conn == want_conn && id == want_id => {
+                let ty: str = json_first_event_type(values)
+                if ty == "output" {
+                    seen.push_str(json_first_output_data(values))
+                } else if ty == "snapshot" {
+                    seen.push_str(json_first_snapshot_history(values))
+                }
+                let text: str = std.text.from_utf8_lossy(seen.view_of())
+                if text.contains(needle) {
+                    return (true, text)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn wait_for_event_type(
+    events: std.sync.Channel<shape.Event>,
+    want_conn: u64,
+    want_id: u64,
+    want_type: str,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now - start >= timeout_ns { return .None }
+        let rem: u64 = timeout_ns - (now - start)
+        let got: Option<shape.Event> = events.recv_timeout(rem).ok()
+        let .Some(ev) = got else { return .None }
+        match ev {
+            .Stream { conn, id, values } if conn == want_conn && id == want_id => {
+                if json_first_event_type(values) == want_type {
+                    return .Some(json_first_elem(values))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn drain_events(events: std.sync.Channel<shape.Event>) {
+    while events.try_recv().is_ok() {}
+}
+
+priv fn read_vm_rss_kb() -> u64 needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? ""
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let parts: Vec<str> = line.split(" ")
+            for i in 0u64..parts.len() {
+                let p: str = parts[i].trim()
+                if !p.is_empty() && p != "VmRSS:" && p != "kB" {
+                    return (try std.num.parse_u64(p)).ok() ?? 0u64
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_self_cpu_ticks() -> u64 needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text("/proc/self/stat")).ok() ?? ""
+    let after: u64 = 0u64
+    for i in 0u64..text.len() {
+        if text.byte(i) == ')' { after = i + 2u64 }
+    }
+    if after == 0u64 || after >= text.len() { return 0u64 }
+    let tail: str = text[after..text.len()].clone()
+    let fields: Vec<str> = tail.split(" ")
+    if fields.len() < 13u64 { return 0u64 }
+    let utime: u64 = (try std.num.parse_u64(fields[11])).ok() ?? 0u64
+    let stime: u64 = (try std.num.parse_u64(fields[12])).ok() ?? 0u64
+    utime + stime
+}
+
+priv fn open_json(thread_id: str, terminal_id: str, cwd: str, cols: u64, rows: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(r#"{"threadId":"#)
+    out.push_str(std.json.encode(thread_id))
+    out.push_str(r#","terminalId":"#)
+    out.push_str(std.json.encode(terminal_id))
+    out.push_str(r#","cwd":"#)
+    out.push_str(std.json.encode(cwd))
+    out.push_str(r#","cols":"#)
+    out.push_u64(cols)
+    out.push_str(r#","rows":"#)
+    out.push_u64(rows)
+    out.push_str(r#","acceptCompact":true,"compactOutput":true,"omitHistory":true}"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ref_json(thread_id: str, terminal_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(r#"{"threadId":"#)
+    out.push_str(std.json.encode(thread_id))
+    out.push_str(r#","terminalId":"#)
+    out.push_str(std.json.encode(terminal_id))
+    out.push_str(r#","acceptCompact":true}"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn write_json(thread_id: str, terminal_id: str, data: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(r#"{"threadId":"#)
+    out.push_str(std.json.encode(thread_id))
+    out.push_str(r#","terminalId":"#)
+    out.push_str(std.json.encode(terminal_id))
+    out.push_str(r#","data":"#)
+    out.push_str(std.json.encode(data))
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn resize_json(thread_id: str, terminal_id: str, cols: u64, rows: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(r#"{"threadId":"#)
+    out.push_str(std.json.encode(thread_id))
+    out.push_str(r#","terminalId":"#)
+    out.push_str(std.json.encode(terminal_id))
+    out.push_str(r#","cols":"#)
+    out.push_u64(cols)
+    out.push_str(r#","rows":"#)
+    out.push_u64(rows)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let from: u64 = 0u64
+    loop {
+        match (try hay.find_from(needle, from)) {
+            .Ok(pos) => {
+                count += 1u64
+                from = pos + needle.len()
+            },
+            .Err(_) => break,
+        }
+    }
+    count
+}
+
+test "utf8 splitting never breaks multibyte chars across reads" {
+    let src: [u8] = std.bytes.of_str("aé€😀b").view_of()
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Feed one byte at a time.
+    for i in 0u64..src.len() {
+        utf8_push_bytes(mut tail, src[i..i + 1u64], mut out, false)
+    }
+    assert tail.len() == 0u64
+    let final_s: str = std.bytes.Bytes.into_str_lossy(move out)
+    assert final_s == "aé€😀b"
+    assert !final_s.contains("\u{FFFD}")
+}
+
+test "history caps at max_bytes on UTF-8 boundaries and clears" {
+    let h: History = History.new(10u64)
+    h.push("😀😀😀")
+    assert h.byte_len() <= 10u64
+    assert h.to_str() == "😀😀"
+    h.push("ab")
+    assert h.byte_len() == 10u64
+    assert h.to_str() == "😀😀ab"
+    h.push("c")
+    assert h.byte_len() <= 10u64
+    assert !h.to_str().contains("\u{FFFD}")
+    h.clear()
+    assert h.byte_len() == 0u64
+    assert h.to_str() == ""
+}
+
+test "terminal labels match T3 Code" {
+    assert terminal_label("term-1") == "Terminal 1"
+    assert terminal_label("terminal-42") == "Terminal 42"
+    assert terminal_label("term-3-12345678-1234-1234-1234-1234567890ab") == "Terminal 3"
+    assert terminal_label("build") == "build"
+}
+
+test "parse_write supports binary flag and ignores offer keys" {
+    let w: WriteArgs = parse_write(r#"{"threadId":"t1","terminalId":"term-1","data":"A\u00c3\u00ff","binary":true,"acceptFoo":1}"#)?
+    assert w.data.len() == 3u64
+    assert w.data[0] == 65u8
+    assert w.data[1] == 0xC3u8
+    assert w.data[2] == 0xFFu8
+    let o: OpenArgs = parse_open(open_json("t1", "term-1", "/tmp", 100u64, 30u64))?
+    assert o.cols == 100u16 && o.rows == 30u16
+}
+
+priv fn start_terms(move cfg: Config, events: std.sync.Channel<shape.Event>) -> Option<Terms> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Threads, pty.PtySys, std.os.Libc } {
+    (try Terms.new_with_config(move cfg, events.sink())).ok()
+}
+
+priv fn default_cfg() -> Config {
+    Config {
+        shell: "/bin/sh",
+        max_history_bytes: MAX_HISTORY_BYTES,
+        coalesce_ns: 8_000_000u64,
+        max_chunk_bytes: 65_536u64,
+        stall_timeout_ns: 5_000_000_000u64,
+    }
+}
+
+priv fn wait_for_stream_match_ack(
+    terms: Terms,
+    events: std.sync.Channel<shape.Event>,
+    want_conn: u64,
+    want_id: u64,
+    needle: str,
+    timeout_ns: u64,
+) -> (bool, str) needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    let seen: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now - start >= timeout_ns {
+            return (false, std.bytes.Bytes.into_str_lossy(move seen))
+        }
+        let rem: u64 = timeout_ns - (now - start)
+        let got: Option<shape.Event> = events.recv_timeout(rem).ok()
+        let .Some(ev) = got else {
+            return (false, std.bytes.Bytes.into_str_lossy(move seen))
+        }
+        match ev {
+            .Stream { conn, id, values } if conn == want_conn && id == want_id => {
+                terms.acked(conn, id)
+                let ty: str = json_first_event_type(values)
+                if ty == "output" {
+                    seen.push_str(json_first_output_data(values))
+                } else if ty == "snapshot" {
+                    seen.push_str(json_first_snapshot_history(values))
+                }
+                let text: str = std.text.from_utf8_lossy(seen.view_of())
+                if text.contains(needle) {
+                    return (true, text)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn json_field_bool(json: str, key: str) -> Option<bool> {
+    try {
+        match std.json.Cursor.new(json).opt_field(key)? {
+            .Some(fc) => .Some(fc.as_bool()?),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+test "run command, exit code 42, and exit code 137 vs signal 9" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let r1: Answer = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-1", "/tmp", 80u64, 24u64))
+        assert r1 is .Now(_)
+        let r2: Answer = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-1"))
+        assert r2 is .Open
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-1", "printf 'HI_%s PWD=%s\\n' TERM \"$$PWD\"\n"))
+        let (ok, text) = wait_for_stream_match(events, 1u64, 2u64, "PWD=/tmp", 5_000_000_000u64)
+        assert ok
+        assert text.contains("HI_TERM PWD=/tmp")
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-1", "exit 42\n"))
+        let exited: Option<str> = wait_for_event_type(events, 1u64, 2u64, "exited", 5_000_000_000u64)
+        assert exited.is_some()
+        let ex: str = exited ?? ""
+        assert json_field_i64(ex, "exitCode") == .Some(42i64)
+        assert json_is_null_field(ex, "exitSignal")
+
+        // exit 137 must stay exitCode 137, distinct from signal 9.
+        let _ = terms.request(1u64, 5u64, "terminal.open", open_json("t1", "term-137", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 6u64, "terminal.attach", ref_json("t1", "term-137"))
+        let _ = terms.request(1u64, 7u64, "terminal.write", write_json("t1", "term-137", "exit 137\n"))
+        let ex137_opt: Option<str> = wait_for_event_type(events, 1u64, 6u64, "exited", 5_000_000_000u64)
+        assert ex137_opt.is_some()
+        let ex137: str = ex137_opt ?? ""
+        assert json_field_i64(ex137, "exitCode") == .Some(137i64)
+        assert json_is_null_field(ex137, "exitSignal")
+
+        // kill -9 $$ must report exitSignal 9, exitCode null (`$$$$` escapes two literal `$` in Blood strings).
+        let _ = terms.request(1u64, 8u64, "terminal.open", open_json("t1", "term-sig", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 9u64, "terminal.attach", ref_json("t1", "term-sig"))
+        let _ = terms.request(1u64, 10u64, "terminal.write", write_json("t1", "term-sig", "kill -9 $$$$\n"))
+        let exsig_opt: Option<str> = wait_for_event_type(events, 1u64, 9u64, "exited", 5_000_000_000u64)
+        assert exsig_opt.is_some()
+        let exsig: str = exsig_opt ?? ""
+        assert json_is_null_field(exsig, "exitCode")
+        assert json_field_i64(exsig, "exitSignal") == .Some(9i64)
+
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "resize updates stty size" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-r", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-r"))
+        let _ = terms.request(1u64, 3u64, "terminal.resize", resize_json("t1", "term-r", 95u64, 33u64))
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-r", "echo SIZE=$(stty size)\n"))
+        let (ok, _) = wait_for_stream_match(events, 1u64, 2u64, "SIZE=33 95", 5_000_000_000u64)
+        assert ok
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "attach after disconnect replays earlier output and continues without gaps or doubles" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-d", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-d"))
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-d", "printf 'PART_%s\\n' ONE\n"))
+        let (ok1, _) = wait_for_stream_match(events, 1u64, 2u64, "PART_ONE", 5_000_000_000u64)
+        assert ok1
+        terms.leave_all(1u64)
+        let _ = terms.request(2u64, 10u64, "terminal.write", write_json("t1", "term-d", "printf 'PART_%s\\n' TWO\n"))
+        std.sys.Clock.sleep(std.time.millis(100))
+        drain_events(events)
+        let _ = terms.request(2u64, 11u64, "terminal.attach", ref_json("t1", "term-d"))
+        let snap_opt: Option<str> = wait_for_event_type(events, 2u64, 11u64, "snapshot", 5_000_000_000u64)
+        assert snap_opt.is_some()
+        let snap_ev: str = snap_opt ?? "{}"
+        let hist: str = json_first_snapshot_history("[$snap_ev]")
+        assert hist.contains("PART_ONE")
+        assert hist.contains("PART_TWO")
+        let _ = terms.request(2u64, 12u64, "terminal.write", write_json("t1", "term-d", "printf 'PART_%s\\n' THREE\n"))
+        let (ok3, live3) = wait_for_stream_match(events, 2u64, 11u64, "PART_THREE", 5_000_000_000u64)
+        assert ok3
+        assert count_substr(hist, "PART_ONE") == 1u64
+        assert count_substr(hist, "PART_TWO") == 1u64
+        assert !live3.contains("PART_ONE")
+        assert count_substr(live3, "PART_THREE") == 1u64
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "UTF-8 split across PTY reads arrives intact" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let cfg: Config = Config { shell: "/bin/sh", max_history_bytes: MAX_HISTORY_BYTES, coalesce_ns: 2_000_000u64, max_chunk_bytes: 65_536u64, stall_timeout_ns: 5_000_000_000u64 }
+        let .Some(terms) = start_terms(cfg, events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-u", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-u"))
+        // Write 4-byte emoji + 3-byte euro + 2-byte e-acute one byte at a time with 5ms pauses.
+        let cmd: str = "python3 -c 'import sys,time; b=\"START_😀€é_END\\n\".encode();\nfor x in b: sys.stdout.buffer.write(bytes([x])); sys.stdout.buffer.flush(); time.sleep(0.005)'\n"
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-u", cmd))
+        let (ok, text) = wait_for_stream_match_ack(terms, events, 1u64, 2u64, "_END", 10_000_000_000u64)
+        assert ok
+        assert text.contains("START_😀€é_END")
+        assert !text.contains("\u{FFFD}")
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "close ends shell and background child processes" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-k", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-k"))
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-k", "sleep 60 & printf 'CH%s=%s_END\\n' PID \"$!\"\n"))
+        let (ok, text) = wait_for_stream_match(events, 1u64, 2u64, "CHPID=", 5_000_000_000u64)
+        assert ok
+        let marker: u64 = (try text.find("CHPID=")).ok() ?? 0u64
+        let rest: view str = text[marker + 6u64..text.len()]
+        let end_m: u64 = (try rest.find("_END")).ok() ?? 0u64
+        let pid_num: str = rest[0u64..end_m].trim()
+        assert !pid_num.is_empty()
+        assert (try std.sys.Fs.exists("/proc/$pid_num")).ok() ?? false
+        let _ = terms.request(1u64, 4u64, "terminal.close", ref_json("t1", "term-k"))
+        let _ = wait_for_event_type(events, 1u64, 2u64, "closed", 5_000_000_000u64)
+        std.sys.Clock.sleep(std.time.millis(100))
+        let still_alive: bool = (try std.sys.Fs.exists("/proc/$pid_num")).ok() ?? false
+        let is_zombie: bool = if still_alive {
+            ((try std.sys.Fs.read_text("/proc/$pid_num/stat")).ok() ?? "").contains(") Z ")
+        } else {
+            false
+        }
+        assert !still_alive || is_zombie
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "missing shell reports error status and error message" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let cfg: Config = Config { shell: "/nonexistent/blood-missing-shell", max_history_bytes: MAX_HISTORY_BYTES, coalesce_ns: 8_000_000u64, max_chunk_bytes: 65_536u64, stall_timeout_ns: 5_000_000_000u64 }
+        let .Some(terms) = start_terms(cfg, events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let r1: Answer = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-bad", "/tmp", 80u64, 24u64))
+        assert r1 is .Now(_)
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-bad"))
+        let snap_opt: Option<str> = wait_for_event_type(events, 1u64, 2u64, "snapshot", 5_000_000_000u64)
+        assert snap_opt.is_some()
+        let snap_ev: str = snap_opt ?? "{}"
+        let arr: str = "[$snap_ev]"
+        assert json_first_snapshot_status(arr) == "error"
+        assert !json_first_snapshot_error(arr).is_empty()
+        // Unknown cwd returns typed TerminalCwdNotFoundError immediately.
+        let bad_cwd: Answer = terms.request(1u64, 3u64, "terminal.open", open_json("t1", "term-cwd", "/nonexistent/blood-cwd-xyz", 80u64, 24u64))
+        match bad_cwd {
+            .Failed(j) => assert json_field_str(j, "_tag") == "TerminalCwdNotFoundError",
+            _ => assert false,
+        }
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "two terminals at once and metadata stream" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let m: Answer = terms.request(1u64, 1u64, "subscribeTerminalMetadata", "{}")
+        assert m is .Open
+        let _ = wait_for_event_type(events, 1u64, 1u64, "snapshot", 5_000_000_000u64)
+        let _ = terms.request(1u64, 2u64, "terminal.open", open_json("t1", "term-1", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 3u64, "terminal.open", open_json("t2", "term-2", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 4u64, "terminal.attach", ref_json("t1", "term-1"))
+        let _ = terms.request(1u64, 5u64, "terminal.attach", ref_json("t2", "term-2"))
+        let _ = terms.request(1u64, 6u64, "terminal.write", write_json("t1", "term-1", "printf '%s_%s\\n' ALPHA ONE\n"))
+        let _ = terms.request(1u64, 7u64, "terminal.write", write_json("t2", "term-2", "printf '%s_%s\\n' BETA TWO\n"))
+        let saw1: bool = false
+        let saw2: bool = false
+        let t_start: u64 = std.sys.Clock.now()
+        while !(saw1 && saw2) && (std.sys.Clock.now() - t_start) < 5_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 => {
+                    let d: str = json_first_output_data(values)
+                    if id == 4u64 && d.contains("ALPHA_ONE") { saw1 = true }
+                    if id == 5u64 && d.contains("BETA_TWO") { saw2 = true }
+                },
+                _ => (),
+            }
+        }
+        assert saw1 && saw2
+        // Closing term-1 leaves term-2 alive.
+        let _ = terms.request(1u64, 8u64, "terminal.close", ref_json("t1", "term-1"))
+        let _ = terms.request(1u64, 9u64, "terminal.write", write_json("t2", "term-2", "echo STILL_ALIVE\n"))
+        let (ok3, _) = wait_for_stream_match(events, 1u64, 5u64, "STILL_ALIVE", 5_000_000_000u64)
+        assert ok3
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "two screens on one terminal share output and smallest grid" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-s", "/tmp", 120u64, 40u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", r#"{"threadId":"t1","terminalId":"term-s","cols":120,"rows":40}"#)
+        let _ = terms.request(2u64, 3u64, "terminal.attach", r#"{"threadId":"t1","terminalId":"term-s","cols":80,"rows":24}"#)
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-s", "echo SHARED_MSG GRID=$(stty size)\n"))
+        let (ok1, t1) = wait_for_stream_match(events, 1u64, 2u64, "GRID=24 80", 5_000_000_000u64)
+        let (ok2, t2) = wait_for_stream_match(events, 2u64, 3u64, "GRID=24 80", 5_000_000_000u64)
+        assert ok1 && ok2
+        assert t1.contains("SHARED_MSG") && t2.contains("SHARED_MSG")
+        terms.leave(2u64, 3u64)
+        let _ = terms.request(1u64, 5u64, "terminal.write", write_json("t1", "term-s", "echo AFTER_LEAVE\n"))
+        let (ok3, _) = wait_for_stream_match(events, 1u64, 2u64, "AFTER_LEAVE", 5_000_000_000u64)
+        assert ok3
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "50 MB fast output keeps bounded memory and coalesces chunks" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let rss_before: u64 = read_vm_rss_kb()
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-fast", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-fast"))
+        let t0: u64 = std.sys.Clock.now()
+        let cmd: str = "python3 -c 'import sys; b=b\"0123456789ABCDEF\"*4096;\nfor _ in range(800): sys.stdout.buffer.write(b)\nsys.stdout.buffer.write(b\"\\nDONE\"+b\"_50MB\\n\"); sys.stdout.buffer.flush()'\n"
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-fast", cmd))
+        let bytes_got: u64 = 0u64
+        let chunks_got: u64 = 0u64
+        let peak_rss: u64 = rss_before
+        let done: bool = false
+        while !done && (std.sys.Clock.now() - t0) < 30_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 2u64 => {
+                    terms.acked(conn, id)
+                    if json_first_event_type(values) == "output" {
+                        let d: str = json_first_output_data(values)
+                        bytes_got += d.len()
+                        chunks_got += 1u64
+                        if d.contains("DONE_50MB") { done = true }
+                        if chunks_got % 64u64 == 0u64 {
+                            let r: u64 = read_vm_rss_kb()
+                            if r > peak_rss { peak_rss = r }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let rss_after: u64 = read_vm_rss_kb()
+        if rss_after > peak_rss { peak_rss = rss_after }
+        assert done
+        assert bytes_got >= 50_000_000u64
+        assert chunks_got < 4000u64
+        // Re-attach must keep at most 1 MiB history.
+        terms.leave(1u64, 2u64)
+        let _ = terms.request(2u64, 9u64, "terminal.attach", ref_json("t1", "term-fast"))
+        let snap_opt: Option<str> = wait_for_event_type(events, 2u64, 9u64, "snapshot", 5_000_000_000u64)
+        assert snap_opt.is_some()
+        let snap_ev: str = snap_opt ?? "{}"
+        let hist: str = json_first_snapshot_history("[$snap_ev]")
+        assert hist.len() <= MAX_HISTORY_BYTES
+        assert hist.contains("DONE_50MB")
+        dbg("FAST50MB bytes=$bytes_got chunks=$chunks_got ms=$elapsed_ms rss_before_kb=$rss_before peak_rss_kb=$peak_rss hist_bytes=${hist.len()}")
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "clear rotates generation, emits cleared, and wipes history" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-c", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-c"))
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-c", "printf '%s_%s\\n' BEFORE CLEAR\n"))
+        let (ok, _) = wait_for_stream_match(events, 1u64, 2u64, "BEFORE_CLEAR", 5_000_000_000u64)
+        assert ok
+        let _ = terms.request(1u64, 4u64, "terminal.clear", ref_json("t1", "term-c"))
+        let cl: Option<str> = wait_for_event_type(events, 1u64, 2u64, "cleared", 5_000_000_000u64)
+        assert cl.is_some()
+        terms.leave(1u64, 2u64)
+        let _ = terms.request(2u64, 5u64, "terminal.observe", ref_json("t1", "term-c"))
+        let snap_opt: Option<str> = wait_for_event_type(events, 2u64, 5u64, "snapshot", 5_000_000_000u64)
+        assert snap_opt.is_some()
+        let snap: str = snap_opt ?? "{}"
+        let hist: str = json_first_snapshot_history("[$snap]")
+        assert !hist.contains("BEFORE_CLEAR")
+        assert !snap.contains("incremental")
+        assert !snap.contains("historySequenceState")
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "slow subscriber pauses yes, does not spin, and Ctrl-C recovers on ack resume" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-slow", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-slow"))
+        // Intentionally never ack during `yes`.
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-slow", "yes BLOOD_YES_LINE\n"))
+        let cpu0: u64 = read_self_cpu_ticks()
+        let got_events: u64 = 0u64
+        let got_bytes: u64 = 0u64
+        let t0: u64 = std.sys.Clock.now()
+        while (std.sys.Clock.now() - t0) < 2_000_000_000u64 {
+            match events.recv_timeout(100_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 2u64 => {
+                    got_events += 1u64
+                    got_bytes += values.len()
+                },
+                _ => (),
+            }
+        }
+        let cpu1: u64 = read_self_cpu_ticks()
+        let cpu_delta: u64 = if cpu1 > cpu0 { cpu1 - cpu0 } else { 0u64 }
+        dbg("SLOW_YES events=$got_events bytes=$got_bytes cpu_ticks_2s=$cpu_delta")
+        assert got_events <= 9u64
+        assert got_bytes <= 1_200_000u64
+        assert cpu_delta <= 2u64
+
+        // Ctrl-C must still stop `yes` while reading is paused.
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-slow", "\x03"))
+        std.sys.Clock.sleep(std.time.millis(100))
+        // Resume acking every event we already received, then send a marker command.
+        for _ in 0u64..got_events {
+            terms.acked(1u64, 2u64)
+        }
+        let _ = terms.request(1u64, 5u64, "terminal.write", write_json("t1", "term-slow", "printf 'BACK_%s\\n' OK\n"))
+        let (ok, _) = wait_for_stream_match_ack(terms, events, 1u64, 2u64, "BACK_OK", 5_000_000_000u64)
+        assert ok
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "one fast and one stuck subscriber: fast keeps running, stuck gets fresh snapshot on catch-up" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-fs", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-fs"))
+        let _ = terms.request(2u64, 3u64, "terminal.attach", ref_json("t1", "term-fs"))
+        let fast_events: u64 = 0u64
+        let slow_events: u64 = 0u64
+        let fast_done: bool = false
+        let cmd: str = "python3 -c 'import sys,time\nfor i in range(25):\n sys.stdout.write(f\"BURST_{i:02d}_\" + \"x\"*200 + \"\\n\"); sys.stdout.flush(); time.sleep(0.015)\nsys.stdout.write(\"FAST_\"+\"DONE\\n\"); sys.stdout.flush()'\n"
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-fs", cmd))
+        let t0: u64 = std.sys.Clock.now()
+        while !fast_done && (std.sys.Clock.now() - t0) < 10_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 2u64 => {
+                    fast_events += 1u64
+                    terms.acked(1u64, 2u64)
+                    if json_first_output_data(values).contains("FAST_DONE") {
+                        fast_done = true
+                    }
+                },
+                .Ok(.Stream { conn, id, .. }) if conn == 2u64 && id == 3u64 => {
+                    slow_events += 1u64
+                },
+                _ => (),
+            }
+        }
+        dbg("FAST_STUCK fast_events=$fast_events slow_events=$slow_events")
+        assert fast_done
+        assert fast_events > 10u64
+        assert slow_events <= 9u64
+
+        // Now catch slow subscriber up: acking down to <= 4 must trigger one fresh snapshot.
+        for _ in 0u64..slow_events {
+            terms.acked(2u64, 3u64)
+        }
+        let saw_snap: bool = false
+        let snap_has_done: bool = false
+        let t1: u64 = std.sys.Clock.now()
+        while !saw_snap && (std.sys.Clock.now() - t1) < 5_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 2u64 && id == 3u64 => {
+                    terms.acked(2u64, 3u64)
+                    if json_first_event_type(values) == "snapshot" {
+                        saw_snap = true
+                        snap_has_done = json_first_snapshot_history(values).contains("FAST_DONE")
+                    }
+                },
+                .Ok(.Stream { conn, id, .. }) if conn == 1u64 && id == 2u64 => {
+                    terms.acked(1u64, 2u64)
+                },
+                _ => (),
+            }
+        }
+        assert saw_snap
+        assert snap_has_done
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "all subscribers stuck for 5s marks them lagging and resumes reading" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-5s", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-5s"))
+        let cmd: str = "python3 -c 'import sys,time\nfor i in range(25):\n sys.stdout.write(f\"STALL_{i:02d}_\" + \"y\"*200 + \"\\n\"); sys.stdout.flush(); time.sleep(0.01)\nsys.stdout.write(\"AFTER_\"+\"UNBLOCK\\n\"); sys.stdout.flush()'\n"
+        let _ = terms.request(1u64, 3u64, "terminal.write", write_json("t1", "term-5s", cmd))
+        let stuck_events: u64 = 0u64
+        let t0: u64 = std.sys.Clock.now()
+        // Wait past the 5 s stall timeout without sending any acks.
+        while (std.sys.Clock.now() - t0) < 5_400_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, .. }) if conn == 1u64 && id == 2u64 => {
+                    stuck_events += 1u64
+                },
+                _ => (),
+            }
+        }
+        dbg("STALL_5S stuck_events=$stuck_events")
+        assert stuck_events <= 9u64
+        // Once the subscriber acks down, it must receive a fresh snapshot containing AFTER_UNBLOCK.
+        for _ in 0u64..stuck_events {
+            terms.acked(1u64, 2u64)
+        }
+        let saw_snap: bool = false
+        let has_marker: bool = false
+        let t1: u64 = std.sys.Clock.now()
+        while !saw_snap && (std.sys.Clock.now() - t1) < 5_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 2u64 => {
+                    terms.acked(1u64, 2u64)
+                    if json_first_event_type(values) == "snapshot" {
+                        saw_snap = true
+                        has_marker = json_first_snapshot_history(values).contains("AFTER_UNBLOCK")
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert saw_snap
+        assert has_marker
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "subprocess start and end report activity and metadata updates" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "subscribeTerminalMetadata", "{}")
+        let _ = wait_for_event_type(events, 1u64, 1u64, "snapshot", 5_000_000_000u64)
+        let _ = terms.request(1u64, 2u64, "terminal.open", open_json("t1", "term-sub", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 3u64, "terminal.attach", ref_json("t1", "term-sub"))
+        // Run a foreground command that prints while running, sleeps, then finishes so flush runs during and after.
+        let _ = terms.request(1u64, 4u64, "terminal.write", write_json("t1", "term-sub", "python3 -c 'import time; print(\"SUB_ON\", flush=True); time.sleep(0.25)'; printf 'SUB_%s\\n' OFF\n"))
+        let saw_true: bool = false
+        let saw_false_after: bool = false
+        let saw_meta_true: bool = false
+        let saw_meta_false_after: bool = false
+        let t0: u64 = std.sys.Clock.now()
+        while !(saw_true && saw_false_after && saw_meta_true && saw_meta_false_after) && (std.sys.Clock.now() - t0) < 8_000_000_000u64 {
+            match events.recv_timeout(200_000_000u64) {
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 3u64 => {
+                    terms.acked(1u64, 3u64)
+                    if json_first_event_type(values) == "activity" {
+                        let el: str = json_first_elem(values)
+                        if json_field_bool(el, "hasRunningSubprocess") == .Some(true) {
+                            saw_true = true
+                        } else if saw_true && json_field_bool(el, "hasRunningSubprocess") == .Some(false) {
+                            saw_false_after = true
+                        }
+                    }
+                },
+                .Ok(.Stream { conn, id, values }) if conn == 1u64 && id == 1u64 => {
+                    if json_first_event_type(values) == "upsert" {
+                        let el: str = json_first_elem(values)
+                        let term_json: str = (try {
+                            let c: std.json.Cursor = std.json.Cursor.new(el)
+                            std.text.from_utf8_slice(c.field("terminal")?.raw()?) ?? ""
+                        } catch { std.json.Bad { .. } => "" })
+                        if json_field_bool(term_json, "hasRunningSubprocess") == .Some(true) {
+                            saw_meta_true = true
+                        } else if saw_meta_true && json_field_bool(term_json, "hasRunningSubprocess") == .Some(false) {
+                            saw_meta_false_after = true
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert saw_true
+        assert saw_false_after
+        assert saw_meta_true
+        assert saw_meta_false_after
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "measure echo latency on quiet terminal" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let _ = terms.request(1u64, 1u64, "terminal.open", open_json("t1", "term-echo", "/tmp", 80u64, 24u64))
+        let _ = terms.request(1u64, 2u64, "terminal.attach", ref_json("t1", "term-echo"))
+        let _ = wait_for_event_type(events, 1u64, 2u64, "snapshot", 5_000_000_000u64)
+        // Wait for initial prompt to settle.
+        std.sys.Clock.sleep(std.time.millis(100))
+        drain_events(events)
+        let samples: u64 = 10u64
+        let total_us: u64 = 0u64
+        let max_us: u64 = 0u64
+        let min_us: u64 = std.u64.MAX
+        for i in 0u64..samples {
+            // Pause > 8 ms so the terminal is quiet before each keystroke.
+            std.sys.Clock.sleep(std.time.millis(25))
+            drain_events(events)
+            let marker: str = "Q"
+            let t0: u64 = std.sys.Clock.now()
+            let _ = terms.request(1u64, 100u64 + i, "terminal.write", write_json("t1", "term-echo", marker))
+            let (ok, _) = wait_for_stream_match_ack(terms, events, 1u64, 2u64, marker, 2_000_000_000u64)
+            let us: u64 = (std.sys.Clock.now() - t0) / 1_000u64
+            assert ok
+            total_us += us
+            if us < min_us { min_us = us }
+            if us > max_us { max_us = us }
+        }
+        let avg_us: u64 = total_us / samples
+        dbg("ECHO_LATENCY samples=$samples avg_us=$avg_us min_us=$min_us max_us=$max_us")
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}
+
+test "measure idle memory and cpu across 4 terminals" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+        let .Some(terms) = start_terms(default_cfg(), events) else {
+            std.sync.Channel.close_drain(move events) { move e => let _ = e }
+            assert false
+            return
+        }
+        let rss0: u64 = read_vm_rss_kb()
+        for i in 0u64..4u64 {
+            let _ = terms.request(1u64, i + 1u64, "terminal.open", open_json("t$i", "term-$i", "/tmp", 80u64, 24u64))
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+        drain_events(events)
+        let rss1: u64 = read_vm_rss_kb()
+        let cpu0: u64 = read_self_cpu_ticks()
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let cpu1: u64 = read_self_cpu_ticks()
+        let rss_delta: u64 = if rss1 > rss0 { rss1 - rss0 } else { 0u64 }
+        let cpu_delta: u64 = if cpu1 > cpu0 { cpu1 - cpu0 } else { 0u64 }
+        dbg("IDLE4 rss_before_kb=$rss0 rss_after_kb=$rss1 rss_delta_kb=$rss_delta cpu_ticks_1s=$cpu_delta")
+        assert cpu_delta <= 1u64
+        terms.close()
+        std.sync.Channel.close_drain(move events) { move e => let _ = e }
+    }
+}

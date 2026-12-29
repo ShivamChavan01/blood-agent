@@ -1,0 +1,239 @@
+/// Whole views of what is stored, for a screen that starts listening.
+namespace chat
+
+/// The sidebar row of a thread.
+fn shell_of(row: Row) -> Shell {
+    let thread = row.thread.clone()
+    let latest_id: Option<str> = .None
+    let requested: Option<str> = .None
+    let started: Option<str> = .None
+    let completed: Option<str> = .None
+    let status = "idle"
+    if row.latest is .Some(run) {
+        latest_id = .Some(run.id.clone())
+        requested = .Some(run.requested_at.clone())
+        started = run.started_at.clone()
+        completed = run.completed_at.clone()
+        status = run.status.clone()
+    }
+    let active: Option<str> = .None
+    let active_since: Option<str> = .None
+    let activity: Option<str> = .None
+    if row.live is .Some(live) {
+        active = .Some(live.run.id.clone())
+        active_since = .Some(live.run.requested_at.clone())
+        activity = .Some(live.run.status.clone())
+        status = live.run.status.clone()
+    }
+    if row.queue.len() != 0 {
+        let newest = row.queue[row.queue.len() - 1].run.clone()
+        latest_id = .Some(newest.id.clone())
+        requested = .Some(newest.requested_at.clone())
+        started = .None
+        completed = .None
+        if row.live.is_none() { status = "queued" }
+    }
+    let history = "[]"
+    if row.runs != 0 { history = std.json.encode(agents_so_far(row)) }
+    Shell {
+        created_by: thread.created_by.clone(),
+        creation_source: thread.creation_source.clone(),
+        id: thread.id.clone(),
+        project_id: thread.project_id.clone(),
+        title: thread.title.clone(),
+        provider_instance_id: thread.provider_instance_id.clone(),
+        model_selection: thread.model_selection.clone(),
+        runtime_mode: thread.runtime_mode.clone(),
+        interaction_mode: thread.interaction_mode.clone(),
+        branch: thread.branch.clone(),
+        worktree_path: thread.worktree_path.clone(),
+        pull_requests: thread.pull_requests.clone(),
+        lineage: thread.lineage.clone(),
+        forked_from: or_else(thread.forked_from, "null"),
+        active_provider_thread_id: thread.active_provider_thread_id.clone(),
+        latest_run_id: latest_id,
+        latest_run_requested_at: requested,
+        latest_run_started_at: started,
+        latest_run_completed_at: completed,
+        latest_run_stop_requested: row.stop_requested,
+        active_run_id: active,
+        activity_run_started_at: active_since,
+        activity_run_status: activity,
+        handoff_blocked: if row.live.is_some() || row.queue.len() != 0 { .Some(true) } else { .None },
+        status,
+        last_error: row.last_error.clone(),
+        last_error_class: if row.last_error.is_some() { .Some("provider_error") } else { .None },
+        last_error_code: .None,
+        usage_limit_reset_at: .None,
+        pending_runtime_request: row.pending.clone(),
+        latest_visible_message: .None,
+        latest_user_message_at: row.user_message_at.clone(),
+        latest_user_authored_message_at: row.user_message_at.clone(),
+        provider_instance_history: history,
+        goal: .None,
+        item_count: row.items,
+        visible_item_count: row.items,
+        created_at: thread.created_at.clone(),
+        updated_at: thread.updated_at.clone(),
+        archived_at: thread.archived_at.clone(),
+        settled_override: thread.settled_override.clone(),
+        settled_at: thread.settled_at.clone(),
+        unsettled_at: thread.unsettled_at.clone(),
+        snoozed_until: thread.snoozed_until.clone(),
+        snoozed_at: thread.snoozed_at.clone(),
+        limit_recovery: .None,
+        pinned_at: thread.pinned_at.clone(),
+        auto_settle_disabled_at: thread.auto_settle_disabled_at.clone(),
+        pin_order_key: thread.pin_order_key.clone(),
+        active_order_key: thread.active_order_key.clone(),
+        active_order_at: thread.active_order_at.clone(),
+        issues: thread.issues.clone(),
+        group: thread.group.clone(),
+        tool_overrides: thread.tool_overrides.clone(),
+        last_result_at: .None,
+        last_visited_at: thread.last_visited_at.clone(),
+        opens: .None,
+        title_regeneration: or_else(thread.title_regeneration, "null"),
+        last_title_regeneration: or_else(thread.last_title_regeneration, "null"),
+        deleted_at: thread.deleted_at.clone(),
+    }
+}
+
+priv fn list(parts: Vec<str>) -> str {
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn of_kind(records: Vec<(str, str)>, kind: str) -> str {
+    let parts: Vec<str> = []
+    for (k, json) in records {
+        if k == kind { parts.push(json.clone()) }
+    }
+    list(parts)
+}
+
+priv fn item_key(json: str) -> (u64, str) {
+    let bytes = std.bytes.of_str(json)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        (c.u64_or("ordinal", 0)?, c.str_or("id", "")?)
+    }).ok().unwrap_or((0, ""))
+}
+
+/// The thread's whole timeline as the screen's projection. Everything staged must be saved.
+fn projection_json(mut chat: Chat, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(row) = chat.rows.get_view(id) else { return .None }
+    let thread = std.json.encode(row.thread)
+    let updated = row.thread.updated_at.clone()
+    let parent = field(row.thread.forked_from, "threadId")
+    let records = saved_entities(mut chat, id)?
+    let own: Set<str> = Set.new()
+    let found: Vec<(u64, str, str)> = []
+    for (kind, json) in records {
+        if kind == "run" { let _ = own.insert(field(json, "id")) }
+        if kind != "item" { continue }
+        let (ordinal, item_id) = item_key(json)
+        found.push((ordinal, item_id, json.clone()))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let items: Vec<str> = []
+    let visible: Vec<str> = []
+    for i in 0..found.len() {
+        let item_id = found[i].1.clone()
+        let json = found[i].2.clone()
+        let run = field(json, "runId")
+        let copied = parent.len() != 0 && run.len() != 0 && !own.contains(run)
+        let (whose, how) = if copied { (parent.clone(), "inherited") } else { (id.clone(), "local") }
+        visible.push("{\"position\":${i},\"visibility\":\"${how}\",\"sourceThreadId\":${quote(whose)},\"sourceItemId\":${quote(item_id)},\"item\":${json}}")
+        items.push(move json)
+    }
+    let out = "{\"thread\":${thread},\"runs\":"
+    out.push(of_kind(records, "run"))
+    out.push(",\"attempts\":")
+    out.push(of_kind(records, "attempt"))
+    out.push(",\"nodes\":")
+    out.push(of_kind(records, "node"))
+    out.push(",\"subagents\":[],\"providerSessions\":")
+    out.push(of_kind(records, "session"))
+    out.push(",\"providerThreads\":")
+    out.push(of_kind(records, "providerThread"))
+    out.push(",\"providerTurns\":")
+    out.push(of_kind(records, "providerTurn"))
+    out.push(",\"runtimeRequests\":")
+    out.push(of_kind(records, "request"))
+    out.push(",\"messages\":")
+    out.push(of_kind(records, "message"))
+    out.push(",\"plans\":[],\"turnItems\":")
+    out.push(list(items))
+    out.push(",\"checkpointScopes\":")
+    out.push(of_kind(records, "scope"))
+    out.push(",\"checkpoints\":")
+    out.push(of_kind(records, "checkpoint"))
+    out.push(",\"contextHandoffs\":[],\"contextTransfers\":")
+    out.push(of_kind(records, "contextTransfer"))
+    out.push(",\"visibleTurnItems\":")
+    out.push(list(visible))
+    out.push(",\"updatedAt\":${quote(updated)}}")
+    .Some(move out)
+}
+
+/// The first item of `orchestration.subscribeThread`. None for a thread that isn't there.
+pub fn Chat.thread_snapshot(mut chat: Chat, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let .Some(projection) = projection_json(mut chat, id)? else { return .None }
+    .Some("{\"kind\":\"snapshot\",\"snapshotSequence\":${chat.seq},\"projection\":${projection}}")
+}
+
+/// The marker that ends the catch-up of a shell or thread subscription.
+pub fn Chat.synchronized(chat: Chat) -> str {
+    "{\"kind\":\"synchronized\",\"eventLogId\":${quote(chat.log_id)}}"
+}
+
+priv fn projects_json(chat: Chat) -> str {
+    let parts: Vec<str> = []
+    for p in chat.projects {
+        parts.push(std.json.encode(p))
+    }
+    list(parts)
+}
+
+/// Sidebar rows, oldest thread first.
+priv fn rows_json(chat: Chat, archived: bool) -> str {
+    let order: Vec<(str, str)> = []
+    chat.rows.for_each { id, row =>
+        if row.thread.archived_at.is_some() == archived { order.push((row.thread.created_at.clone(), id.clone())) }
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let parts: Vec<str> = []
+    for (_, id) in order {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        parts.push(std.json.encode(shell_of(row)))
+    }
+    list(parts)
+}
+
+/// The first item of `orchestration.subscribeShell`. A screen resuming from a sequence takes
+/// this in place of a replay.
+pub fn Chat.shell_snapshot(chat: Chat) -> str {
+    "{\"kind\":\"snapshot\",\"snapshot\":{\"schemaVersion\":2,\"snapshotSequence\":${chat.seq},\"projects\":${projects_json(chat)},\"threads\":${rows_json(chat, false)},\"archivedThreads\":[],\"eventLogId\":${quote(chat.log_id)}}}"
+}
+
+/// The result of `orchestration.getArchivedShellSnapshot`.
+pub fn Chat.archived_snapshot(chat: Chat) -> str {
+    "{\"schemaVersion\":2,\"snapshotSequence\":${chat.seq},\"projects\":${projects_json(chat)},\"threads\":${rows_json(chat, true)}}"
+}
+
+/// The result of `orchestration.getOlderSettledThreads`. Snapshots here leave nothing out, so
+/// there is never anything older to add.
+pub fn Chat.older_settled(chat: Chat, payload: str) -> str {
+    "{\"snapshotSequence\":${chat.seq},\"threads\":[],\"counts\":[]}"
+}
+
+/// The result of `orchestration.getTurnItem`: one item with everything that was set aside.
+pub fn Chat.turn_item(mut chat: Chat, payload: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let thread = input_field(payload, ["threadId"]) ?? ""
+    let id = input_field(payload, ["itemId"]) ?? ""
+    save_now(mut chat)?
+    if saved_output(mut chat, thread, id)? is .Some(whole) { return "{\"item\":${whole}}" }
+    let found = saved_entity(mut chat, thread, "item", id)? ?? "null"
+    "{\"item\":${found}}"
+}

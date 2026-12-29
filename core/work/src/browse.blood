@@ -1,0 +1,631 @@
+/// `filesystem.browse`, `filesystem.getMetadata`, `shell.openInEditor`, and `available_editors`.
+namespace work
+
+const FILESYSTEM_BROWSE_PATH_MAX_LENGTH: u64 = 4_096u64
+const FILESYSTEM_METADATA_PATH_MAX_LENGTH: u64 = 4_096u64
+const FILESYSTEM_METADATA_BATCH_LIMIT: u64 = 64u64
+
+struct BrowseItem {
+    name: str,
+    full_path: str,
+}
+
+/// Implements `filesystem.browse` matching T3 Code's directory autocomplete rules.
+pub fn browse(payload_json: str) -> str needs { std.sys.Fs, std.sys.Env } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let partial: str = req_str_field(c, "partialPath")?.trim()
+    let cwd_opt: Option<str> = match opt_str_field(c, "cwd")? {
+        .Some(s) => {
+            let t: str = s.trim()
+            if t.is_empty() { .None } else { .Some(s) }
+        },
+        .None => .None,
+    }
+    if partial.is_empty() || partial.len() > FILESYSTEM_BROWSE_PATH_MAX_LENGTH {
+        fail make_error(.BadInput, "partialPath must be between 1 and $FILESYSTEM_BROWSE_PATH_MAX_LENGTH characters")
+    }
+    if is_windows_abs_path(partial.clone()) {
+        let cwd_suffix: str = match cwd_opt { .Some(cw) => " from '$cw'", .None => "" }
+        fail make_error(.BadInput, "Failed to browse filesystem path '$partial'$cwd_suffix.")
+    }
+
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let resolved: str = if is_explicit_relative(partial.clone()) {
+        let .Some(cw) = cwd_opt.clone() else {
+            fail make_error(.BadInput, "A current project is required to browse relative workspace path '$partial'.")
+        }
+        let expanded_cwd: str = expand_home(cw, home.clone())
+        std.path.normalize(std.path.join(expanded_cwd, partial.clone()))
+    } else {
+        std.path.normalize(expand_home(partial.clone(), home))
+    }
+
+    let ends_with_sep: bool = partial.ends_with("/") || partial == "~"
+    let parent_path: str = if ends_with_sep {
+        resolved.clone()
+    } else {
+        try { std.path.parent(resolved.clone())? } catch { NotFound {} => "/" }
+    }
+    let prefix: str = if ends_with_sep {
+        ""
+    } else {
+        std.path.file_name(resolved) ?? ""
+    }
+
+    let cwd_suffix: str = match cwd_opt { .Some(cw) => " from '$cw'", .None => "" }
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.list(parent_path.clone())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let dirents: Vec<std.sys.DirEntry> = match list_res {
+        .Ok(ds) => ds,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.Denied {
+                []
+            } else {
+                fail make_error(.NotFound, "Failed to browse filesystem path '$partial'$cwd_suffix.")
+            }
+        },
+    }
+
+    let show_hidden: bool = ends_with_sep || prefix.starts_with(".")
+    let lower_prefix: str = to_ascii_lower(prefix)
+    let items: Vec<BrowseItem> = []
+    for i in 0u64..dirents.len() {
+        let de: std.sys.DirEntry = dirents[i]
+        let name: str = de.name
+        if !(de.kind is std.sys.FileKind.Dir) && !(de.kind is std.sys.FileKind.Symlink) {
+            continue
+        }
+        if !to_ascii_lower(name.clone()).starts_with(lower_prefix.clone()) { continue }
+        if !show_hidden && name.starts_with(".") { continue }
+        if name.trim_end() != name { continue }
+        let full: str = std.path.join(parent_path.clone(), name.clone())
+        if de.kind is std.sys.FileKind.Symlink {
+            let is_dir: bool = try {
+                std.sys.Fs.stat(full.clone())?.kind is std.sys.FileKind.Dir
+            } catch {
+                _ => false,
+            }
+            if !is_dir { continue }
+        }
+        items.push(BrowseItem { name: name.clone(), full_path: full })
+    }
+
+    items.sort_by { a, b => cmp_natural(a.name, b.name) }
+
+    let j: JsonBuf = JsonBuf.new(items.len() * 64u64 + 64u64)
+    j.raw("{\"parentPath\":")
+    j.str_val(parent_path)
+    j.raw(",\"entries\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { j.byte(',') }
+        j.raw("{\"name\":")
+        j.str_val(items[i].name)
+        j.raw(",\"fullPath\":")
+        j.str_val(items[i].full_path)
+        j.byte('}')
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+/// Implements `filesystem.getMetadata`, returning null for missing, unreadable, or relative paths.
+pub fn metadata(payload_json: str) -> str needs { std.sys.Fs, std.sys.Env } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let paths_c: std.json.Cursor = try {
+        c.field("paths")?
+    } catch {
+        e => fail json_error("missing required field 'paths'", e),
+    }
+    let paths: Vec<str> = try {
+        paths_c.decode<Vec<str>>()?
+    } catch {
+        e => fail json_error("invalid field 'paths'", e),
+    }
+    if paths.len() == 0u64 || paths.len() > FILESYSTEM_METADATA_BATCH_LIMIT {
+        fail make_error(.BadInput, "paths must contain between 1 and $FILESYSTEM_METADATA_BATCH_LIMIT items")
+    }
+    for i in 0u64..paths.len() {
+        let p: str = paths[i]
+        if p.trim().is_empty() || p.len() > FILESYSTEM_METADATA_PATH_MAX_LENGTH {
+            fail make_error(.BadInput, "invalid path in metadata request")
+        }
+    }
+
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let cache: Map<str, str> = Map.new()
+    let j: JsonBuf = JsonBuf.new(paths.len() * 48u64 + 32u64)
+    j.raw("{\"entries\":[")
+    for i in 0u64..paths.len() {
+        if i > 0u64 { j.byte(',') }
+        let p: str = paths[i]
+        let cached_opt: Option<str> = cache.get_cloned(p)
+        let entry_json: str = match cached_opt {
+            .Some(v) => v,
+            .None => {
+                let v: str = metadata_json_for_path(p.clone(), home.clone())
+                cache.insert(p.clone(), v.clone())
+                v
+            },
+        }
+        j.raw(entry_json)
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+priv fn metadata_json_for_path(requested: str, home: str) -> str needs { std.sys.Fs } {
+    let expanded: str = expand_home(requested, home)
+    if !expanded.starts_with("/") || expanded.starts_with("//") {
+        return "null"
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(expanded.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(st) = st_opt else { return "null" }
+    if st.kind is std.sys.FileKind.Dir {
+        return "{\"kind\":\"directory\"}"
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return "{\"kind\":\"other\"}"
+    }
+    let mime_opt: Option<str> = if has_extension(expanded.clone()) || st.len == 0u64 {
+        .None
+    } else {
+        sniff_mime_type(expanded)
+    }
+    let j: JsonBuf = JsonBuf.new(64u64)
+    j.raw("{\"kind\":\"file\",\"byteLength\":")
+    j.u64_val(st.len)
+    match mime_opt {
+        .Some(m) => {
+            j.raw(",\"mimeType\":")
+            j.str_val(m)
+        },
+        .None => (),
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn has_extension(path: str) -> bool {
+    let base: str = std.path.file_name(path) ?? path
+    for i in 1u64..base.len() {
+        if base.byte(i) == '.' { return true }
+    }
+    false
+}
+
+priv fn sniff_mime_type(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let n: u64 = try {
+        std.sys.Fs.read_at(fd, 0u64, 512u64, mut buf)?
+    } catch {
+        _ => return .None,
+    }
+    if n == 0u64 { return .None }
+    let b: [u8] = buf.view_of()
+    if b.len >= 8u64 && b[0] == 0x89u8 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return .Some("image/png") }
+    if b.len >= 3u64 && b[0] == 0xFFu8 && b[1] == 0xD8u8 && b[2] == 0xFFu8 { return .Some("image/jpeg") }
+    if b.len >= 6u64 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' { return .Some("image/gif") }
+    if b.len >= 12u64 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return .Some("image/webp") }
+    if b.len >= 4u64 && b[0] == 0x50u8 && b[1] == 0x4Bu8 && (b[2] == 0x03u8 || b[2] == 0x05u8) && (b[3] == 0x04u8 || b[3] == 0x06u8) { return .Some("application/zip") }
+    let text: str = std.text.from_utf8_lossy(b)
+    if text.starts_with("%PDF-") { return .Some("application/pdf") }
+    if text.starts_with("SQLite format 3\0") { return .Some("application/vnd.sqlite3") }
+    if text.starts_with("#!") {
+        let lines: Vec<str> = text.lines()
+        if lines.len() > 0u64 {
+            let first: str = lines[0]
+            if first.contains("python") { return .Some("text/x-python") }
+            if first.contains("node") { return .Some("text/javascript") }
+            if first.contains("ruby") { return .Some("text/x-ruby") }
+            if first.contains("bash") || first.contains("zsh") || first.contains("fish") || first.contains("/sh") || first.contains(" sh") {
+                return .Some("text/x-shellscript")
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// shell.openInEditor & available_editors
+// ---------------------------------------------------------------------------
+
+struct EditorDef {
+    id: str,
+    commands: Vec<str>,
+    base_args: Vec<str>,
+    launch_style: str,
+}
+
+priv fn editor_defs() -> Vec<EditorDef> {
+    [
+        EditorDef { id: "cursor", commands: ["cursor"], base_args: ["--classic"], launch_style: "goto" },
+        EditorDef { id: "trae", commands: ["trae"], base_args: [], launch_style: "goto" },
+        EditorDef { id: "kiro", commands: ["kiro"], base_args: ["ide"], launch_style: "goto" },
+        EditorDef { id: "vscode", commands: ["code"], base_args: [], launch_style: "goto" },
+        EditorDef { id: "vscode-insiders", commands: ["code-insiders"], base_args: [], launch_style: "goto" },
+        EditorDef { id: "vscodium", commands: ["codium"], base_args: [], launch_style: "goto" },
+        EditorDef { id: "zed", commands: ["zed", "zeditor"], base_args: [], launch_style: "direct-path" },
+        EditorDef { id: "antigravity", commands: ["antigravity-ide", "agy-ide"], base_args: [], launch_style: "goto" },
+        EditorDef { id: "idea", commands: ["idea"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "aqua", commands: ["aqua"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "clion", commands: ["clion"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "datagrip", commands: ["datagrip"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "dataspell", commands: ["dataspell"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "goland", commands: ["goland"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "phpstorm", commands: ["phpstorm"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "pycharm", commands: ["pycharm"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "rider", commands: ["rider"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "rubymine", commands: ["rubymine"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "rustrover", commands: ["rustrover"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "webstorm", commands: ["webstorm"], base_args: [], launch_style: "line-column" },
+        EditorDef { id: "file-manager", commands: [], base_args: [], launch_style: "direct-path" },
+        EditorDef { id: "devin", commands: ["devin-desktop"], base_args: [], launch_style: "goto" },
+    ]
+}
+
+/// Returns the JSON array of editor IDs available on `PATH`, matching `server.getConfig.availableEditors`.
+pub fn available_editors() -> str needs { std.sys.Fs, std.sys.Env } {
+    let defs: Vec<EditorDef> = editor_defs()
+    let has_display: bool = std.sys.Env.var_non_empty("DISPLAY").is_some() || std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
+    let j: JsonBuf = JsonBuf.new(128u64)
+    j.byte('[')
+    let wrote: u64 = 0u64
+    for i in 0u64..defs.len() {
+        let d: EditorDef = defs[i]
+        let found: bool = if d.id == "file-manager" {
+            has_display && std.sys.which("xdg-open", .AllowScripts).is_some()
+        } else {
+            resolve_editor_command(d.commands).is_some()
+        }
+        if found {
+            if wrote > 0u64 { j.byte(',') }
+            j.str_val(d.id)
+            wrote += 1u64
+        }
+    }
+    j.byte(']')
+    j.into_str()
+}
+
+/// Implements `shell.openInEditor`, spawning the resolved editor detached.
+pub fn open_in_editor(payload_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let raw_cwd: str = req_str_field(c, "cwd")?
+    let editor_id: str = req_str_field(c, "editor")?
+    let reveal: bool = bool_field(c, "reveal", false)?
+    let project_root_opt: Option<str> = opt_str_field(c, "projectRoot")?
+    let has_pos: bool = false
+    let pos_line: Option<u64> = .None
+    let pos_col: Option<u64> = .None
+    let pos_c_opt: Option<std.json.Cursor> = try { Option.Some(c.field("position")?) } catch { _ => .None }
+    match pos_c_opt {
+        .Some(pc) => {
+            let pk: std.json.Kind = try { pc.kind()? } catch { _ => std.json.Kind.Null }
+            if pk is std.json.Kind.Object {
+                has_pos = true
+                pos_line = try { Option.Some(pc.field("line")?.as_u64()?) } catch { _ => .None }
+                pos_col = try { Option.Some(pc.field("column")?.as_u64()?) } catch { _ => .None }
+            }
+        },
+        .None => (),
+    }
+    if raw_cwd.is_empty() {
+        fail make_error(.BadInput, "cwd must be non-empty")
+    }
+
+    let defs: Vec<EditorDef> = editor_defs()
+    let found_def: Option<EditorDef> = .None
+    for i in 0u64..defs.len() {
+        if defs[i].id == editor_id {
+            found_def = .Some(defs[i].clone())
+            break
+        }
+    }
+    let .Some(def) = found_def else {
+        fail make_error(.BadInput, "Unknown editor: $editor_id")
+    }
+
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let target: str = expand_home(raw_cwd, home.clone())
+    let project_root: Option<str> = match project_root_opt {
+        .Some(pr) => .Some(expand_home(pr, home)),
+        .None => .None,
+    }
+
+    let (cmd_bin, cmd_args): (str, Vec<str>) = if def.id == "file-manager" {
+        let .Some(xdg) = std.sys.which("xdg-open", .AllowScripts) else {
+            fail make_error(.IoFailed, "Unsupported editor: file-manager")
+        }
+        let fm_target: str = if !has_pos {
+            let parsed_opt: Option<(str, u64, Option<u64>)> = parse_target_position(target.clone())
+            match parsed_opt {
+                .Some((pt, _l, _c)) => {
+                    let exists_lit: bool = try { std.sys.Fs.exists(target.clone())? } catch { _ => false }
+                    if exists_lit { target.clone() } else { pt }
+                },
+                .None => target.clone(),
+            }
+        } else {
+            target.clone()
+        }
+        if reveal {
+            let exists: bool = try { std.sys.Fs.exists(fm_target.clone())? } catch { _ => false }
+            if !exists {
+                fail make_error(.NotFound, "No file or folder exists at $fm_target")
+            }
+            let par: str = try { std.path.parent(fm_target.clone())? } catch { NotFound {} => fm_target }
+            (xdg, [par])
+        } else {
+            (xdg, [fm_target])
+        }
+    } else {
+        let .Some(bin) = resolve_editor_command(def.commands) else {
+            fail make_error(.NotFound, "Editor command not found: ${def.commands[0]}")
+        }
+        let eff_has_pos: bool = has_pos
+        let eff_line: Option<u64> = pos_line
+        let eff_col: Option<u64> = pos_col
+        if def.id == "zed" && eff_line.is_some() {
+            let l: u64 = eff_line ?? 0u64
+            let suffix: str = match eff_col {
+                .Some(col) => "$target:$l:$col",
+                .None => "$target:$l",
+            }
+            let collides: bool = has_colon_digits(target.clone()) || (try { std.sys.Fs.exists(suffix)? } catch { _ => false })
+            if collides {
+                eff_line = .None
+                eff_col = .None
+            }
+        }
+        let is_dir: bool = def.launch_style == "goto" && (try { std.sys.Fs.stat(target.clone())?.kind is std.sys.FileKind.Dir } catch { _ => false })
+        let args: Vec<str> = []
+        for k in 0u64..def.base_args.len() {
+            args.push(def.base_args[k].clone())
+        }
+        let built: Vec<str> = build_editor_args(def.launch_style, target.clone(), is_dir, project_root, eff_has_pos, eff_line, eff_col)
+        for k in 0u64..built.len() {
+            args.push(built[k].clone())
+        }
+        (bin, args)
+    }
+
+    let cmd: std.sys.Command = std.sys.command(cmd_bin.clone())
+    let display_parts: Vec<str> = [cmd_bin.clone()]
+    for i in 0u64..cmd_args.len() {
+        std.sys.arg(mut cmd, cmd_args[i])
+        display_parts.push(cmd_args[i].clone())
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let cmdline: str = std.text.join(display_parts, " ")
+    let child: std.sys.IoChild = match child_res {
+        .Ok(ch) => ch,
+        .Err(_) => fail make_error(.IoFailed, "Failed to launch '$target' in $editor_id with '$cmdline'"),
+    }
+    let detach_res: Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+    match detach_res {
+        .Ok(_) => "null",
+        .Err(std.sys.IoDetachError { child: ch, .. }) => {
+            std.sys.IoChild.abort(move ch)
+            fail make_error(.IoFailed, "Failed to launch '$target' in $editor_id with '$cmdline'")
+        },
+    }
+}
+
+priv fn resolve_editor_command(commands: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for i in 0u64..commands.len() {
+        match std.sys.which(commands[i], .AllowScripts) {
+            .Some(p) => return .Some(p),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn build_editor_args(
+    style: str,
+    target: str,
+    is_dir: bool,
+    project_root: Option<str>,
+    has_pos: bool,
+    pos_line: Option<u64>,
+    pos_col: Option<u64>,
+) -> Vec<str> {
+    let parsed: Option<(str, u64, Option<u64>)> = if has_pos {
+        match pos_line {
+            .Some(l) => .Some((target.clone(), l, pos_col)),
+            .None => .None,
+        }
+    } else {
+        parse_target_position(target.clone())
+    }
+    if style == "direct-path" {
+        return match parsed {
+            .Some((p, l, .Some(col))) => ["$p:$l:$col"],
+            .Some((p, l, .None)) => ["$p:$l"],
+            .None => [target.clone()],
+        }
+    }
+    if style == "goto" {
+        if is_dir { return ["--new-window", target.clone()] }
+        if has_pos && has_numeric_colon_segment(target.clone()) {
+            return [target.clone()]
+        }
+        return match parsed {
+            .Some((p, l, .Some(col))) => ["--goto", "$p:$l:$col"],
+            .Some((p, l, .None)) => ["--goto", "$p:$l"],
+            .None => [target.clone()],
+        }
+    }
+    // JetBrains line-column style (columns are 0-based).
+    match parsed {
+        .Some((p, l, col_opt)) => {
+            let out: Vec<str> = []
+            match project_root {
+                .Some(pr) => out.push(pr.clone()),
+                .None => (),
+            }
+            out.push("--line")
+            out.push("$l")
+            match col_opt {
+                .Some(col) => {
+                    let zero_col: u64 = if col > 0u64 { col - 1u64 } else { 0u64 }
+                    out.push("--column")
+                    out.push("$zero_col")
+                },
+                .None => (),
+            }
+            out.push(p)
+            out
+        },
+        .None => [target.clone()],
+    }
+}
+
+priv fn parse_target_position(target: str) -> Option<(str, u64, Option<u64>)> {
+    let last_colon: Option<u64> = .None
+    let prev_colon: Option<u64> = .None
+    for i in 0u64..target.len() {
+        if target.byte(i) == ':' {
+            prev_colon = last_colon
+            last_colon = .Some(i)
+        }
+    }
+    let .Some(c1) = last_colon else { return .None }
+    let tail1: [u8] = std.bytes.of_str(target[(c1 + 1u64)..target.len()].clone()).view_of()
+    let .Some(n1) = parse_u64_ascii(tail1) else { return .None }
+    match prev_colon {
+        .Some(c0) => {
+            let mid: [u8] = std.bytes.of_str(target[(c0 + 1u64)..c1].clone()).view_of()
+            match parse_u64_ascii(mid) {
+                .Some(n0) => .Some((target[0u64..c0].clone(), n0, .Some(n1))),
+                .None => .Some((target[0u64..c1].clone(), n1, .None)),
+            }
+        },
+        .None => .Some((target[0u64..c1].clone(), n1, .None)),
+    }
+}
+
+priv fn has_colon_digits(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ':' && i + 1u64 < s.len() {
+            let b: u8 = s.byte(i + 1u64)
+            if b >= '0' && b <= '9' { return true }
+        }
+    }
+    false
+}
+
+priv fn has_numeric_colon_segment(s: str) -> bool {
+    let start: u64 = 0u64
+    let saw_colon: bool = false
+    for i in 0u64..(s.len() + 1u64) {
+        if i == s.len() || s.byte(i) == ':' {
+            if saw_colon && i > start {
+                let seg: str = s[start..i].clone()
+                if parse_u64_ascii(std.bytes.of_str(seg).view_of()).is_some() {
+                    return true
+                }
+            }
+            saw_colon = true
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn expand_home(p: str, home: str) -> str {
+    if p == "~" { return home.clone() }
+    if p.starts_with("~/") {
+        return std.path.join(home, p[2u64..p.len()].clone())
+    }
+    p.clone()
+}
+
+priv fn is_explicit_relative(p: str) -> bool {
+    p == "." || p == ".." || p.starts_with("./") || p.starts_with("../")
+}
+
+priv fn is_windows_abs_path(p: str) -> bool {
+    if p.starts_with("\\\\") { return true }
+    if p.len() >= 3u64 {
+        let d: u8 = p.byte(0u64)
+        let is_letter: bool = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+        if is_letter && p.byte(1u64) == ':' && (p.byte(2u64) == '\\' || p.byte(2u64) == '/') {
+            return true
+        }
+    }
+    false
+}
+
+/// Natural numeric ASCII comparison (approximates `Intl.Collator({ numeric: true })`).
+priv fn cmp_natural(a: str, b: str) -> Ordering {
+    let al: str = to_ascii_lower(a)
+    let bl: str = to_ascii_lower(b)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < al.len() && j < bl.len() {
+        let ca: u8 = al.byte(i)
+        let cb: u8 = bl.byte(j)
+        let da: bool = ca >= '0' && ca <= '9'
+        let db: bool = cb >= '0' && cb <= '9'
+        if da && db {
+            let sa: u64 = i
+            while i < al.len() && al.byte(i) >= '0' && al.byte(i) <= '9' { i += 1u64 }
+            let sb: u64 = j
+            while j < bl.len() && bl.byte(j) >= '0' && bl.byte(j) <= '9' { j += 1u64 }
+            while sa < i && al.byte(sa) == '0' { sa += 1u64 }
+            while sb < j && bl.byte(sb) == '0' { sb += 1u64 }
+            let la: u64 = i - sa
+            let lb: u64 = j - sb
+            if la != lb {
+                return if la < lb { Ordering.Less } else { Ordering.Greater }
+            }
+            for k in 0u64..la {
+                if al.byte(sa + k) != bl.byte(sb + k) {
+                    return if al.byte(sa + k) < bl.byte(sb + k) { Ordering.Less } else { Ordering.Greater }
+                }
+            }
+        } else if ca != cb {
+            return if ca < cb { Ordering.Less } else { Ordering.Greater }
+        } else {
+            i += 1u64
+            j += 1u64
+        }
+    }
+    if al.len() == bl.len() {
+        cmp_str(a, b)
+    } else if i < al.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Less
+    }
+}

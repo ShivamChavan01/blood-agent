@@ -1,0 +1,192 @@
+/// `checkpoint.rollback`: put a thread back to how it was after an earlier turn, the files by
+/// way of the caller and the conversation by cutting what the agent resumes.
+namespace chat
+
+priv fn record_of(records: Vec<(str, str)>, kind: str, id: str) -> Option<str> {
+    for (k, json) in records {
+        if k == kind && field(json, "id") == id { return .Some(json.clone()) }
+    }
+    .None
+}
+
+priv fn decode_checkpoint(json: str) -> Option<Checkpoint> {
+    (try { Option.Some(std.json.decode<Checkpoint>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_run(json: str) -> Option<Run> {
+    (try { Option.Some(std.json.decode<Run>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_node(json: str) -> Option<Node> {
+    (try { Option.Some(std.json.decode<Node>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_turn(json: str) -> Option<ProviderTurn> {
+    (try { Option.Some(std.json.decode<ProviderTurn>(json)?) }).ok().unwrap_or(.None)
+}
+
+/// Where in the agent's conversation to cut: the end of the latest turn up to `ordinal` that the provider thread still
+/// remembers, and that turn's run. Empty when there is none.
+fn anchor_of(records: Vec<(str, str)>, provider: str, ordinal: u64) -> (str, u64) {
+    let gone: Vec<u64> = []
+    for (kind, json) in records {
+        if kind != "run" { continue }
+        if decode_run(json) is .Some(run) {
+            if run.status == "rolled_back" { gone.push(run.ordinal) }
+        }
+    }
+    let best: u64 = 0
+    let anchor = ""
+    for (kind, json) in records {
+        if kind != "providerTurn" { continue }
+        if decode_turn(json) is .Some(turn) {
+            if turn.provider_thread_id != provider || turn.ordinal > ordinal || turn.ordinal < best { continue }
+            if gone.contains(turn.ordinal) { continue }
+            if turn.native_turn_ref is .Some(native) {
+                if native.strength != "strong" { continue }
+                best = turn.ordinal
+                anchor = native.native_id.clone()
+            }
+        }
+    }
+    (anchor, best)
+}
+
+/// Note why a rewind failed, where the screen looks for it.
+fn fail_rewind(mut row: Row, message: str) {
+    if row.rewind is .Some(rewind) {
+        row.thread.rollback_failure = "{\"requestId\":${quote(rewind.request)},\"message\":${quote(message)}}"
+    }
+    row.rewind = .None
+}
+
+/// Drop the runs after `ordinal` and cut the conversation there.
+priv fn rewind_to(mut chat: Chat, mut row: Row, records: Vec<(str, str)>, ordinal: u64, now: i64) {
+    let at = iso(now)
+    let thread = row.thread.id.clone()
+    let kept: Option<Run> = .None
+    for (kind, json) in records {
+        if kind == "checkpoint" {
+            let .Some(checkpoint) = decode_checkpoint(json) else { continue }
+            if checkpoint.status == "stale" || (checkpoint.app_run_ordinal ?? 0) <= ordinal { continue }
+            checkpoint.status = "stale"
+            put_checkpoint(mut chat, checkpoint, now)
+            continue
+        }
+        if kind != "run" { continue }
+        let .Some(run) = decode_run(json) else { continue }
+        if run.status == "rolled_back" || queued_at(row, run.id).is_some() { continue }
+        if run.ordinal <= ordinal {
+            if run.status == "cancelled" { continue }
+            let newer = if kept is .Some(other) { run.ordinal > other.ordinal } else { true }
+            if newer { kept = .Some(move run) }
+            continue
+        }
+        run.status = "rolled_back"
+        run.completed_at = .Some(at.clone())
+        put_run(mut chat, run, "run.updated", now)
+        if record_of(records, "node", run.root_node_id) is .Some(found) {
+            if decode_node(found) is .Some(node) {
+                node.status = "rolled_back"
+                put_node(mut chat, node, now)
+            }
+        }
+    }
+    row.latest = .None
+    if kept is .Some(run) { set_latest(mut row, run) }
+    row.last_error = .None
+    let current = Away { driver: agent_of(row), knows: knows_of(row), resume_at: row.resume_at.clone(), fork_of: row.fork_of.clone() }
+    current.provider = std.mem.replace(mut row.provider, .None)
+    cut(mut current, records, ordinal, at)
+    let Away { provider, knows, resume_at, fork_of, .. } = move current
+    if provider is .Some(known) { put_provider_thread(mut chat, known, now) }
+    row.provider = move provider
+    row.knows = knows
+    row.since = row.started
+    row.untold = knows < ordinal
+    row.resume_at = move resume_at
+    row.fork_of = move fork_of
+    row.fork_driver = agent_of(row)
+    let others: Vec<Away> = []
+    for other in row.away {
+        let shorter = other.clone()
+        cut(mut shorter, records, ordinal, at)
+        if shorter.provider is .Some(known) { put_provider_thread(mut chat, known, now) }
+        others.push(move shorter)
+    }
+    row.away = move others
+    let _ = chat.dirty_rows.insert(thread)
+    touch(mut chat, mut row, now)
+}
+
+/// Check the request and start the rewind. Nothing changes when it is refused.
+priv fn plan(mut chat: Chat, mut row: Row, records: Vec<(str, str)>, command_id: str, payload: str, mut effects: Vec<Effect>, now: i64) fails { Refused } {
+    let id = row.thread.id.clone()
+    require_unarchived(row)?
+    if row.live.is_some() { fail refuse("Stop the current turn before rewinding.") }
+    if row.capturing.is_some() { fail refuse("The last turn is still being saved. Try again in a moment.") }
+    if row.rewind.is_some() { fail refuse("Thread ${id} is already rewinding.") }
+    if row.provider.is_none() { fail refuse("No active provider thread exists for rollback.") }
+    let wanted = field(payload, "checkpointId")
+    let found = record_of(records, "checkpoint", wanted)
+    let .Some(json) = found else { fail refuse("Checkpoint ${wanted} was not found.") }
+    let .Some(checkpoint) = decode_checkpoint(json) else { fail refuse("Checkpoint ${wanted} was not found.") }
+    let scope = field(payload, "scopeId")
+    if checkpoint.scope_id != scope {
+        fail refuse("Checkpoint ${wanted} belongs to scope ${checkpoint.scope_id}, not ${scope}.")
+    }
+    let restore = raw_field(payload, "restoreFiles") != "false"
+    if checkpoint.status == "stale" || (restore && checkpoint.status != "ready") {
+        fail refuse("Checkpoint ${wanted} is ${checkpoint.status} and cannot be restored.")
+    }
+    let ordinal = checkpoint.app_run_ordinal ?? checkpoint.ordinal_within_scope
+    row.thread.rollback_request_id = .Some(command_id.clone())
+    row.thread.rollback_failure = "null"
+    put_thread(mut chat, row, "thread.metadata-updated", now)
+    // What was queued after the turns being dropped waits for the user.
+    hold_queue(mut chat, mut row, now)
+    if restore {
+        row.rewind = .Some(Rewind { request: command_id.clone(), ordinal })
+        effects.push(Effect.Restore { thread: id, cwd: cwd_of(chat, row), ordinal })
+    } else {
+        rewind_to(mut chat, mut row, records, ordinal, now)
+        effects.push(Effect.Reset { thread: id })
+    }
+}
+
+/// Reads before the row is taken out, so a failed read can't lose the thread.
+fn rewind_command(mut chat: Chat, id: str, command_id: str, payload: str, mut effects: Vec<Effect>, now: i64) needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    save_now(mut chat)?
+    let records = saved_entities(mut chat, id)?
+    let .Some(row) = chat.rows.remove(id) else { fail refuse("Thread ${id} does not exist.") }
+    let refused: Option<str> = .None
+    plan(mut chat, mut row, records, command_id, payload, mut effects, now)? catch {
+        Refused { message } => refused = .Some(message.clone())
+    }
+    chat.rows.insert(id.clone(), move row)
+    if refused is .Some(why) { fail refuse(why) }
+}
+
+/// The files of `thread` are back at snapshot `ordinal`, or `error` says why not.
+pub fn Chat.restored(mut chat: Chat, thread: str, ordinal: u64, error: str, now: i64) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let records = saved_entities(mut chat, thread)?
+    let .Some(row) = chat.rows.remove(thread) else { return [] }
+    let effects: Vec<Effect> = []
+    let waited = if row.rewind is .Some(rewind) { rewind.ordinal == ordinal } else { false }
+    if waited {
+        if error.len() != 0 {
+            fail_rewind(mut row, error)
+            put_thread(mut chat, row, "thread.metadata-updated", now)
+        } else {
+            row.rewind = .None
+            rewind_to(mut chat, mut row, records, ordinal, now)
+            // The newest snapshot is taken again from the restored files before the next turn.
+            row.snapped = .Some(ordinal)
+            effects.push(Effect.Reset { thread: thread.clone() })
+        }
+    }
+    chat.rows.insert(thread.clone(), move row)
+    commit(mut chat, now)?
+    effects
+}

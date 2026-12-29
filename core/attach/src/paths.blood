@@ -1,0 +1,307 @@
+/// Safe attachment ID generation/parsing and strict path containment matching T3 Code.
+namespace attach
+
+priv const PROBE_IMAGE_EXTS: [str; 13] = [
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico",
+    ".jpeg", ".jpg", ".png", ".svg", ".tiff", ".webp", ".bin",
+]
+
+/// Sanitizes a thread ID into a safe filename segment (reserves `pending` -> `_pending`).
+pub fn to_safe_thread_segment(thread_id: str) -> Option<str> {
+    let lower = lower_ascii(thread_id.trim())
+    let bytes: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_dash = true
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = is_ascii_lower_alnum(b) || b == 95u8
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    let trimmed = trim_edges_dash_underscore(raw)
+    if trimmed.is_empty() { return .None }
+    let end = if trimmed.len() > MAX_THREAD_SEGMENT_CHARS { MAX_THREAD_SEGMENT_CHARS } else { trimmed.len() }
+    let capped: view str = trimmed[0..end]
+    let clean = trim_trailing_dash_underscore(capped.to_owned())
+    if clean.is_empty() { return .None }
+    if clean == PENDING_THREAD_SEGMENT { return .Some("_pending") }
+    .Some(clean)
+}
+
+priv fn trim_edges_dash_underscore(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && (bytes[start] == 45u8 || bytes[start] == 95u8) { start += 1u64 }
+    while end > start && (bytes[end - 1u64] == 45u8 || bytes[end - 1u64] == 95u8) { end -= 1u64 }
+    let sub: view str = s[start..end]
+    sub.to_owned()
+}
+
+priv fn trim_trailing_dash_underscore(s: str) -> str {
+    let bytes: [u8] = s
+    let end: u64 = bytes.len()
+    while end > 0u64 && (bytes[end - 1u64] == 45u8 || bytes[end - 1u64] == 95u8) { end -= 1u64 }
+    let sub: view str = s[0..end]
+    sub.to_owned()
+}
+
+priv fn ext_suffix(ext: str) -> str {
+    let trimmed = ext.trim()
+    if trimmed.is_empty() { return "" }
+    let bare = if trimmed.starts_with(".") {
+        let v: view str = trimmed[1..]
+        lower_ascii(v.to_owned())
+    } else {
+        lower_ascii(trimmed)
+    }
+    if bare.len() < 1u64 || bare.len() > 10u64 { return "-bin" }
+    let bytes: [u8] = bare
+    for i in 0u64..bytes.len() {
+        if !is_ascii_lower_alnum(bytes[i]) { return "-bin" }
+    }
+    "-$bare"
+}
+
+/// Creates a `pending-<uuid>[-<ext>]` ID for a staged upload.
+pub fn create_pending_id(ext: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = std.Uuid.v4()?.text()
+    "${PENDING_THREAD_SEGMENT}-$id${ext_suffix(ext)}"
+}
+
+/// Creates a `<thread_segment>-<uuid>[-<ext>]` ID when claiming a pending upload for a thread.
+pub fn create_attachment_id(thread_id: str, ext: str) -> Option<str> needs { std.sys.Random } fails { std.os.Errno } {
+    let seg = to_safe_thread_segment(thread_id) ?? return .None
+    let id = std.Uuid.v4()?.text()
+    .Some("$seg-$id${ext_suffix(ext)}")
+}
+
+/// Creates a deterministic thread-scoped ID matching T3 `createDeterministicAttachmentId`.
+pub fn create_deterministic_id(thread_id: str, message_id: str, index: u64, data: [u8]) -> Option<str> {
+    let seg = to_safe_thread_segment(thread_id) ?? return .None
+    let data_hex = std.enc.hex_32(std.crypto.sha256(data))
+    let stable_key = "$message_id:$index:$data_hex"
+    let key_json = "[${std.json.encode(thread_id)},${std.json.encode(stable_key)}]"
+    let hash_hex = std.enc.hex_32(std.crypto.sha256(key_json))
+    let p1: view str = hash_hex[0..8]
+    let p2: view str = hash_hex[8..12]
+    let p3: view str = hash_hex[12..16]
+    let p4: view str = hash_hex[16..20]
+    let p5: view str = hash_hex[20..32]
+    .Some("$seg-$p1-$p2-$p3-$p4-$p5")
+}
+
+/// Parsed parts of a validated attachment ID: `<segment>-<uuid>[-<ext>]`.
+pub struct ParsedId {
+    pub segment: str,
+    pub uuid: str,
+    pub ext: str,
+}
+
+priv fn is_uuid_at(bytes: [u8], pos: u64) -> bool {
+    if pos + 36u64 > bytes.len() { return false }
+    for i in 0u64..36u64 {
+        let b = bytes[pos + i]
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if !is_ascii_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_segment(bytes: [u8], end: u64) -> bool {
+    if end == 0u64 { return false }
+    if bytes[0] == 45u8 || bytes[end - 1u64] == 45u8 { return false }
+    let prev_dash = false
+    for i in 0u64..end {
+        let b = bytes[i]
+        if b == 45u8 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if is_ascii_alnum(b) || b == 95u8 {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly parses `<segment>-<uuid>[-<ext>]`. Rejects `/`, `\`, `.`, `..`, NUL, and bad segments.
+pub fn parse_attachment_id(raw_id: str) -> Option<ParsedId> {
+    if raw_id.is_empty() || raw_id.len() > MAX_ID_CHARS { return .None }
+    let bytes: [u8] = raw_id
+    let n = bytes.len()
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 || b == 47u8 || b == 92u8 || b == 46u8 { return .None }
+    }
+    // Check both with and without trailing `-<ext>` (1..=10 alnum chars).
+    let uuid_pos: i64 = -1i64
+    let ext_start: u64 = n
+    if n >= 38u64 && is_uuid_at(bytes, n - 36u64) && bytes[n - 37u64] == 45u8 {
+        uuid_pos = (n - 36u64).to_i64()
+        ext_start = n
+    } else {
+        // Look for last '-' separating optional extension.
+        let k: u64 = 1u64
+        while k <= 10u64 && k + 38u64 <= n {
+            let dash = n - k - 1u64
+            if bytes[dash] == 45u8 {
+                let ext_ok = for j in (dash + 1u64)..n {
+                    if !is_ascii_alnum(bytes[j]) { break false }
+                } else {
+                    true
+                }
+                if ext_ok && dash >= 37u64 && is_uuid_at(bytes, dash - 36u64) && bytes[dash - 37u64] == 45u8 {
+                    uuid_pos = (dash - 36u64).to_i64()
+                    ext_start = dash + 1u64
+                    break
+                }
+                break
+            }
+            k += 1u64
+        }
+    }
+    if uuid_pos <= 1i64 { return .None }
+    let up = uuid_pos.to_u64()
+    if !is_valid_segment(bytes, up - 1u64) { return .None }
+    let seg: view str = raw_id[0..(up - 1u64)]
+    let uuid: view str = raw_id[up..(up + 36u64)]
+    let ext = if ext_start < n {
+        let ev: view str = raw_id[ext_start..n]
+        lower_ascii(ev.to_owned())
+    } else {
+        ""
+    }
+    .Some(ParsedId {
+        segment: lower_ascii(seg.to_owned()),
+        uuid: lower_ascii(uuid.to_owned()),
+        ext,
+    })
+}
+
+pub fn parse_thread_segment(attachment_id: str) -> Option<str> {
+    match parse_attachment_id(attachment_id) {
+        .Some(p) => .Some(p.segment),
+        .None => .None,
+    }
+}
+
+pub fn parse_attachment_ext(attachment_id: str) -> Option<str> {
+    match parse_attachment_id(attachment_id) {
+        .Some(p) => if p.ext.is_empty() { .None } else { .Some(p.ext) },
+        .None => .None,
+    }
+}
+
+/// Checks that `raw` is a clean single-segment or relative path with no traversal, backslashes, or NUL.
+pub fn normalize_relative_path(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 { return .None }
+    }
+    // Reject Windows backslashes and leading absolute slashes outright.
+    if raw.contains("\\") { return .None }
+    let trimmed = raw.clone()
+    while trimmed.starts_with("/") {
+        let v: view str = trimmed[1..]
+        trimmed = v.to_owned()
+    }
+    if trimmed.is_empty() { return .None }
+    let segs = trimmed.split("/")
+    let kept: Vec<str> = []
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." { continue }
+        if s == ".." { return .None }
+        kept.push(s.clone())
+    }
+    if kept.len() == 0u64 { return .None }
+    .Some(std.text.join(kept, "/"))
+}
+
+/// Resolves `relative` strictly inside `attachments_dir`, rejecting any traversal outside root.
+pub fn resolve_relative_path(attachments_dir: str, relative: str) -> Option<str> {
+    let norm = normalize_relative_path(relative) ?? return .None
+    if attachments_dir.is_empty() { return .None }
+    let root = strip_trailing_slash(attachments_dir)
+    if root.is_empty() { return .None }
+    let full = "$root/$norm"
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !full.starts_with(prefix) { return .None }
+    .Some(full)
+}
+
+pub fn strip_trailing_slash(p: str) -> str {
+    let cur = p.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        let v: view str = cur[0..(cur.len() - 1u64)]
+        cur = v.to_owned()
+    }
+    cur
+}
+
+/// Computes the relative filename inside `attachments_dir` for an attachment record.
+pub fn attachment_relative_path(att_type: str, id: str, name: str, mime: str) -> Option<str> {
+    let _ = parse_attachment_id(id) ?? return .None
+    match att_type {
+        "image" => .Some("$id${infer_image_ext(mime, name)}"),
+        "file" => .Some("$id${attachment_file_ext(name)}"),
+        _ => .None,
+    }
+}
+
+/// True only if `path` exists as a regular file (never follows a symlink).
+pub fn is_regular_file_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves a stored attachment's path by ID, returning `Some` only if it is a regular non-symlink
+/// file contained inside `attachments_dir`.
+pub fn resolve_by_id(attachments_dir: str, attachment_id: str) -> Option<str> needs { std.sys.Fs } {
+    let parsed = parse_attachment_id(attachment_id) ?? return .None
+    if !parsed.ext.is_empty() {
+        let p = resolve_relative_path(attachments_dir, "$attachment_id.${parsed.ext}") ?? return .None
+        return if is_regular_file_nofollow(p) { .Some(p) } else { .None }
+    }
+    for i in 0u64..PROBE_IMAGE_EXTS.len() {
+        let ext = PROBE_IMAGE_EXTS[i]
+        let p = resolve_relative_path(attachments_dir, "$attachment_id$ext") ?? continue
+        if is_regular_file_nofollow(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Sidecar paths removed alongside an attachment file.
+pub fn attachment_storage_paths(path: str) -> Vec<str> {
+    [path.clone(), "$path.txt"]
+}
+
+/// Resolves a workspace-relative path safely inside `workspace_root`, checking canonical real paths
+/// so symlinks cannot escape `workspace_root`.
+pub fn resolve_canonical_in_root(workspace_root: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = normalize_relative_path(relative) ?? return .None
+    let root_real = (try std.sys.Fs.resolve(workspace_root)).ok() ?? return .None
+    let root_clean = strip_trailing_slash(root_real)
+    let candidate = std.path.join(root_clean, norm)
+    let st = (try std.sys.Fs.lstat(candidate)).ok() ?? return .None
+    if st.kind == .Symlink { return .None }
+    let file_real = (try std.sys.Fs.resolve(candidate)).ok() ?? return .None
+    let prefix = if root_clean == "/" { "/" } else { "$root_clean/" }
+    if !file_real.starts_with(prefix) { return .None }
+    if !is_regular_file_nofollow(file_real) { return .None }
+    .Some(file_real)
+}

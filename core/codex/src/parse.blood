@@ -1,0 +1,519 @@
+/// Turns `codex app-server`'s JSON-RPC lines into messages for the manager. Pure: no process.
+/// Unknown methods and item types are skipped, since Codex adds new ones between releases.
+namespace codex
+
+/// What the threads serving the process tell the manager.
+pub enum Msg {
+    Spawned { pid: u32 },
+    /// Codex's answer to a request of ours.
+    Reply { id: u64, reply: Reply },
+    /// Something happened in Codex's thread `thread`.
+    Note { thread: str, turn: str, note: Note },
+    /// Codex waits for an answer.
+    Ask { origin: Origin, ask: Ask },
+    /// A request we can't serve.
+    Refuse { rpc: str, method: str },
+    /// The process is gone and has been reaped.
+    Closed { message: str },
+    /// The lines handed to a writer thread have been written, or can't be.
+    Wrote,
+}
+
+/// Where a question of Codex's comes from. `rpc` is the request's id as JSON.
+pub struct Origin { pub thread: str, pub turn: str, pub rpc: str, pub item: str }
+
+/// The parts of any answer that are used. `error` is empty on success.
+pub struct Reply {
+    pub error: str = "",
+    pub thread: str = "",
+    pub model: str = "",
+    pub turn: str = "",
+    /// Codex's model provider wants an account and there is none.
+    pub signed_out: bool = false,
+}
+
+pub enum Note {
+    /// `part` numbers the separate thoughts of one reasoning item.
+    Delta { item: str, delta: str, thinking: bool, part: u64 },
+    ItemStarted { item: str, body: Body },
+    ItemDone { item: str, body: Body },
+    TurnStarted,
+    TurnEnded { status: str, error: str, unauthorized: bool },
+    /// An error Codex will not retry. The turn's end follows.
+    Failure { error: str, unauthorized: bool },
+    Usage { last_input: u64, last_output: u64, total_input: u64, total_output: u64 },
+    /// A subagent's thread, started by `thread`.
+    Child { id: str },
+    /// A question of ours to answer is off: answered, or given up by Codex.
+    Resolved { rpc: str },
+}
+
+pub enum Body {
+    Text { text: str },
+    Thought { text: str },
+    Tool { calls: Vec<Call>, output: str, failed: bool, command: bool },
+    Agents { calls: Vec<Call>, ids: Vec<str> },
+    Other,
+}
+
+/// One tool call as the chat shows it, with Claude's names. `key` tells the calls of one item apart.
+pub struct Call { pub key: str, pub name: str, pub input: str }
+
+pub struct QuestionId { pub id: str, pub question: str }
+
+pub enum Ask {
+    /// `network` asks enforce the user's own allow list, so full access asks them too.
+    Command { input: str, network: bool },
+    /// The changes are the ones of the item already started.
+    Files,
+    Permissions { wanted: str },
+    Questions { input: str, ids: Vec<QuestionId> },
+    Elicitation { input: str, name: str, answerable: bool },
+    /// The older approval requests, which answer `approved` or `denied`.
+    Legacy { name: str, input: str },
+}
+
+priv const TOOL_OUTPUT_LIMIT: u64 = 1048576
+priv const CUT_NOTE: str = "\n[output cut at 1 MiB]"
+
+/// Parses one line of output onto `out`.
+pub fn parse_line(line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let method = root.str_or("method", "")?
+    if method.len() == 0 {
+        parse_reply(root, mut out)?
+    } else if root.opt_field("id")?.is_some() {
+        parse_request(root, method, mut out)?
+    } else if root.opt_field("params")? is .Some(params) {
+        parse_note(method, params, mut out)?
+    }
+}
+
+priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let id = root.u64_or("id", 0)?
+    let reply = Reply {}
+    if root.opt_field("error")? is .Some(error) {
+        reply.error = error.str_or("message", "Codex refused the request")?
+    } else if root.opt_field("result")? is .Some(result) {
+        if result.opt_field("thread")? is .Some(thread) { reply.thread = thread.str_or("id", "")? }
+        reply.model = result.str_or("model", "")?
+        if result.opt_field("turn")? is .Some(turn) { reply.turn = turn.str_or("id", "")? }
+        reply.signed_out = result.bool_or("requiresOpenaiAuth", false)? && result.opt_field("account")?.is_none()
+    }
+    out.push(.Reply { id, reply })
+}
+
+priv fn raw_json(object: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if object.opt_field(key)? is .Some(value) {
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    "{}"
+}
+
+// Notifications.
+
+priv fn parse_note(method: str, params: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let thread = params.str_or("threadId", "")?
+    let turn = params.str_or("turnId", "")?
+    let note: Option<Note> = .None
+    if method == "item/agentMessage/delta" || method == "item/plan/delta" {
+        note = .Some(.Delta { item: params.str_or("itemId", "")?, delta: params.str_or("delta", "")?, thinking: false, part: 0 })
+    } else if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+        note = .Some(.Delta {
+            item: params.str_or("itemId", "")?, delta: params.str_or("delta", "")?, thinking: true,
+            part: params.u64_or("summaryIndex", params.u64_or("contentIndex", 0)?)?,
+        })
+    } else if method == "item/started" || method == "item/completed" {
+        let done = method == "item/completed"
+        let object = params.field("item")?
+        let item = object.str_or("id", "")?
+        let body = parse_item(object, done)?
+        if body is .Other { return }
+        note = .Some(if done { .ItemDone { item, body } } else { .ItemStarted { item, body } })
+    } else if method == "turn/started" || method == "turn/completed" {
+        let object = params.field("turn")?
+        turn = object.str_or("id", "")?
+        if method == "turn/started" {
+            note = .Some(.TurnStarted)
+        } else {
+            let (error, unauthorized) = turn_error(object)?
+            note = .Some(.TurnEnded { status: object.str_or("status", "")?, error, unauthorized })
+        }
+    } else if method == "error" {
+        if params.bool_or("willRetry", false)? { return }
+        let (error, unauthorized) = turn_error(params)?
+        note = .Some(.Failure { error, unauthorized })
+    } else if method == "thread/tokenUsage/updated" {
+        let usage = params.field("tokenUsage")?
+        let last = usage.field("last")?
+        let total = usage.field("total")?
+        note = .Some(.Usage {
+            last_input: last.u64_or("inputTokens", 0)?,
+            last_output: last.u64_or("outputTokens", 0)?,
+            total_input: total.u64_or("inputTokens", 0)?,
+            total_output: total.u64_or("outputTokens", 0)?,
+        })
+    } else if method == "thread/started" {
+        let object = params.field("thread")?
+        let parent = object.str_or("parentThreadId", "")?
+        if parent.len() > 0 {
+            thread = parent
+            note = .Some(.Child { id: object.str_or("id", "")? })
+        }
+    } else if method == "serverRequest/resolved" {
+        note = .Some(.Resolved { rpc: raw_json(params, "requestId")? })
+    }
+    if move note is .Some(note) { out.push(.Note { thread, turn, note }) }
+}
+
+/// The message of an `error` object, and whether signing in again would cure it.
+priv fn turn_error(object: std.json.Cursor) -> (str, bool) fails { std.json.Bad } {
+    let .Some(error) = object.opt_field("error")? else { return ("", false) }
+    let message = error.str_or("message", "")?
+    let unauthorized = false
+    if error.opt_field("codexErrorInfo")? is .Some(info) {
+        if info.kind()? is .Str {
+            unauthorized = info.as_str()? == "unauthorized"
+        } else {
+            let text = std.text.from_utf8_lossy(info.raw()?)
+            unauthorized = text.contains("\"httpStatusCode\":401")
+        }
+    }
+    (message, unauthorized)
+}
+
+// Items.
+
+priv fn cut(text: str) -> str {
+    if text.len() <= TOOL_OUTPUT_LIMIT { return text.clone() }
+    let kept = text[0..text.floor_char_boundary(TOOL_OUTPUT_LIMIT)].clone()
+    kept.push(CUT_NOTE)
+    kept
+}
+
+/// A JSON object of text values. Empty values are left out.
+priv fn object_of(pairs: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for (key, value) in pairs {
+        if value.len() == 0 { continue }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        std.json.push_str(mut out, value)
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn one_call(name: str, input: str) -> Vec<Call> {
+    [Call { key: "", name: name.clone(), input: input.clone() }]
+}
+
+priv fn append_line(mut text: str, line: str) {
+    text.push(line)
+    text.push("\n")
+}
+
+/// The text a unified diff's hunks replace, and what they put there.
+priv fn sides(diff: str) -> (str, str) {
+    let old = ""
+    let new = ""
+    let inside = false
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            if inside {
+                append_line(mut old, "⋯")
+                append_line(mut new, "⋯")
+            }
+            inside = true
+        } else if !inside {
+            continue
+        } else if line.starts_with("-") {
+            append_line(mut old, line[1..line.len()])
+        } else if line.starts_with("+") {
+            append_line(mut new, line[1..line.len()])
+        } else if line.starts_with(" ") || line.len() == 0 {
+            let same = if line.len() == 0 { "" } else { line[1..line.len()].clone() }
+            append_line(mut old, same)
+            append_line(mut new, same)
+        }
+    }
+    (old, new)
+}
+
+/// One call for each file: a new file as Claude's `Write`, anything else as its `Edit`.
+priv fn file_calls(changes: std.json.Cursor) -> Vec<Call> fails { std.json.Bad } {
+    let calls: Vec<Call> = []
+    let list = changes
+    while list.next_elem()? is .Some(change) {
+        let path = change.str_or("path", "")?
+        let diff = change.str_or("diff", "")?
+        let what = ""
+        let moved = ""
+        if change.opt_field("kind")? is .Some(kind) {
+            what = kind.str_or("type", "")?
+            moved = kind.str_or("move_path", "")?
+        }
+        let name = "Edit"
+        let input = ""
+        if what == "add" {
+            name = "Write"
+            input = object_of([("file_path", path), ("content", cut(diff))])
+        } else if what == "delete" {
+            input = object_of([("file_path", path), ("old_string", cut(diff))])
+        } else {
+            let (old, new) = sides(diff)
+            let target = if moved.len() > 0 { moved.clone() } else { path.clone() }
+            let from = if moved.len() > 0 { path.clone() } else { "" }
+            input = object_of([("file_path", target), ("moved_from", from), ("old_string", cut(old)), ("new_string", cut(new))])
+        }
+        calls.push(Call { key: "${calls.len()}", name: name.clone(), input })
+    }
+    calls
+}
+
+/// The `text` of each part of an array, one a line, cut at 1 MiB.
+priv fn part_text(parts: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = ""
+    let list = parts
+    while list.next_elem()? is .Some(part) {
+        if text.len() > 0 { text.push("\n") }
+        if part.kind()? is .Str {
+            text.push(part.as_str()?)
+        } else if part.opt_field("text")? is .Some(said) {
+            text.push(said.as_str()?)
+        } else {
+            text.push("[${part.str_or("type", "content")?}]")
+        }
+        if text.len() > TOOL_OUTPUT_LIMIT { break }
+    }
+    cut(text)
+}
+
+priv fn parse_item(object: std.json.Cursor, done: bool) -> Body fails { std.json.Bad } {
+    let kind = object.str_or("type", "")?
+    let status = object.str_or("status", "")?
+    let failed = status == "failed" || status == "declined"
+    if kind == "agentMessage" || kind == "plan" {
+        if !done { return .Other }
+        return .Text { text: object.str_or("text", "")? }
+    }
+    if kind == "reasoning" {
+        if !done { return .Other }
+        let text = ""
+        if object.opt_field("summary")? is .Some(summary) { text = part_text(summary)? }
+        if text.len() == 0 {
+            if object.opt_field("content")? is .Some(content) { text = part_text(content)? }
+        }
+        return .Thought { text }
+    }
+    if kind == "commandExecution" {
+        let output = ""
+        if done {
+            output = cut(object.str_or("aggregatedOutput", "")?)
+            if status == "declined" && output.len() == 0 { output = "The command was declined." }
+            if object.opt_i64("exitCode")? is .Some(code) {
+                if code != 0 { failed = true }
+            }
+        }
+        let calls = one_call("Bash", object_of([("command", object.str_or("command", "")?)]))
+        return .Tool { calls, output, failed, command: true }
+    }
+    if kind == "fileChange" {
+        let calls = file_calls(object.field("changes")?)?
+        let output = if done && failed { "The change was ${status}." } else { "" }
+        return .Tool { calls, output, failed, command: false }
+    }
+    if kind == "mcpToolCall" {
+        let output = ""
+        if done {
+            if object.opt_field("result")? is .Some(result) { output = part_text(result.field("content")?)? }
+            if object.opt_field("error")? is .Some(error) {
+                output = cut(error.str_or("message", "")?)
+                failed = true
+            }
+        }
+        let name = "mcp__${object.str_or("server", "")?}__${object.str_or("tool", "")?}"
+        return .Tool { calls: one_call(name, raw_json(object, "arguments")?), output, failed, command: false }
+    }
+    if kind == "dynamicToolCall" {
+        let output = ""
+        if done {
+            if object.opt_field("contentItems")? is .Some(parts) { output = part_text(parts)? }
+            if !object.bool_or("success", true)? { failed = true }
+        }
+        let calls = one_call(object.str_or("tool", "")?, raw_json(object, "arguments")?)
+        return .Tool { calls, output, failed, command: false }
+    }
+    if kind == "webSearch" {
+        let query = object.str_or("query", "")?
+        let url = ""
+        if object.opt_field("action")? is .Some(action) { url = action.str_or("url", "")? }
+        // The query arrives only when the search is done.
+        if !done && query.len() == 0 && url.len() == 0 { return .Other }
+        let calls = if url.len() > 0 {
+            one_call("WebFetch", object_of([("url", url)]))
+        } else {
+            one_call("WebSearch", object_of([("query", query)]))
+        }
+        return .Tool { calls, output: "", failed, command: false }
+    }
+    if kind == "imageView" {
+        let calls = one_call("Read", object_of([("file_path", object.str_or("path", "")?)]))
+        return .Tool { calls, output: "", failed, command: false }
+    }
+    if kind == "collabAgentToolCall" {
+        let ids: Vec<str> = []
+        if object.opt_field("receiverThreadIds")? is .Some(list) {
+            let each = list
+            while each.next_elem()? is .Some(id) { ids.push(id.as_str()?) }
+        }
+        let calls: Vec<Call> = if object.str_or("tool", "")? == "spawnAgent" {
+            one_call("Agent", object_of([("prompt", cut(object.str_or("prompt", "")?))]))
+        } else {
+            []
+        }
+        return .Agents { calls, ids }
+    }
+    if kind == "subAgentActivity" {
+        let ids: Vec<str> = [object.str_or("agentThreadId", "")?]
+        return .Agents { calls: [], ids }
+    }
+    .Other
+}
+
+// Requests.
+
+priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let rpc = raw_json(root, "id")?
+    let params = root.field("params")?
+    let thread = params.str_or("threadId", params.str_or("conversationId", "")?)?
+    let turn = params.str_or("turnId", "")?
+    let item = params.str_or("itemId", params.str_or("callId", "")?)?
+    let ask: Ask = if method == "item/commandExecution/requestApproval" {
+        parse_command_ask(params)?
+    } else if method == "item/fileChange/requestApproval" {
+        .Files
+    } else if method == "item/permissions/requestApproval" {
+        .Permissions { wanted: raw_json(params, "permissions")? }
+    } else if method == "item/tool/requestUserInput" {
+        parse_questions(params)?
+    } else if method == "mcpServer/elicitation/request" {
+        parse_elicitation(params)?
+    } else if method == "execCommandApproval" {
+        let words: Vec<str> = []
+        let list = params.field("command")?
+        while list.next_elem()? is .Some(word) { words.push(word.as_str()?) }
+        .Legacy { name: "Bash", input: object_of([("command", std.text.join(words, " "))]) }
+    } else if method == "applyPatchApproval" {
+        let paths: Vec<str> = []
+        let changes = params.field("fileChanges")?
+        while changes.next_field()? is .Some(change) { paths.push(change.key_str()?) }
+        .Legacy { name: "Edit", input: object_of([("path", std.text.join(paths, ", "))]) }
+    } else {
+        out.push(.Refuse { rpc, method: method.clone() })
+        return
+    }
+    out.push(.Ask { origin: Origin { thread, turn, rpc, item }, ask })
+}
+
+priv fn parse_command_ask(params: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let command = params.str_or("command", "")?
+    let network = false
+    if params.opt_field("networkApprovalContext")? is .Some(context) {
+        network = true
+        if command.len() == 0 { command = "network access to ${context.str_or("host", "a host")?}" }
+    }
+    if params.opt_field("proposedNetworkPolicyAmendments")? is .Some(list) {
+        let each = list
+        if each.next_elem()?.is_some() { network = true }
+    }
+    .Command { input: object_of([("command", command), ("reason", params.str_or("reason", "")?)]), network }
+}
+
+/// Codex's questions in the form Claude asks them, which the screen knows.
+priv fn parse_questions(params: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let ids: Vec<QuestionId> = []
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"questions\":[")
+    let list = params.field("questions")?
+    while list.next_elem()? is .Some(one) {
+        let question = one.str_or("question", "")?
+        if !ids.is_empty() { out.push_str(",") }
+        ids.push(QuestionId { id: one.str_or("id", "")?, question: question.clone() })
+        out.push_str("{\"question\":")
+        std.json.push_str(mut out, question)
+        out.push_str(",\"header\":")
+        std.json.push_str(mut out, one.str_or("header", "")?)
+        out.push_str(",\"options\":[")
+        if one.opt_field("options")? is .Some(options) {
+            let each = options
+            let first = true
+            while each.next_elem()? is .Some(option) {
+                if !first { out.push_str(",") }
+                first = false
+                out.push_str("{\"label\":")
+                std.json.push_str(mut out, option.str_or("label", "")?)
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, option.str_or("description", "")?)
+                out.push_str("}")
+            }
+        }
+        out.push_str("],\"multiSelect\":false}")
+    }
+    out.push_str("]}")
+    .Questions { input: std.text.from_utf8_lossy(out.view_of()), ids }
+}
+
+/// Only a yes or no can be shown, which is what Codex asks before an MCP tool runs.
+priv fn parse_elicitation(params: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let server = params.str_or("serverName", "")?
+    let answerable = params.str_or("mode", "")? != "url"
+    if params.opt_field("requestedSchema")? is .Some(schema) {
+        if schema.opt_field("required")? is .Some(required) {
+            let each = required
+            if each.next_elem()?.is_some() { answerable = false }
+        }
+    }
+    let name = "mcp__$server"
+    let input = object_of([("server", server), ("message", params.str_or("message", "")?)])
+    .Elicitation { input, name, answerable }
+}
+
+/// The result of a `requestUserInput`: `message` is the screen's JSON object, question text to the
+/// chosen label or labels, and Codex wants them by question id.
+priv fn answers_result(message: str, ids: Vec<QuestionId>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"answers\":{")
+    let count: u64 = 0
+    let bytes = std.bytes.of_str(message)
+    for q in ids {
+        let chosen: Option<Vec<str>> = try chosen_for(bytes.view_of(), q.question)
+        let .Some(labels) = chosen else { continue }
+        if labels.is_empty() { continue }
+        if count > 0 { out.push_str(",") }
+        count += 1
+        std.json.push_str(mut out, q.id)
+        out.push_str(":{\"answers\":[")
+        for i in 0..labels.len() {
+            if i > 0 { out.push_str(",") }
+            std.json.push_str(mut out, labels[i])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn chosen_for(answers: [u8], question: str) -> Vec<str> fails { std.json.Bad } {
+    let labels: Vec<str> = []
+    let .Some(value) = std.json.Cursor.new(answers).opt_field(question)? else { return labels }
+    if value.kind()? is .Str {
+        labels.push(value.as_str()?)
+    } else if value.kind()? is .Array {
+        let each = value
+        while each.next_elem()? is .Some(one) { labels.push(one.as_str()?) }
+    }
+    labels
+}

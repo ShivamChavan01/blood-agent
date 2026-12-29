@@ -1,0 +1,258 @@
+/// The lines written to Claude Code's stdin.
+namespace agent
+
+priv fn quoted(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str(mut out, text)
+}
+
+priv fn text_of(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv const CLAUDE_ATTACHMENT_MAX_BYTES: u64 = 28u64 * 1024u64 * 1024u64
+priv const CLAUDE_PDF_MAX_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+
+/// Builds Claude stream-json user `content` blocks matching T3 Code's `ClaudeAdapter.ts`:
+/// supported images precede the text block (which carries `[Attached <type> "<name>" is saved at: ...]`
+/// references for every attachment, plus base64 PDFs within budget).
+priv fn user_content_json(prompt: str, attachments: str, attachments_dir: str) -> str needs { std.sys.Fs } {
+    if attachments.is_empty() || attachments == "[]" || attachments == "null" {
+        let out = std.bytes.Bytes.with_capacity(prompt.len() + 32u64)
+        out.push_str(r#"[{"type":"text","text":"#)
+        quoted(mut out, prompt)
+        out.push_str("}]")
+        return text_of(move out)
+    }
+    let text = prompt.clone()
+    let media_blocks = std.bytes.Bytes.new()
+    let remaining_bytes = CLAUDE_ATTACHMENT_MAX_BYTES
+    let cur = std.json.Cursor.new(attachments)
+    let is_arr = (try cur.kind()).ok() == .Some(.Array)
+    if is_arr {
+        let images: Vec<str> = []
+        let docs: Vec<str> = []
+        loop {
+            let next = (try cur.next_elem()).ok() ?? .None
+            let .Some(item) = next else { break }
+            let att_type = (try item.str_or("type", "")).ok() ?? ""
+            let att_id = (try item.str_or("id", "")).ok() ?? ""
+            let name = (try item.str_or("name", "")).ok() ?? ""
+            let mime = (try item.str_or("mimeType", "")).ok() ?? ""
+            let path_opt: Option<str> = if attachments_dir.is_empty() {
+                .None
+            } else {
+                attach.resolve_by_id(attachments_dir, att_id)
+            }
+            let context = match path_opt {
+                .Some(ref_path) => "[Attached $att_type \"$name\" is saved at: $ref_path]",
+                .None => "[Attached $att_type \"$name\" is unavailable: could not resolve a saved path for attachment '$att_id'.]",
+            }
+            if !text.is_empty() {
+                text.push("\n\n")
+            }
+            text.push(context)
+            let .Some(path) = path_opt else { continue }
+            if att_type == "image" && attach.is_supported_image_mime(mime) {
+                let raw_opt = (try std.sys.Fs.read_regular_bounded(path, attach.MAX_IMAGE_BYTES)).ok()
+                if raw_opt is .Some(raw) {
+                    let bytes = raw.view_of()
+                    let retained = 4u64 * ((bytes.len() + 2u64) / 3u64) + 128u64
+                    if retained <= remaining_bytes {
+                        remaining_bytes -= retained
+                        let sniffed = attach.image_mime_from_bytes(bytes)
+                        let media_type = match sniffed {
+                            .Some(sm) => if attach.is_supported_image_mime(sm) { sm } else { attach.base_mime_type(mime) },
+                            .None => attach.base_mime_type(mime),
+                        }
+                        let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+                        let blk = std.bytes.Bytes.with_capacity(b64.len() + 96u64)
+                        blk.push_str(r#"{"type":"image","source":{"type":"base64","media_type":"#)
+                        quoted(mut blk, media_type)
+                        blk.push_str(r#","data":"#)
+                        quoted(mut blk, b64)
+                        blk.push_str("}}")
+                        images.push(text_of(move blk))
+                    }
+                }
+            } else if att_type == "file" && attach.base_mime_type(mime) == "application/pdf" {
+                let st_opt = (try std.sys.Fs.lstat(path)).ok()
+                if st_opt is .Some(st) {
+                    let max_raw = (remaining_bytes / 4u64) * 3u64
+                    let cap = if CLAUDE_PDF_MAX_BYTES < max_raw { CLAUDE_PDF_MAX_BYTES } else { max_raw }
+                    if st.kind == .File && st.len <= cap && st.len > 0u64 {
+                        let raw_opt = (try std.sys.Fs.read_regular_bounded(path, cap)).ok()
+                        if raw_opt is .Some(raw) {
+                            let bytes = raw.view_of()
+                            let retained = 4u64 * ((bytes.len() + 2u64) / 3u64) + 128u64
+                            if retained <= remaining_bytes {
+                                remaining_bytes -= retained
+                                let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+                                let blk = std.bytes.Bytes.with_capacity(b64.len() + 96u64)
+                                blk.push_str(r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"#)
+                                quoted(mut blk, b64)
+                                blk.push_str("}}")
+                                docs.push(text_of(move blk))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..images.len() {
+            if media_blocks.len() > 0u64 { media_blocks.push_byte(44u8) }
+            media_blocks.push_str(images[i])
+        }
+        for i in 0u64..docs.len() {
+            if media_blocks.len() > 0u64 { media_blocks.push_byte(44u8) }
+            media_blocks.push_str(docs[i])
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(media_blocks.len() + text.len() + 64u64)
+    out.push_byte(91u8)
+    if media_blocks.len() > 0u64 {
+        out.push_bytes(media_blocks.view_of())
+        out.push_byte(44u8)
+    }
+    out.push_str(r#"{"type":"text","text":"#)
+    quoted(mut out, text)
+    out.push_str("}]")
+    text_of(move out)
+}
+
+priv fn user_line(prompt: str, attachments: str, attachments_dir: str) -> str needs { std.sys.Fs } {
+    let content = user_content_json(prompt, attachments, attachments_dir)
+    let out = std.bytes.Bytes.with_capacity(content.len() + 120u64)
+    out.push_str(r#"{"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":"#)
+    out.push_str(content)
+    out.push_str("}}\n")
+    text_of(move out)
+}
+
+/// Sends a message into a running turn at `next` priority so it does not interrupt active work.
+priv fn steer_line(uuid: str, prompt: str, attachments: str, attachments_dir: str) -> str needs { std.sys.Fs } {
+    let content = user_content_json(prompt, attachments, attachments_dir)
+    let out = std.bytes.Bytes.with_capacity(content.len() + 180u64)
+    out.push_str(r#"{"type":"user","session_id":"","parent_tool_use_id":null,"uuid":"#)
+    quoted(mut out, uuid)
+    out.push_str(r#","priority":"next","message":{"role":"user","content":"#)
+    out.push_str(content)
+    out.push_str("}}\n")
+    text_of(move out)
+}
+
+/// `body` is the request object without its braces.
+priv fn control_line(id: str, body: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":{$body}}\n"
+}
+
+priv fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    quoted(mut out, text)
+    text_of(move out)
+}
+
+priv fn model_line(id: str, model: str) -> str {
+    control_line(id, "\"subtype\":\"set_model\",\"model\":${json_string(model)}")
+}
+
+priv fn effort_line(id: str, effort: str) -> str {
+    control_line(id, "\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":${json_string(effort)}}")
+}
+
+priv fn mode_line(id: str, mode: str) -> str {
+    control_line(id, "\"subtype\":\"set_permission_mode\",\"mode\":${json_string(mode)}")
+}
+
+/// Validates and sanitizes one `addRules` allow suggestion, forcing `destination: "session"`.
+priv fn clean_allow_rule_suggestion(item: std.json.Cursor, requested: str) -> str fails { std.json.Bad } {
+    if !(item.kind()? is .Object) { return "" }
+    if item.str_or("type", "")? != "addRules" { return "" }
+    if item.str_or("behavior", "")? != "allow" { return "" }
+    let .Some(rules) = item.opt_field("rules")? else { return "" }
+    if !(rules.kind()? is .Array) { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"type":"addRules","rules":["#)
+    let count: u64 = 0
+    let list = rules
+    while list.next_elem()? is .Some(rule) {
+        if !(rule.kind()? is .Object) { return "" }
+        let .Some(tool_cur) = rule.opt_field("toolName")? else { return "" }
+        if !(tool_cur.kind()? is .Str) { return "" }
+        let tool_name = tool_cur.as_str()?
+        if tool_name != requested || tool_name.trim().len() == 0 { return "" }
+        let has_content = false
+        let content = ""
+        if rule.opt_field("ruleContent")? is .Some(rc_cur) {
+            if !(rc_cur.kind()? is .Str) { return "" }
+            content = rc_cur.as_str()?
+            if content.trim().len() == 0 { return "" }
+            has_content = true
+        }
+        if tool_name == "Bash" && (!has_content || content.trim() == "*") { return "" }
+        if count > 0 { out.push_str(",") }
+        out.push_str(r#"{"toolName":"#)
+        quoted(mut out, tool_name)
+        if has_content {
+            out.push_str(r#","ruleContent":"#)
+            quoted(mut out, content)
+        }
+        out.push_str("}")
+        count += 1
+    }
+    if count == 0 { return "" }
+    out.push_str(r#"],"behavior":"allow","destination":"session"}"#)
+    text_of(move out)
+}
+
+priv fn parse_session_permissions(tool_name: str, suggestions_json: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(suggestions_json)
+    let arr = std.json.Cursor.new(bytes.view_of())
+    if !(arr.kind()? is .Array) { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let kept: u64 = 0
+    while arr.next_elem()? is .Some(item) {
+        let cleaned = clean_allow_rule_suggestion(item, tool_name)?
+        if cleaned.len() > 0 {
+            if kept > 0 { out.push_str(",") }
+            out.push_str(cleaned)
+            kept += 1
+        }
+    }
+    if kept > 0 {
+        out.push_str("]")
+        return text_of(move out)
+    }
+    ""
+}
+
+/// Filters `permission_suggestions` down to safe `addRules` allow rules scoped to `session`.
+/// Without a matching suggestion, approve only this call. Never invent a tool-wide grant.
+priv fn safe_session_permissions(tool_name: str, suggestions_json: str) -> str {
+    if suggestions_json.len() == 0 { return "" }
+    let parsed: Option<str> = try parse_session_permissions(tool_name, suggestions_json)
+    parsed ?? ""
+}
+
+/// The answer to a `can_use_tool` request. `input` is the tool's input as JSON, which an
+/// approval must hand back.
+priv fn answer_line(request: str, item: str, allow: bool, input: str, message: str, updated_permissions: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len() + updated_permissions.len() + 256)
+    out.push_str(r#"{"type":"control_response","response":{"subtype":"success","request_id":"#)
+    quoted(mut out, request)
+    out.push_str(r#","response":{"toolUseID":"#)
+    quoted(mut out, item)
+    if allow {
+        out.push_str(r#","behavior":"allow","updatedInput":"#)
+        out.push_str(input)
+        if updated_permissions.len() > 0 {
+            out.push_str(r#","decisionClassification":"user_permanent","updatedPermissions":"#)
+            out.push_str(updated_permissions)
+        }
+    } else {
+        out.push_str(r#","behavior":"deny","message":"#)
+        quoted(mut out, if message.len() > 0 { message } else { "User declined tool execution." })
+    }
+    out.push_str("}}}\n")
+    text_of(move out)
+}

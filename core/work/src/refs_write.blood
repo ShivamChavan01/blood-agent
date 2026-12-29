@@ -1,0 +1,692 @@
+/// Mutating Git reference, pull, init, and worktree operations matching T3 Code's VCS contracts.
+/// Hooks and commit signing remain enabled; Git never prompts for credentials.
+namespace work
+
+pub const USER_GIT_MAX_OUT_BYTES: u64 = 4_194_304u64
+pub const USER_GIT_MAX_ERR_BYTES: u64 = 1_048_576u64
+pub const USER_GIT_DEFAULT_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+/// Builds a user-facing Git command with repo-redirecting env vars stripped, `LC_ALL=C`, and
+/// `GIT_TERMINAL_PROMPT=0`, keeping user hooks and signing enabled.
+pub fn user_git_command(dir: str, extra_env: [str], args: [str]) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"] {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, name)
+    }
+    std.sys.arg(mut cmd, "LC_ALL=C")
+    std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
+    for i in 0u64..extra_env.len {
+        std.sys.arg(mut cmd, extra_env[i])
+    }
+    std.sys.arg(mut cmd, "git")
+    for i in 0u64..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, dir)
+    cmd
+}
+
+/// Runs a user-facing Git command with bounded output buffers (never killing on stdout overflow).
+pub fn run_user_git(
+    dir: str,
+    extra_env: [str],
+    args: [str],
+    timeout_ns: u64,
+    what: str,
+) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let cmd: std.sys.Command = user_git_command(dir, extra_env, args)
+    let out: CmdOutput = run_cmd_bounded(cmd, [], USER_GIT_MAX_OUT_BYTES, USER_GIT_MAX_ERR_BYTES, timeout_ns)?
+    if out.timed_out {
+        fail make_error(.GitFailed, "git timed out while trying to $what")
+    }
+    out
+}
+
+/// Runs a user-facing Git command and fails with `git_failure` on non-zero exit.
+pub fn run_user_git_ok(
+    dir: str,
+    extra_env: [str],
+    args: [str],
+    timeout_ns: u64,
+    what: str,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let out: CmdOutput = run_user_git(dir, extra_env, args, timeout_ns, what)?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure(what, out.status, why)
+    }
+    std.sys.decode_utf8_lossy(out.stdout)
+}
+
+pub fn refuse_option_like_ref(name: str) fails { WorkError } {
+    if name.starts_with("-") {
+        fail make_error(.BadInput, "Ref names cannot start with '-'.")
+    }
+}
+
+pub fn refuse_revision_as_branch(name: str) fails { WorkError } {
+    if name.contains("@{") {
+        fail make_error(.BadInput, "Branch names cannot contain '@{'.")
+    }
+}
+
+pub fn validate_new_branch_name(name: str) fails { WorkError } {
+    let trimmed: str = name.trim()
+    if trimmed.is_empty() {
+        fail make_error(.BadInput, "Branch name cannot be empty.")
+    }
+    refuse_option_like_ref(trimmed)?
+    refuse_revision_as_branch(trimmed)?
+    validate_git_ref(trimmed)?
+}
+
+pub fn require_dir_cwd(cwd: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    if cwd.trim().is_empty() || cwd.contains("\0") {
+        fail make_error(.BadInput, "invalid cwd")
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        e => fail io_error("resolve '$cwd'", e),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        e => fail io_error("stat '$cwd'", e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail make_error(.BadInput, "'$cwd' is not a directory")
+    }
+    resolved
+}
+
+pub fn path_is_inside_root(root: str, target: str) -> bool {
+    if target == root { return true }
+    if root == "/" { return target.starts_with("/") }
+    target.starts_with("$root/")
+}
+
+pub fn require_repo(cwd: str) -> RepoInfo needs { std.sys.Fs } fails { WorkError } {
+    let dir: str = require_dir_cwd(cwd)?
+    let repo_opt: Option<RepoInfo> = find_repo(dir)?
+    let .Some(repo) = repo_opt else {
+        fail make_error(.NotARepo, "not a git repository")
+    }
+    repo
+}
+
+/// Checks whether a ref exists via `git show-ref --verify --quiet <full_ref>`.
+pub fn show_ref_exists(cwd: str, full_ref: str) -> bool needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["show-ref", "--verify", "--quiet", full_ref.clone()], 4096u64)?
+    out.status is .Code(0)
+}
+
+/// Implements `vcs.init`: runs `git init` in `cwd`.
+pub fn init(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    match opt_str_field(c, "kind")? {
+        .Some(k) if !k.is_empty() && k != "git" => fail make_error(.BadInput, "Unsupported VCS kind '$k'"),
+        _ => (),
+    }
+    let out: CmdOutput = run_user_git(cwd, [], ["init"], 30_000_000_000u64, "initialize repository")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("initialize repository", out.status, why)
+    }
+    "{}"
+}
+
+/// Implements `vcs.createRef`: creates a branch and optionally switches to it.
+pub fn create_ref(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let ref_name: str = req_str_field(c, "refName")?
+    let should_switch: bool = bool_field(c, "switchRef", false)?
+    create_ref_impl(cwd, ref_name, .None, should_switch)?
+    let j: JsonBuf = JsonBuf.new(ref_name.len() + 24u64)
+    j.raw("{\"refName\":")
+    j.str_val(ref_name)
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn create_ref_impl(
+    cwd: str,
+    ref_name: str,
+    start_point: Option<str>,
+    should_switch: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    validate_new_branch_name(ref_name)?
+    let _repo: RepoInfo = require_repo(cwd)?
+    let args: Vec<str> = ["branch", "--", ref_name.clone()]
+    match start_point {
+        .Some(sp) => {
+            refuse_option_like_ref(sp)?
+            validate_git_ref(sp)?
+            args.push(sp.clone())
+        },
+        .None => (),
+    }
+    let out: CmdOutput = run_user_git(cwd, [], args.view_of(), 30_000_000_000u64, "create branch")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("create branch", out.status, why)
+    }
+    if should_switch {
+        let _ = switch_ref_impl(cwd, ref_name)?
+    }
+}
+
+/// Implements `vcs.switchRef`: switches HEAD to a local branch or tracks a remote branch.
+pub fn switch_ref(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let ref_name: str = req_str_field(c, "refName")?
+    let current: Option<str> = switch_ref_impl(cwd, ref_name)?
+    let j: JsonBuf = JsonBuf.new(64u64)
+    j.raw("{\"refName\":")
+    j.opt_str(current)
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn switch_ref_impl(cwd: str, ref_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    if ref_name.is_empty() {
+        fail make_error(.BadInput, "Ref name cannot be empty.")
+    }
+    refuse_option_like_ref(ref_name)?
+    validate_git_ref(ref_name)?
+    let _repo: RepoInfo = require_repo(cwd)?
+
+    let local_exists: bool = show_ref_exists(cwd, "refs/heads/$ref_name")?
+    let remote_exists: bool = show_ref_exists(cwd, "refs/remotes/$ref_name")?
+
+    let checkout_args: Vec<str> = []
+    let new_tracking_branch: Option<str> = .None
+
+    if remote_exists && !local_exists {
+        let existing_tracking: Option<str> = find_local_tracking_branch(cwd, "refs/remotes/$ref_name")?
+        match existing_tracking {
+            .Some(lb) => {
+                checkout_args.push("checkout")
+                checkout_args.push(lb)
+            },
+            .None => {
+                let derived: Option<str> = derive_local_from_remote_ref(cwd, ref_name)?
+                match derived {
+                    .Some(local_name) => {
+                        let local_taken: bool = show_ref_exists(cwd, "refs/heads/$local_name")?
+                        if local_taken {
+                            checkout_args.push("checkout")
+                            checkout_args.push("--track")
+                            checkout_args.push(ref_name.clone())
+                        } else {
+                            new_tracking_branch = .Some(local_name.clone())
+                            checkout_args.push("checkout")
+                            checkout_args.push(local_name)
+                        }
+                    },
+                    .None => {
+                        checkout_args.push("checkout")
+                        checkout_args.push("--track")
+                        checkout_args.push(ref_name.clone())
+                    },
+                }
+            },
+        }
+    } else {
+        checkout_args.push("checkout")
+        checkout_args.push(ref_name.clone())
+    }
+
+    match new_tracking_branch {
+        .Some(nb) => {
+            let start_ref: str = "refs/remotes/$ref_name"
+            let _ = run_user_git_ok(cwd, [], ["branch", "--no-track", "--", nb.clone(), start_ref.clone()], 30_000_000_000u64, "create tracking branch")?
+            let set_out: CmdOutput = run_user_git(cwd, [], ["branch", "--set-upstream-to=$start_ref", "--", nb.clone()], 30_000_000_000u64, "set upstream tracking")?
+            if !(set_out.status is .Code(0)) {
+                // Roll back the untracked branch so later switches do not detach.
+                let _ = run_git_raw(cwd, "", false, [], ["update-ref", "-d", "refs/heads/$nb", start_ref], 4096u64)?
+                let why: str = std.sys.decode_utf8_lossy(set_out.stderr)
+                fail git_failure("set upstream tracking", set_out.status, why)
+            }
+        },
+        .None => (),
+    }
+
+    checkout_args.push("--")
+    let out: CmdOutput = run_user_git(cwd, [], checkout_args.view_of(), 0u64, "switch branch")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("switch branch", out.status, why)
+    }
+
+    read_current_branch(cwd)?
+}
+
+pub fn read_current_branch(cwd: str) -> Option<str> needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["branch", "--show-current"], 4096u64)?
+    if !(out.status is .Code(0)) { return .None }
+    let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn find_local_tracking_branch(cwd: str, target_upstream: str) -> Option<str> needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(
+        cwd,
+        "",
+        true,
+        [],
+        ["for-each-ref", "--format=%(refname:lstrip=2)%09%(upstream)", "refs/heads"],
+        1_048_576u64,
+    )?
+    if !(out.status is .Code(0)) { return .None }
+    let text: str = std.sys.decode_utf8_lossy(out.stdout)
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        let fields: Vec<str> = line.split("\t")
+        if fields.len() >= 2u64 && fields[1].trim() == target_upstream {
+            let name: str = fields[0].trim()
+            if !name.is_empty() { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn derive_local_from_remote_ref(cwd: str, remote_ref: str) -> Option<str> needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["remote"], 65_536u64)?
+    if !(out.status is .Code(0)) { return .None }
+    let lines: Vec<str> = std.sys.decode_utf8_lossy(out.stdout).lines()
+    let best: Option<str> = .None
+    let best_len: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let r: str = lines[i].trim()
+        if r.is_empty() { continue }
+        let prefix: str = "$r/"
+        if remote_ref.starts_with(prefix) && r.len() > best_len && remote_ref.len() > prefix.len() {
+            best = .Some(remote_ref[prefix.len()..remote_ref.len()].clone())
+            best_len = r.len()
+        }
+    }
+    best
+}
+
+/// Implements `vcs.pull`: runs `git pull --ff-only` on the current branch with upstream tracking.
+pub fn pull(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let _repo: RepoInfo = require_repo(cwd)?
+
+    let branch_opt: Option<str> = read_current_branch(cwd)?
+    let .Some(ref_name) = branch_opt else {
+        fail make_error(.GitFailed, "Cannot pull from detached HEAD.")
+    }
+    let upstream_opt: Option<str> = read_upstream_ref(cwd, ref_name)
+    if upstream_opt.is_none() {
+        fail make_error(.GitFailed, "Current branch has no upstream configured. Push with upstream first.")
+    }
+
+    let before_sha: str = read_head_sha(cwd) ?? ""
+    let out: CmdOutput = run_user_git(cwd, [], ["pull", "--ff-only"], 0u64, "pull")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("pull", out.status, why)
+    }
+    let after_sha: str = read_head_sha(cwd) ?? ""
+    let status_str: str = if !before_sha.is_empty() && before_sha == after_sha {
+        "skipped_up_to_date"
+    } else {
+        "pulled"
+    }
+
+    let j: JsonBuf = JsonBuf.new(128u64)
+    j.raw("{\"status\":")
+    j.str_val(status_str)
+    j.raw(",\"refName\":")
+    j.str_val(ref_name)
+    j.raw(",\"upstreamRef\":")
+    j.opt_str(upstream_opt)
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn read_head_sha(cwd: str) -> Option<str> needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], ["rev-parse", "--verify", "HEAD"], 256u64)?
+    } catch {
+        _ => return .None,
+    }
+    if !(out.status is .Code(0)) { return .None }
+    let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+pub fn read_upstream_ref(cwd: str, branch: str) -> Option<str> needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], 1024u64)?
+    } catch {
+        _ => return .None,
+    }
+    if out.status is .Code(0) {
+        let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+        if !s.is_empty() { return .Some(s) }
+    }
+    // Fall back to configured remote + merge when the tracking ref is missing or unborn.
+    let remote_opt: Option<str> = read_git_config(cwd, "branch.$branch.remote")
+    let merge_opt: Option<str> = read_git_config(cwd, "branch.$branch.merge")
+    match (remote_opt, merge_opt) {
+        (.Some(remote), .Some(merge)) => {
+            let short_merge: str = if merge.starts_with("refs/heads/") {
+                merge[11u64..merge.len()].clone()
+            } else {
+                merge
+            }
+            if short_merge.is_empty() { return .None }
+            if remote == "." { .Some(short_merge) } else { .Some("$remote/$short_merge") }
+        },
+        _ => .None,
+    }
+}
+
+pub fn read_git_config(cwd: str, key: str) -> Option<str> needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], ["config", "--get", key.clone()], 4096u64)?
+    } catch {
+        _ => return .None,
+    }
+    if !(out.status is .Code(0)) { return .None }
+    let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Computes the deterministic T3 Code worktree directory path under `worktrees_root`.
+pub fn compute_worktree_path(cwd: str, common_dir: str, worktrees_root: str, target_branch: str) -> str fails { WorkError } {
+    if !worktrees_root.starts_with("/") || worktrees_root == "/" || worktrees_root.contains("\0") {
+        fail make_error(.BadInput, "The worktree location \"$worktrees_root\" must be an absolute folder on this machine.")
+    }
+    let repo_name: str = path_basename(cwd)
+    if repo_name.is_empty() || repo_name == "/" {
+        repo_name = "repo"
+    }
+    let id_input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(common_dir.len() + target_branch.len() + 1u64)
+    id_input.push_str(common_dir)
+    id_input.push_byte(0u8)
+    id_input.push_str(target_branch)
+    let digest: [u8; 32] = std.crypto.sha256(id_input.view_of())
+    let hex: str = std.enc.hex_str(digest)
+    let short_hex: str = hex[0u64..16u64].clone()
+    let raw_prefix: str = target_branch.replace("/", "-")
+    let cut: u64 = if raw_prefix.len() > 23u64 { raw_prefix.floor_char_boundary(23u64) } else { raw_prefix.len() }
+    let prefix: str = raw_prefix[0u64..cut].clone()
+    let folder: str = if prefix.is_empty() { short_hex } else { "$prefix-$short_hex" }
+    std.path.join(std.path.join(worktrees_root, repo_name), folder)
+}
+
+/// Implements `vcs.createWorktree`: creates a worktree at `payload.path` or under `worktrees_root`.
+pub fn add_worktree(payload: str, worktrees_root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let ref_name: str = req_str_field(c, "refName")?
+    let new_ref_opt: Option<str> = opt_str_field(c, "newRefName")?
+    let base_ref_opt: Option<str> = opt_str_field(c, "baseRefName")?
+    let path_opt: Option<str> = opt_str_field(c, "path")?
+
+    refuse_option_like_ref(ref_name)?
+    validate_git_ref(ref_name)?
+    match new_ref_opt {
+        .Some(nr) if !nr.is_empty() => validate_new_branch_name(nr)?,
+        _ => (),
+    }
+    match base_ref_opt {
+        .Some(br) if !br.is_empty() => {
+            refuse_option_like_ref(br)?
+            validate_git_ref(br)?
+        },
+        _ => (),
+    }
+
+    let repo: RepoInfo = require_repo(cwd)?
+    check_worktree_cwd_tracked(cwd, repo.root)?
+
+    let effective_new_ref: Option<str> = match new_ref_opt {
+        .Some(nr) if !nr.is_empty() => .Some(nr),
+        _ => .None,
+    }
+    let target_branch: str = match effective_new_ref.clone() {
+        .Some(nr) => nr,
+        .None => ref_name.clone(),
+    }
+    let raw_target_path: str = match path_opt {
+        .Some(p) if !p.trim().is_empty() => {
+            if p.contains("\0") { fail make_error(.BadInput, "worktree path contains NUL byte") }
+            if p.starts_with("/") { p } else { std.path.join(cwd, p) }
+        },
+        _ => compute_worktree_path(cwd, repo.common_dir, worktrees_root, target_branch)?,
+    }
+    let target_path: str = normalize_abs_path(raw_target_path)?
+    let exists: bool = try { std.sys.Fs.exists(target_path)? } catch { _ => false }
+    if exists {
+        fail make_error(.BadInput, "Worktree path already exists: $target_path")
+    }
+
+    let parent_opt: Option<str> = try { Option.Some(std.path.parent(target_path)?) } catch { _ => .None }
+    match parent_opt {
+        .Some(parent) => try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail io_error("create worktree parent directory", e),
+        },
+        .None => (),
+    }
+
+    let args: Vec<str> = ["worktree", "add"]
+    match effective_new_ref {
+        .Some(nr) => {
+            let base: str = match base_ref_opt {
+                .Some(br) if !br.is_empty() => br,
+                _ => ref_name,
+            }
+            args.push("-b")
+            args.push(nr)
+            args.push("--")
+            args.push(target_path.clone())
+            args.push(base)
+        },
+        .None => {
+            args.push("--")
+            args.push(target_path.clone())
+            args.push(ref_name)
+        },
+    }
+
+    let out: CmdOutput = run_user_git(cwd, [], args.view_of(), USER_GIT_DEFAULT_TIMEOUT_NS, "create worktree")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("create worktree", out.status, why)
+    }
+
+    let j: JsonBuf = JsonBuf.new(target_path.len() + target_branch.len() + 48u64)
+    j.raw("{\"worktree\":{\"path\":")
+    j.str_val(target_path)
+    j.raw(",\"refName\":")
+    j.str_val(target_branch)
+    j.raw("}}")
+    j.into_str()
+}
+
+priv fn check_worktree_cwd_tracked(cwd: str, repo_root: str) needs { std.sys.Process } fails { WorkError } {
+    let pref_out: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["rev-parse", "--show-prefix"], 4096u64)?
+    if !(pref_out.status is .Code(0)) { return }
+    let prefix: str = std.sys.decode_utf8_lossy(pref_out.stdout).trim()
+    if prefix.is_empty() { return }
+    let tracked: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["rev-parse", "--verify", "--quiet", "HEAD:./"], 256u64)?
+    if !(tracked.status is .Code(0)) {
+        fail make_error(
+            .BadInput,
+            "Cannot create a worktree from \"$cwd\" because it is not tracked by the Git repository at \"$repo_root\" that contains it. Add the repository root as a project to create a worktree of that repository, or run git init in the project folder to give it its own repository.",
+        )
+    }
+}
+
+/// Lists registered worktree paths and their checked-out branch names (if any).
+pub struct WorktreeEntry {
+    pub path: str,
+    pub branch: Option<str>,
+    pub is_main: bool,
+}
+
+pub fn list_worktrees(cwd: str) -> Vec<WorktreeEntry> needs { std.sys.Process } fails { WorkError } {
+    let (raw, _trunc) = run_git_read_bytes(cwd, ["worktree", "list", "--porcelain", "-z"], 1_048_576u64, "list worktrees")?
+    let parts: Vec<Vec<u8>> = split_nul(raw.view_of())
+    let entries: Vec<WorktreeEntry> = []
+    let cur_path: Option<str> = .None
+    let cur_branch: Option<str> = .None
+    let first: bool = true
+    for i in 0u64..parts.len() {
+        let p: [u8] = parts[i].view_of()
+        if p.len == 0u64 {
+            match cur_path {
+                .Some(path) => {
+                    entries.push(WorktreeEntry { path, branch: cur_branch, is_main: first })
+                    first = false
+                },
+                .None => (),
+            }
+            cur_path = .None
+            cur_branch = .None
+            continue
+        }
+        let line: str = std.text.from_utf8_lossy(p)
+        if line.starts_with("worktree ") {
+            cur_path = .Some(line[9u64..line.len()].clone())
+        } else if line.starts_with("branch refs/heads/") {
+            cur_branch = .Some(line[18u64..line.len()].clone())
+        }
+    }
+    match cur_path {
+        .Some(path) => entries.push(WorktreeEntry { path, branch: cur_branch, is_main: first }),
+        .None => (),
+    }
+    entries
+}
+
+/// Implements `vcs.removeWorktree`: removes a linked worktree. `force` also drops files that were
+/// never committed, which the screen asks about first. It never applies to anything but a worktree.
+pub fn remove_worktree(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let raw_path: str = req_str_field(c, "path")?
+    if raw_path.trim().is_empty() || raw_path.contains("\0") {
+        fail make_error(.BadInput, "invalid worktree path")
+    }
+    let repo: RepoInfo = require_repo(cwd)?
+    let joined: str = if raw_path.starts_with("/") { raw_path } else { std.path.join(cwd, raw_path) }
+    let target: str = normalize_abs_path(joined)?
+    let resolved_target: str = try {
+        std.sys.Fs.resolve(target)?
+    } catch {
+        _ => target.clone(),
+    }
+
+    let entries: Vec<WorktreeEntry> = list_worktrees(cwd)?
+    let is_registered_linked: bool = false
+    let is_main: bool = false
+    for i in 0u64..entries.len() {
+        let e: WorktreeEntry = entries[i]
+        let ep: str = try { std.sys.Fs.resolve(e.path)? } catch { _ => e.path.clone() }
+        if ep == resolved_target || e.path == target {
+            if e.is_main {
+                is_main = true
+            } else {
+                is_registered_linked = true
+            }
+            break
+        }
+    }
+    if is_main {
+        fail make_error(.OutsideRoot, "Cannot remove the main worktree.")
+    }
+    if !is_registered_linked && !path_is_inside_root(repo.root, resolved_target) {
+        let lstat_missing: bool = try {
+            let _ = std.sys.Fs.lstat(target)?
+            false
+        } catch {
+            e => e.kind is std.sys.IoKind.NotFound,
+        }
+        if lstat_missing {
+            return "{}"
+        }
+        fail make_error(.OutsideRoot, "Refusing to remove path outside repository: $target")
+    }
+
+    let args: Vec<str> = ["worktree", "remove"]
+    if is_registered_linked && bool_field(c, "force", false)? { args.push("--force") }
+    args.push("--")
+    args.push(target.clone())
+    let out: CmdOutput = run_user_git(cwd, [], args.view_of(), USER_GIT_DEFAULT_TIMEOUT_NS, "remove worktree")?
+    if out.status is .Code(0) {
+        return "{}"
+    }
+    let stderr_str: str = std.sys.decode_utf8_lossy(out.stderr)
+    let target_exists: bool = try { std.sys.Fs.exists(target)? } catch { _ => false }
+    if !target_exists && is_missing_worktree_stderr(stderr_str) {
+        return "{}"
+    }
+    fail git_failure("remove worktree", out.status, stderr_str)
+}
+
+priv fn is_missing_worktree_stderr(stderr: str) -> bool {
+    let low: str = to_ascii_lower(stderr)
+    low.contains("is not a working tree") || low.contains("does not exist") || low.contains("no such file or directory")
+}
+
+/// Returns the last path component of `path`, ignoring trailing slashes.
+priv fn path_basename(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let start: u64 = end
+    while start > 0u64 && path.byte(start - 1u64) != '/' {
+        start -= 1u64
+    }
+    path[start..end].clone()
+}
+
+/// Normalizes an absolute path by collapsing `.`, `..`, and redundant `/` segments without
+/// requiring the final component to exist on disk.
+pub fn normalize_abs_path(path: str) -> str fails { WorkError } {
+    if !path.starts_with("/") || path.contains("\0") {
+        fail make_error(.BadInput, "expected absolute path without NUL bytes")
+    }
+    let parts: Vec<str> = path.split("/")
+    let stack: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let seg: str = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if stack.len() > 0u64 {
+                let _ = try { stack.pop()? } catch { _ => "" }
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.len() == 0u64 { return "/" }
+    let out: str = ""
+    for i in 0u64..stack.len() {
+        out.push("/")
+        out.push(stack[i])
+    }
+    out
+}

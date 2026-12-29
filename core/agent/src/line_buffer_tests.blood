@@ -1,0 +1,27 @@
+namespace agent
+
+priv fn feed(mut b: LineBuffer, text: str, mut got: Vec<str>) {
+    b.compact()
+    b.bytes.push_str(text)
+    while b.next_line() is .Some(span) {
+        got.push(std.text.from_utf8_lossy(b.line(span)))
+    }
+}
+
+test "lines split across reads come out whole" {
+    let b = LineBuffer.new(100)
+    let got: Vec<str> = []
+    feed(mut b, "one\r\ntw", mut got)
+    feed(mut b, "", mut got)
+    feed(mut b, "o\n\nthree\n", mut got)
+    assert got == ["one", "two", "three"]
+}
+
+test "a line over the limit is dropped, and the next one is read" {
+    let b = LineBuffer.new(8)
+    let got: Vec<str> = []
+    feed(mut b, "ok\n0123456789", mut got)
+    feed(mut b, "abcdefghij", mut got)
+    feed(mut b, "tail\nafter\nalso-too-long\nlast\n", mut got)
+    assert got == ["ok", "after", "last"]
+}

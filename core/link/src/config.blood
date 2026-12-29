@@ -1,0 +1,317 @@
+/// Public configuration, shareable Hub for non-blocking outbound WebSocket sends,
+/// and internal coordination between the HTTP exchange, WS poller thread, and owner thread.
+namespace link
+
+/// Package version kept for workspace smoke checks.
+pub fn version() -> u32 { 1u32 }
+
+/// Maximum buffered outbound bytes per WebSocket connection before it is dropped (16 MiB).
+pub const MAX_OUTBOUND_QUEUE_BYTES: u64 = 16_777_216u64
+
+/// Maximum reassembled inbound WebSocket message size (32 MiB).
+pub const MAX_INBOUND_MESSAGE_BYTES: u64 = 33_554_432u64
+
+/// Server configuration passed to `link.bind` / `link.serve`.
+pub struct Config {
+    /// TCP port to listen on (always bound on 127.0.0.1 only). `0` chooses an ephemeral port.
+    pub port: u16,
+    /// Directory containing T3 Code's built web client files (`index.html`, `assets/`, ...).
+    pub client_dir: str,
+    /// Raw JSON body served at `GET /.well-known/t3/environment`.
+    pub environment_json: str,
+    /// Directory where hashed session records are persisted (`sessions.txt`, mode 0600).
+    pub data_dir: str,
+}
+
+/// Outbound frame queue for a single active WebSocket connection.
+priv struct ConnQueue {
+    priv frames: Vec<std.bytes.Bytes>,
+    priv queued_bytes: u64,
+    priv closing: bool,
+}
+
+/// Shared state protected by `Hub`'s mutex.
+priv struct HubState {
+    priv next_conn_id: u64,
+    priv queues: Map<u64, ConnQueue>,
+    priv dirty: Vec<u64>,
+    priv stopping: bool,
+    priv waker: Option<std.sys.Waker>,
+    priv auth: Option<Auth>,
+}
+
+/// Shareable handle used by the owner thread to send WebSocket frames, close connections,
+/// and manage pairing tokens without ever blocking.
+///
+/// Structurally linear via `std.sync.Shared`: clone with `Hub.share` and release with `Hub.release`.
+pub struct Hub {
+    priv inner: std.sync.Shared<std.sync.Mutex<HubState>>,
+}
+
+priv fn hub_state_new() -> HubState {
+    HubState {
+        next_conn_id: 1u64,
+        queues: Map.new(),
+        dirty: [],
+        stopping: false,
+        waker: .None,
+        auth: .None,
+    }
+}
+
+/// Creates a new `Hub`.
+pub fn Hub.new() -> Hub {
+    Hub { inner: std.sync.Shared.new_mutex(hub_state_new()) }
+}
+
+/// Mints another shared handle to the same `Hub`.
+pub fn Hub.share(h: Hub) -> Hub {
+    Hub { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases this handle.
+pub fn Hub.release(move h: Hub) {
+    let Hub { inner } = move h
+    std.sync.Shared.release_with(move inner) { move mtx =>
+        let st = std.sync.Mutex.into_inner(move mtx)
+        let HubState { waker, auth, .. } = move st
+        match move waker {
+            .Some(w) => w.release(),
+            .None => {},
+        }
+        match move auth {
+            .Some(a) => a.release(),
+            .None => {},
+        }
+    }
+}
+
+priv fn hub_push_dirty(mut st: HubState, conn: u64) {
+    for i in 0u64..st.dirty.len() {
+        if st.dirty[i] == conn { return }
+    }
+    st.dirty.push(conn)
+}
+
+priv fn hub_wake_opt(move w_opt: Option<std.sys.Waker>) {
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => {},
+    }
+}
+
+priv fn hub_clone_waker(st: HubState) -> Option<std.sys.Waker> {
+    match st.waker {
+        .Some(w) => Option.Some(w.share()),
+        .None => Option.None,
+    }
+}
+
+priv fn hub_enqueue_text(h: Hub, conn: u64, payload: str) {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .None)
+    let flen = frame.len()
+    let wake_opt: Option<std.sys.Waker> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let .Some(q) = st.queues.remove(conn) else {
+            return Option.None
+        }
+        if q.closing {
+            let _ = st.queues.put(conn, move q)
+            return Option.None
+        }
+        // Drop slow clients immediately when queued bytes would exceed 16 MiB so memory stays bounded.
+        if flen > MAX_OUTBOUND_QUEUE_BYTES || q.queued_bytes > MAX_OUTBOUND_QUEUE_BYTES - flen {
+            q.frames.clear()
+            q.queued_bytes = 0u64
+            q.closing = true
+        } else {
+            q.frames.push(move frame)
+            q.queued_bytes += flen
+        }
+        let _ = st.queues.put(conn, move q)
+        hub_push_dirty(mut st, conn)
+        hub_clone_waker(st)
+    }
+    hub_wake_opt(move wake_opt)
+}
+
+/// Queues `{"_tag":"Chunk","requestId":request_id,"values":values_json}` to `conn`.
+/// `values_json` must be a valid JSON array. Unknown/closed connections are ignored.
+pub fn Hub.chunk(h: Hub, conn: u64, request_id: u64, values_json: str) {
+    hub_enqueue_text(h, conn, build_chunk(request_id, values_json))
+}
+
+/// Queues `{"_tag":"Exit","requestId":request_id,"exit":{"_tag":"Success","value":value_json}}`.
+pub fn Hub.succeed(h: Hub, conn: u64, request_id: u64, value_json: str) {
+    hub_enqueue_text(h, conn, build_succeed(request_id, value_json))
+}
+
+/// Queues `{"_tag":"Exit","requestId":request_id,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error_json}]}}`.
+pub fn Hub.fail(h: Hub, conn: u64, request_id: u64, error_json: str) {
+    hub_enqueue_text(h, conn, build_fail(request_id, error_json))
+}
+
+/// Ends the request with a plain message, for failures that aren't one of the operation's own errors.
+pub fn Hub.die(h: Hub, conn: u64, request_id: u64, message: str) {
+    hub_enqueue_text(h, conn, build_die(request_id, message))
+}
+
+/// Name of the session cookie, which the screen's configuration mentions. Empty before `bind`.
+pub fn Hub.cookie_name(h: Hub) -> str {
+    std.sync.Shared.with_mutex(h.inner) { st =>
+        match st.auth {
+            .Some(a) => a.cookie_name(),
+            .None => "",
+        }
+    }
+}
+
+/// Requests closing `conn` and drops any queued outbound bytes immediately.
+pub fn Hub.close(h: Hub, conn: u64) {
+    let wake_opt: Option<std.sys.Waker> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let .Some(q) = st.queues.remove(conn) else {
+            return Option.None
+        }
+        q.frames.clear()
+        q.queued_bytes = 0u64
+        q.closing = true
+        let _ = st.queues.put(conn, move q)
+        hub_push_dirty(mut st, conn)
+        hub_clone_waker(st)
+    }
+    hub_wake_opt(move wake_opt)
+}
+
+/// Returns the initial pairing token created when the server was bound (empty if not bound yet).
+pub fn Hub.pairing_token(h: Hub) -> str {
+    let auth_opt: Option<Auth> = std.sync.Shared.with_mutex(h.inner) { st =>
+        match st.auth {
+            .Some(a) => Option.Some(a.share()),
+            .None => Option.None,
+        }
+    }
+    match move auth_opt {
+        .Some(a) => {
+            let tok = a.initial_token()
+            a.release()
+            tok
+        },
+        .None => "",
+    }
+}
+
+/// Creates and registers another one-time pairing token (returns `""` if server not bound yet).
+pub fn Hub.new_pairing_token(h: Hub) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let auth_opt: Option<Auth> = std.sync.Shared.with_mutex(h.inner) { st =>
+        match st.auth {
+            .Some(a) => Option.Some(a.share()),
+            .None => Option.None,
+        }
+    }
+    match move auth_opt {
+        .Some(a) => {
+            let res = try a.new_pairing_token()
+            a.release()
+            res?
+        },
+        .None => "",
+    }
+}
+
+/// Internal: attaches the active `Auth` handle to `Hub`.
+priv fn hub_set_auth(h: Hub, move auth: Auth) {
+    let prev: Option<Auth> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        std.mem.replace(mut st.auth, .Some(move auth))
+    }
+    match move prev {
+        .Some(old) => old.release(),
+        .None => {},
+    }
+}
+
+/// Internal: installs the WS poller's waker so Hub calls wake `epoll_wait` immediately.
+priv fn hub_set_waker(h: Hub, move waker: std.sys.Waker) {
+    let prev: Option<std.sys.Waker> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.stopping = false
+        std.mem.replace(mut st.waker, .Some(move waker))
+    }
+    match move prev {
+        .Some(old) => old.release(),
+        .None => {},
+    }
+}
+
+/// Internal: clears the waker on WS thread exit.
+priv fn hub_clear_waker(h: Hub) {
+    let prev: Option<std.sys.Waker> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        std.mem.replace(mut st.waker, .None)
+    }
+    match move prev {
+        .Some(old) => old.release(),
+        .None => {},
+    }
+}
+
+/// Internal: signals the WS poller thread to shut down and wakes it.
+priv fn hub_request_stop(h: Hub) {
+    let wake_opt = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.stopping = true
+        hub_clone_waker(st)
+    }
+    hub_wake_opt(move wake_opt)
+}
+
+/// Internal: reserves a fresh monotonically increasing connection id and creates its queue.
+priv fn hub_alloc_conn(h: Hub) -> u64 {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let id = st.next_conn_id
+        st.next_conn_id += 1u64
+        let _ = st.queues.put(id, ConnQueue { frames: [], queued_bytes: 0u64, closing: false })
+        id
+    }
+}
+
+/// Internal: removes a connection's queue once the WS thread finishes closing it.
+priv fn hub_remove_conn(h: Hub, conn: u64) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let _ = st.queues.remove(conn)
+    }
+}
+
+/// Internal: snapshot of dirty connection IDs and stopping flag.
+priv struct HubDrain {
+    priv stopping: bool,
+    priv dirty: Vec<u64>,
+}
+
+priv fn hub_take_dirty(h: Hub) -> HubDrain {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let dirty = std.mem.take(mut st.dirty)
+        HubDrain { stopping: st.stopping, dirty }
+    }
+}
+
+/// Internal: drains pending outbound frames for `conn` and reports whether `closing` was set.
+priv fn hub_drain_conn(h: Hub, conn: u64, mut out_frames: Vec<std.bytes.Bytes>) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let .Some(q) = st.queues.remove(conn) else {
+            return true
+        }
+        if q.closing {
+            q.frames.clear()
+            q.queued_bytes = 0u64
+            let _ = st.queues.put(conn, move q)
+            return true
+        }
+        let n = q.frames.len()
+        if n > 0u64 {
+            let drained = std.mem.take(mut q.frames)
+            q.queued_bytes = 0u64
+            Vec.append_move(mut out_frames, move drained)
+        }
+        let _ = st.queues.put(conn, move q)
+        false
+    }
+}

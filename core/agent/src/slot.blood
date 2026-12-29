@@ -1,0 +1,79 @@
+/// What the manager remembers about one thread's agent.
+namespace agent
+
+priv struct Turn {
+    prompt: str,
+    attachments: str = "[]",
+    /// The user asked to stop it.
+    stopping: bool,
+    /// Already sent again to a fresh process.
+    retried: bool,
+}
+
+/// A message waiting for the running turn to end.
+priv struct Queued { spec: Spec, prompt: str, attachments: str = "[]" }
+
+/// A message steered into the running turn, awaiting confirmation.
+priv struct Steer { uuid: str, message: str }
+
+/// A permission question nobody has answered.
+priv struct Question { request: str, item: str, name: str, input: str, suggestions: str }
+
+priv struct Slot {
+    /// Names this process. Messages from an older one are dropped.
+    id: u64 = 0,
+    /// What it was asked to be. `resume` is what it was started from.
+    spec: Spec,
+    /// The session it reported, once a turn has begun.
+    session: str = "",
+    /// The last transcript message uuid reported for the current session.
+    cursor: str = "",
+    pid: u32 = 0,
+    ready: bool = false,
+    /// Started able to switch to full access without a restart.
+    bypass: bool = false,
+    /// Its systemd scope, and that scope's cgroup folder once confirmed.
+    scope: str = "",
+    cgroup: str = "",
+    mark: str = "",
+    turn: Option<Turn> = .None,
+    queue: Vec<Queued> = [],
+    asked: Vec<Question> = [],
+    steers: Vec<Steer> = [],
+    steer_seq: u64 = 0,
+    background: u64 = 0,
+    /// Clock times, 0 for none.
+    asleep_since: u64 = 0,
+    idle_at: u64 = 0,
+    react_by: u64 = 0,
+    stop_by: u64 = 0,
+    /// The processes `freeze` stopped.
+    stopped: Vec<u32> = [],
+    /// Woken and not heard from since.
+    woke: bool = false,
+    /// A writer thread is busy with this process, and these lines wait for it.
+    writing: bool = false,
+    outbox: Vec<str> = [],
+    /// Numbers our control requests.
+    controls: u64 = 0,
+}
+
+priv fn asked_at(p: Slot, request: str) -> Option<u64> {
+    for i in 0..p.asked.len() {
+        if p.asked[i].request == request { return .Some(i) }
+    }
+    .None
+}
+
+priv fn steer_at(p: Slot, uuid: str) -> Option<u64> {
+    for i in 0..p.steers.len() {
+        if p.steers[i].uuid == uuid { return .Some(i) }
+    }
+    .None
+}
+
+/// Nothing is running and nothing waits for the user, so it may be put to sleep.
+priv fn is_idle(p: Slot) -> bool {
+    p.ready && p.pid > 0 && p.turn.is_none() && p.queue.is_empty() && p.asked.is_empty()
+        && p.steers.is_empty() && p.background == 0 && !p.writing && p.outbox.is_empty()
+}

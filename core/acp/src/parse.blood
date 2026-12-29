@@ -1,0 +1,643 @@
+/// Turns ACP JSON-RPC lines into messages for the manager. Pure: no process.
+/// Unknown notifications and update types are skipped safely; unknown requests produce `Refuse`.
+namespace acp
+
+/// What the threads serving the ACP process tell the manager.
+pub enum Msg {
+    Spawned { pid: u32 },
+    /// The agent's reply to a request we sent.
+    Reply { id: u64, reply: Reply },
+    /// A `session/update` notification for `session`.
+    Update { session: str, update: Update },
+    /// The agent waits for an answer to a permission or question request.
+    Ask { session: str, rpc: str, ask: Ask },
+    /// The agent asked to read a text file inside the session workspace.
+    ReadFile { session: str, rpc: str, path: str, line: Option<u64>, limit: Option<u64> },
+    /// A request we don't support (including `fs/write_text_file`, `terminal/*`, or unknown).
+    Refuse { rpc: str, method: str },
+    /// The process is gone and has been reaped.
+    Closed { message: str },
+    /// The lines handed to a writer thread have been written.
+    Wrote,
+}
+
+/// Extracted fields from any ACP JSON-RPC response.
+pub struct Reply {
+    pub has_error: bool = false,
+    pub error_code: i64 = 0,
+    pub error: str = "",
+    /// From `initialize`.
+    pub agent_version: str = "",
+    pub can_resume: bool = false,
+    pub can_load: bool = false,
+    pub can_image: bool = false,
+    pub can_audio: bool = false,
+    pub can_embedded: bool = false,
+    pub auth_methods: Vec<str> = [],
+    /// From `session/new`, `session/resume`, `session/load`.
+    pub session_id: str = "",
+    pub available_modes: Vec<str> = [],
+    pub current_mode: str = "",
+    pub config_options: str = "",
+    pub thought_config_id: str = "",
+    /// From `session/prompt`.
+    pub stop_reason: str = "",
+    pub has_usage: bool = false,
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+}
+
+pub enum Update {
+    Delta { text: str, thinking: bool },
+    Tool {
+        id: str,
+        title: str,
+        kind: str,
+        status: str,
+        raw_input: str,
+        input: str,
+        output: str,
+        has_old_text: bool,
+        has_exit_code: bool,
+        exit_code: i64,
+    },
+    Plan { text: str },
+    Usage { has_tokens: bool, input_tokens: u64, output_tokens: u64 },
+    ConfigOptions { raw_json: str, thought_config_id: str },
+    ModeUpdated { mode_id: str },
+}
+
+pub struct PermOption {
+    pub id: str,
+    pub kind: str,
+    pub name: str,
+}
+
+pub enum Ask {
+    Permission {
+        tool_call_id: str,
+        kind: str,
+        name: str,
+        input: str,
+        changed_paths: Vec<str>,
+        paths_complete: bool,
+        options: Vec<PermOption>,
+    },
+    Question {
+        tool_call_id: str,
+        question: str,
+        input: str,
+        options: Vec<PermOption>,
+    },
+}
+
+priv const TOOL_OUTPUT_LIMIT: u64 = 1048576
+priv const CUT_NOTE: str = "\n[output cut at 1 MiB]"
+
+/// Parses one JSON-RPC line onto `out`.
+pub fn parse_line(line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let method = root.str_or("method", "")?
+    if method.is_empty() {
+        if root.opt_field("id")?.is_some() {
+            parse_reply(root, mut out)?
+        }
+    } else if root.opt_field("id")?.is_some() {
+        parse_request(root, method, mut out)?
+    } else if root.opt_field("params")? is .Some(params) {
+        parse_note(method, params, mut out)?
+    }
+}
+
+priv fn raw_json(object: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if object.opt_field(key)? is .Some(value) {
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    ""
+}
+
+priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let id = root.u64_or("id", 0)?
+    let reply = Reply {}
+    if root.opt_field("error")? is .Some(err) {
+        reply.has_error = true
+        reply.error_code = err.i64_or("code", 0)?
+        reply.error = err.str_or("message", "ACP request failed")?
+    } else if root.opt_field("result")? is .Some(res) {
+        if res.kind()? is .Object {
+            if res.opt_field("agentInfo")? is .Some(info) {
+                reply.agent_version = info.str_or("version", "")?
+            }
+            if res.opt_field("agentCapabilities")? is .Some(caps) {
+                reply.can_load = caps.bool_or("loadSession", false)?
+                if caps.opt_field("sessionCapabilities")? is .Some(sc) {
+                    reply.can_resume = sc.opt_field("resume")?.is_some()
+                }
+                if caps.opt_field("promptCapabilities")? is .Some(pc) {
+                    reply.can_image = pc.bool_or("image", false)?
+                    reply.can_audio = pc.bool_or("audio", false)?
+                    reply.can_embedded = pc.bool_or("embeddedContext", false)?
+                }
+            }
+            if res.opt_field("authMethods")? is .Some(methods) {
+                let list = methods
+                while list.next_elem()? is .Some(m) {
+                    let mid = m.str_or("id", "")?
+                    if !mid.is_empty() { reply.auth_methods.push(mid) }
+                }
+            }
+            reply.session_id = res.str_or("sessionId", "")?
+            if res.opt_field("modes")? is .Some(modes) {
+                reply.current_mode = modes.str_or("currentModeId", "")?
+                if modes.opt_field("availableModes")? is .Some(list) {
+                    let each = list
+                    while each.next_elem()? is .Some(m) {
+                        let mid = m.str_or("id", "")?
+                        if !mid.is_empty() { reply.available_modes.push(mid) }
+                    }
+                }
+            }
+            if res.opt_field("configOptions")? is .Some(cfg) {
+                reply.config_options = std.text.from_utf8_lossy(cfg.raw()?)
+                reply.thought_config_id = find_thought_config_id(cfg)?
+            } else if res.opt_field("models")? is .Some(models) {
+                reply.config_options = std.text.from_utf8_lossy(models.raw()?)
+            }
+            reply.stop_reason = res.str_or("stopReason", "")?
+            if res.opt_field("usage")? is .Some(usage) {
+                if usage.kind()? is .Object {
+                    reply.has_usage = true
+                    reply.input_tokens = usage.u64_or("inputTokens", 0)?
+                    reply.output_tokens = usage.u64_or("outputTokens", 0)?
+                }
+            }
+        }
+    }
+    out.push(.Reply { id, reply })
+}
+
+priv fn find_thought_config_id(cfg: std.json.Cursor) -> str fails { std.json.Bad } {
+    let each = cfg
+    if !(each.kind()? is .Array) { return "" }
+    while each.next_elem()? is .Some(opt) {
+        if opt.str_or("category", "")? == "thought_level" {
+            let id = opt.str_or("id", "")?
+            if !id.is_empty() { return id }
+        }
+    }
+    ""
+}
+
+// Notifications.
+
+priv fn parse_note(method: str, params: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    if method != "session/update" { return }
+    let session = params.str_or("sessionId", "")?
+    let .Some(u) = params.opt_field("update")? else { return }
+    let kind = u.str_or("sessionUpdate", "")?
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        let thinking = kind == "agent_thought_chunk"
+        let text = content_text(u)?
+        if !text.is_empty() {
+            out.push(.Update { session, update: .Delta { text, thinking } })
+        }
+    } else if kind == "tool_call" || kind == "tool_call_update" {
+        let id = u.str_or("toolCallId", "")?
+        if id.is_empty() { return }
+        let title = u.str_or("title", "")?
+        let tool_kind = u.str_or("kind", "")?
+        let status = u.str_or("status", "")?
+        let raw_input = raw_json(u, "rawInput")?
+        let (has_old_text, diff_old, diff_new, diff_path, content_out) = parse_tool_content(u)?
+        // An update may leave the kind out, and only an edit carries a diff.
+        if tool_kind.is_empty() && !diff_path.is_empty() { tool_kind = "edit" }
+        let input = build_tool_input(tool_kind, title, raw_input, diff_path, diff_old, diff_new)
+        let (output, has_exit_code, exit_code) = parse_tool_output(u, content_out)?
+        out.push(.Update {
+            session,
+            update: .Tool {
+                id, title, kind: tool_kind, status, raw_input, input,
+                output: cut(output), has_old_text, has_exit_code, exit_code,
+            },
+        })
+    } else if kind == "plan" {
+        let text = format_plan_entries(u)?
+        if !text.is_empty() {
+            out.push(.Update { session, update: .Plan { text } })
+        }
+    } else if kind == "usage_update" {
+        let has_in = u.opt_field("inputTokens")?.is_some()
+        let has_out = u.opt_field("outputTokens")?.is_some()
+        out.push(.Update {
+            session,
+            update: .Usage {
+                has_tokens: has_in || has_out,
+                input_tokens: u.u64_or("inputTokens", 0)?,
+                output_tokens: u.u64_or("outputTokens", 0)?,
+            },
+        })
+    } else if kind == "config_option_update" {
+        if u.opt_field("configOptions")? is .Some(cfg) {
+            out.push(.Update {
+                session,
+                update: .ConfigOptions {
+                    raw_json: std.text.from_utf8_lossy(cfg.raw()?),
+                    thought_config_id: find_thought_config_id(cfg)?,
+                },
+            })
+        }
+    } else if kind == "current_mode_update" {
+        let mode_id = u.str_or("currentModeId", "")?
+        if !mode_id.is_empty() {
+            out.push(.Update { session, update: .ModeUpdated { mode_id } })
+        }
+    }
+}
+
+priv fn content_text(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(c) = u.opt_field("content")? else { return "" }
+    if c.kind()? is .Str { return c.as_str()? }
+    if c.kind()? is .Object {
+        if c.str_or("type", "")? == "text" { return c.str_or("text", "")? }
+    }
+    ""
+}
+
+priv fn parse_tool_content(u: std.json.Cursor) -> (bool, str, str, str, str) fails { std.json.Bad } {
+    let has_old_text = false
+    let diff_old = ""
+    let diff_new = ""
+    let diff_path = ""
+    let text = ""
+    let .Some(arr) = u.opt_field("content")? else { return (false, "", "", "", "") }
+    if !(arr.kind()? is .Array) { return (false, "", "", "", "") }
+    let each = arr
+    while each.next_elem()? is .Some(entry) {
+        let typ = entry.str_or("type", "")?
+        if typ == "content" {
+            if entry.opt_field("content")? is .Some(inner) {
+                if inner.str_or("type", "")? == "text" {
+                    let chunk = inner.str_or("text", "")?
+                    if !chunk.is_empty() {
+                        if !text.is_empty() { text.push("\n") }
+                        text.push(chunk)
+                    }
+                }
+            }
+        } else if typ == "diff" {
+            diff_path = entry.str_or("path", "")?
+            if entry.opt_field("oldText")? is .Some(old_val) {
+                if old_val.kind()? is .Str {
+                    let old_s = old_val.as_str()?
+                    if !old_s.is_empty() {
+                        has_old_text = true
+                        diff_old = old_s
+                    }
+                }
+            }
+            if entry.opt_field("newText")? is .Some(new_val) {
+                if new_val.kind()? is .Str {
+                    diff_new = new_val.as_str()?
+                }
+            }
+        }
+        if text.len() > TOOL_OUTPUT_LIMIT { break }
+    }
+    (has_old_text, diff_old, diff_new, diff_path, text)
+}
+
+priv fn first_str_key(raw: str, keys: [str]) -> str {
+    if raw.is_empty() { return "" }
+    let bytes = std.bytes.of_str(raw)
+    for key in keys {
+        let found: Option<str> = (try {
+            std.json.Cursor.new(bytes.view_of()).opt_str(key)?
+        }).ok().unwrap_or(.None)
+        if found is .Some(v) {
+            if !v.is_empty() { return v }
+        }
+    }
+    ""
+}
+
+/// Builds a JSON input string shaped for `core/chat/src/tools.blood`.
+priv fn build_tool_input(
+    kind: str,
+    title: str,
+    raw_input: str,
+    diff_path: str,
+    diff_old: str,
+    diff_new: str,
+) -> str {
+    if kind == "execute" {
+        let cmd = first_str_key(raw_input, ["CommandLine", "command", "command_line", "commandLine", "cmd"])
+        let desc = first_str_key(raw_input, ["Description", "description"])
+        if cmd.is_empty() && !title.is_empty() { cmd = title.clone() }
+        return object_of([("command", cmd), ("description", desc)])
+    }
+    if kind == "edit" || kind == "delete" || kind == "move" {
+        let path = if !diff_path.is_empty() {
+            diff_path.clone()
+        } else {
+            first_str_key(raw_input, ["file_path", "filePath", "path", "Path"])
+        }
+        let old_s = if !diff_old.is_empty() {
+            diff_old.clone()
+        } else {
+            first_str_key(raw_input, ["old_string", "oldText", "Target"])
+        }
+        let new_s = if !diff_new.is_empty() {
+            diff_new.clone()
+        } else {
+            first_str_key(raw_input, ["new_string", "newText", "content", "Content", "Replacement"])
+        }
+        if kind == "edit" && old_s.is_empty() {
+            return object_of([("file_path", path), ("content", cut(new_s))])
+        }
+        return object_of([("file_path", path), ("old_string", cut(old_s)), ("new_string", cut(new_s))])
+    }
+    if kind == "read" {
+        let path = first_str_key(raw_input, ["file_path", "filePath", "path", "Path"])
+        return object_of([("file_path", path)])
+    }
+    if kind == "fetch" {
+        let url = first_str_key(raw_input, ["url", "Url", "URL"])
+        return object_of([("url", url)])
+    }
+    if kind == "search" {
+        let query = first_str_key(raw_input, ["query", "Query", "pattern", "Pattern"])
+        if !query.is_empty() {
+            return object_of([("query", query)])
+        }
+    }
+    if !raw_input.is_empty() { raw_input.clone() } else { "{}" }
+}
+
+priv fn parse_tool_output(u: std.json.Cursor, content_out: str) -> (str, bool, i64) fails { std.json.Bad } {
+    let has_exit = false
+    let exit_code: i64 = 0
+    let output = content_out.clone()
+    if u.opt_field("rawOutput")? is .Some(ro) {
+        if ro.kind()? is .Object {
+            if ro.opt_i64("exitCode")? is .Some(c) {
+                has_exit = true
+                exit_code = c
+            } else if ro.opt_i64("exit_code")? is .Some(c) {
+                has_exit = true
+                exit_code = c
+            }
+            if output.is_empty() {
+                for key in ["combinedOutput", "combined_output", "output", "text"] {
+                    if ro.opt_str(key)? is .Some(s) {
+                        if !s.is_empty() {
+                            output = s
+                            break
+                        }
+                    }
+                }
+            }
+        } else if output.is_empty() && ro.kind()? is .Str {
+            output = ro.as_str()?
+        }
+    }
+    (output, has_exit, exit_code)
+}
+
+priv fn format_plan_entries(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(entries) = u.opt_field("entries")? else { return "" }
+    if !(entries.kind()? is .Array) { return "" }
+    let out = ""
+    let each = entries
+    while each.next_elem()? is .Some(entry) {
+        let content = entry.str_or("content", "")?
+        if content.is_empty() { continue }
+        let status = entry.str_or("status", "pending")?
+        let mark = if status == "completed" || status == "done" {
+            "[x]"
+        } else if status == "in_progress" {
+            "[-]"
+        } else {
+            "[ ]"
+        }
+        if !out.is_empty() { out.push("\n") }
+        out.push("- $mark $content")
+    }
+    out
+}
+
+// Requests from the agent.
+
+priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let rpc = raw_json(root, "id")?
+    let .Some(params) = root.opt_field("params")? else {
+        out.push(.Refuse { rpc, method: method.clone() })
+        return
+    }
+    if method == "session/request_permission" {
+        let session = params.str_or("sessionId", "")?
+        let options: Vec<PermOption> = []
+        if params.opt_field("options")? is .Some(opt_list) {
+            let each = opt_list
+            while each.next_elem()? is .Some(opt) {
+                let id = opt.str_or("optionId", "")?
+                if !id.is_empty() {
+                    options.push(PermOption {
+                        id,
+                        kind: opt.str_or("kind", "")?,
+                        name: opt.str_or("name", "")?,
+                    })
+                }
+            }
+        }
+        let tc = params.field("toolCall")?
+        let tool_call_id = tc.str_or("toolCallId", "")?
+        if antigravity_is_question(tool_call_id) {
+            let question = tc.str_or("title", "Choose an option.")?
+            let q_input = format_question_input(question, options)
+            out.push(.Ask { session, rpc, ask: .Question { tool_call_id, question, input: q_input, options } })
+            return
+        }
+        let kind = tc.str_or("kind", "")?
+        let title = tc.str_or("title", "")?
+        let raw_input = raw_json(tc, "rawInput")?
+        let (has_old_text, diff_old, diff_new, diff_path, _) = parse_tool_content(tc)?
+        let input = build_tool_input(kind, title, raw_input, diff_path, diff_old, diff_new)
+        let name = antigravity_tool_name(kind, title, has_old_text)
+        let (changed_paths, paths_complete) = collect_changed_paths(tc, raw_input)?
+        out.push(.Ask { session, rpc, ask: .Permission { tool_call_id, kind, name, input, changed_paths, paths_complete, options } })
+        return
+    }
+    if method == "fs/read_text_file" {
+        let session = params.str_or("sessionId", "")?
+        let path = params.str_or("path", "")?
+        let line: Option<u64> = if params.opt_field("line")? is .Some(lv) {
+            if lv.kind()? is .Number { .Some(lv.as_u64()?) } else { .None }
+        } else { .None }
+        let limit: Option<u64> = if params.opt_field("limit")? is .Some(lv) {
+            if lv.kind()? is .Number { .Some(lv.as_u64()?) } else { .None }
+        } else { .None }
+        out.push(.ReadFile { session, rpc, path, line, limit })
+        return
+    }
+    // `fs/write_text_file`, `terminal/*`, and unknown requests are refused with -32601.
+    out.push(.Refuse { rpc, method: method.clone() })
+}
+
+priv fn collect_changed_paths(tc: std.json.Cursor, raw_input: str) -> (Vec<str>, bool) fails { std.json.Bad } {
+    let paths: Vec<str> = []
+    let complete = true
+    if tc.opt_field("locations")? is .Some(locs) {
+        if locs.kind()? is .Array {
+            let each = locs
+            while each.next_elem()? is .Some(loc) {
+                let p = loc.str_or("path", "")?
+                if p.is_empty() { complete = false } else { paths.push(p) }
+            }
+        }
+    }
+    if tc.opt_field("content")? is .Some(arr) {
+        if arr.kind()? is .Array {
+            let each = arr
+            while each.next_elem()? is .Some(entry) {
+                let typ = entry.str_or("type", "")?
+                if typ == "diff" {
+                    let p = entry.str_or("path", "")?
+                    if p.is_empty() { complete = false } else { paths.push(p) }
+                } else if typ != "content" && typ != "terminal" {
+                    complete = false
+                }
+            }
+        }
+    }
+    if !raw_input.is_empty() {
+        for key in ["path", "filePath", "file_path"] {
+            let p = first_str_key(raw_input, [key.clone()])
+            if !p.is_empty() { paths.push(p) }
+        }
+    }
+    (paths, complete)
+}
+
+/// Formats an Antigravity native question (`interaction_*`) as Claude's `AskUserQuestion` input.
+priv fn format_question_input(question: str, options: Vec<PermOption>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"questions":[{"question":"#)
+    std.json.push_str(mut out, question)
+    out.push_str(r#","header":"Question","options":["#)
+    for i in 0..options.len() {
+        if i > 0 { out.push_str(",") }
+        let label = if options[i].name.trim().is_empty() { options[i].id.clone() } else { options[i].name.trim() }
+        out.push_str(r#"{"label":"#)
+        std.json.push_str(mut out, label)
+        out.push_str(r#","description":"#)
+        std.json.push_str(mut out, label)
+        out.push_str("}")
+    }
+    out.push_str(r#"],"multiSelect":false}]}"#)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Resolves an answer to an ACP permission or question request into the `result` JSON object.
+priv fn permission_result(ask: Ask, allow: bool, for_session: bool, message: str) -> str {
+    match ask {
+        .Permission { options, .. } => {
+            if !allow {
+                if pick_option_id(options, ["reject_once", "reject_always"]) is .Some(id) {
+                    return "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_string(id)}}}"
+                }
+                return r#"{"outcome":{"outcome":"cancelled"}}"#
+            }
+            let prefs = if for_session {
+                ["allow_always", "allow_once"]
+            } else {
+                ["allow_once", "allow_always"]
+            }
+            if pick_option_id(options, prefs) is .Some(id) {
+                return "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_string(id)}}}"
+            }
+            // Never pick an option we don't know: it could be a refusal, or allow more than was asked.
+            r#"{"outcome":{"outcome":"cancelled"}}"#
+        },
+        .Question { tool_call_id, question, options, .. } => {
+            if !allow { return r#"{"outcome":{"outcome":"cancelled"}}"# }
+            match match_question_option(message, tool_call_id, question, options) {
+                .Some(id) => "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_string(id)}}}",
+                .None => r#"{"outcome":{"outcome":"cancelled"}}"#,
+            }
+        },
+    }
+}
+
+priv fn pick_option_id(options: Vec<PermOption>, kinds: [str]) -> Option<str> {
+    for want in kinds {
+        for opt in options {
+            if opt.kind == want && !opt.id.is_empty() { return .Some(opt.id.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn match_question_option(message: str, tool_call_id: str, question: str, options: Vec<PermOption>) -> Option<str> {
+    let val = first_answer_value(message, question, tool_call_id)
+    if val.is_empty() { return .None }
+    for opt in options {
+        if opt.id == val { return .Some(opt.id.clone()) }
+    }
+    let matched: Option<str> = .None
+    let hits: u64 = 0
+    for opt in options {
+        let label = if opt.name.trim().is_empty() { opt.id.clone() } else { opt.name.trim() }
+        if label == val {
+            matched = .Some(opt.id.clone())
+            hits += 1
+        }
+    }
+    if hits == 1 { matched } else { .None }
+}
+
+priv fn first_answer_value(message: str, question: str, tool_call_id: str) -> str {
+    let trimmed = message.trim()
+    if trimmed.is_empty() { return "" }
+    if !trimmed.starts_with("{") { return trimmed }
+    let bytes = std.bytes.of_str(trimmed)
+    let found: Option<str> = (try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        for key in [question.clone(), tool_call_id.clone()] {
+            if key.is_empty() { continue }
+            if root.opt_field(key)? is .Some(v) {
+                if v.kind()? is .Str { return v.as_str()? }
+                if v.kind()? is .Array {
+                    let each = v
+                    if each.next_elem()? is .Some(first) {
+                        if first.kind()? is .Str { return first.as_str()? }
+                    }
+                }
+            }
+        }
+        ""
+    }).ok()
+    found ?? ""
+}
+
+// Helpers.
+
+priv fn cut(text: str) -> str {
+    if text.len() <= TOOL_OUTPUT_LIMIT { return text.clone() }
+    let kept = text[0..text.floor_char_boundary(TOOL_OUTPUT_LIMIT)].clone()
+    kept.push(CUT_NOTE)
+    kept
+}
+
+priv fn object_of(pairs: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for (key, value) in pairs {
+        if value.is_empty() { continue }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        std.json.push_str(mut out, value)
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,115 @@
+/// Small JSON writing and input-parsing helpers built on `std.json`.
+namespace work
+
+/// Builds a JSON value directly into one byte buffer without intermediate string allocations.
+pub struct JsonBuf {
+    priv buf: std.bytes.Bytes,
+}
+
+pub fn JsonBuf.new(cap: u64) -> JsonBuf {
+    JsonBuf { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn JsonBuf.raw(mut j: JsonBuf, s: str) {
+    j.buf.push_str(s)
+}
+
+pub fn JsonBuf.byte(mut j: JsonBuf, b: u8) {
+    j.buf.push_byte(b)
+}
+
+pub fn JsonBuf.str_val(mut j: JsonBuf, s: str) {
+    std.json.push_str(mut j.buf, s)
+}
+
+pub fn JsonBuf.str_bytes(mut j: JsonBuf, b: [u8]) {
+    std.json.push_str_bytes(mut j.buf, b)
+}
+
+pub fn JsonBuf.u64_val(mut j: JsonBuf, v: u64) {
+    j.buf.push_u64(v)
+}
+
+pub fn JsonBuf.i64_val(mut j: JsonBuf, v: i64) {
+    j.buf.push_i64(v)
+}
+
+pub fn JsonBuf.bool_val(mut j: JsonBuf, v: bool) {
+    j.buf.push_str(if v { "true" } else { "false" })
+}
+
+pub fn JsonBuf.null_val(mut j: JsonBuf) {
+    j.buf.push_str("null")
+}
+
+pub fn JsonBuf.opt_str(mut j: JsonBuf, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut j.buf, s),
+        .None => j.buf.push_str("null"),
+    }
+}
+
+pub fn JsonBuf.key(mut j: JsonBuf, comma: bool, name: str) {
+    if comma { j.buf.push_byte(',') }
+    std.json.push_str(mut j.buf, name)
+    j.buf.push_byte(':')
+}
+
+pub fn JsonBuf.into_str(move j: JsonBuf) -> str {
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move j.buf)
+    std.sys.decode_utf8_lossy(raw)
+}
+
+/// Returns UTF-8 bytes for a payload string, defaulting empty/whitespace payloads to `{}`.
+pub fn payload_bytes(payload_json: str) -> Vec<u8> {
+    if payload_json.trim().is_empty() {
+        std.bytes.of_str("{}")
+    } else {
+        std.bytes.of_str(payload_json)
+    }
+}
+
+/// Parses `src` as a JSON object cursor borrowing `src`.
+pub fn parse_payload(src: [u8]) -> std.json.Cursor from { src } fails { WorkError } {
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        e => fail json_error("invalid JSON payload", e),
+    }
+    if !(k is std.json.Kind.Object) {
+        fail make_error(.BadInput, "JSON payload must be an object")
+    }
+    c
+}
+
+pub fn opt_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { WorkError } {
+    try {
+        c.opt_str(key)?
+    } catch {
+        e => fail json_error("invalid field '$key'", e),
+    }
+}
+
+pub fn req_str_field(c: std.json.Cursor, key: str) -> str fails { WorkError } {
+    match opt_str_field(c, key)? {
+        .Some(s) => s,
+        .None => fail make_error(.BadInput, "missing required string field '$key'"),
+    }
+}
+
+pub fn bool_field(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { WorkError } {
+    try {
+        c.bool_or(key, fallback)?
+    } catch {
+        e => fail json_error("invalid field '$key'", e),
+    }
+}
+
+pub fn u64_field(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { WorkError } {
+    try {
+        c.u64_or(key, fallback)?
+    } catch {
+        e => fail json_error("invalid field '$key'", e),
+    }
+}

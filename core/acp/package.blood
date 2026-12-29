@@ -1,0 +1,7 @@
+/// Runs agents speaking the Agent Client Protocol (JSON-RPC over stdin/stdout).
+Package {
+    name: "acp"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "shape", caps: [] }, Dep { name: "attach", caps: [.Clock, .Fs, .Random] }]
+}

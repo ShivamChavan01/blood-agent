@@ -1,0 +1,99 @@
+/// Pure unit tests for ACP parsing, Antigravity helpers, model picker JSON, and client files.
+namespace acp
+
+test "parses recorded antigravity initialize response" {
+    let line = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true},"sessionCapabilities":{"list":{},"resume":{}},"auth":{"logout":{}}},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"oauth-business","name":"Log in with Gemini Enterprise"},{"id":"gemini-api-key","name":"Gemini API key"}],"agentInfo":{"name":"antigravity-acp","title":"Google Antigravity","version":"agy_acp_server_1.1.1"}}}"#
+    let out: Vec<Msg> = []
+    parse_line(std.bytes.of_str(line).view_of(), mut out)?
+    assert out.len() == 1
+    let .Reply { id, reply } = out[0].clone() else { assert false; return }
+    assert id == 1
+    assert !reply.has_error
+    assert reply.agent_version == "agy_acp_server_1.1.1"
+    assert reply.can_resume
+    assert reply.can_load
+    assert reply.can_image
+    assert reply.can_audio
+    assert reply.can_embedded
+    assert reply.auth_methods.len() == 3
+    assert !antigravity_supports_steering(reply.agent_version)
+    assert antigravity_supports_steering("1.5.0")
+    assert antigravity_supports_steering("v1.5.26")
+    assert !antigravity_serves_t3_code("1.4.9")
+    assert antigravity_serves_t3_code("1.5.1")
+}
+
+test "auth method fallback and sign-in error classification" {
+    assert antigravity_auth_method("oauth-business", ["oauth-personal"]) == "oauth-personal"
+    assert antigravity_auth_method("oauth-business", ["oauth-personal", "oauth-business"]) == "oauth-business"
+    assert(antigravity_is_sign_in_error(-32000, "whatever"))
+    assert(antigravity_is_sign_in_error(-32603, "No browser available to sign in"))
+    assert(!antigravity_is_sign_in_error(-32601, "Method not found"))
+}
+
+test "session mode mapping matches Antigravity quirks" {
+    assert antigravity_session_mode("full-access", ["default", "plan", "auto"]) == "default"
+    assert antigravity_session_mode("auto-accept-edits", ["default", "auto"]) == "default"
+    assert antigravity_session_mode("auto", ["default", "auto"]) == "auto"
+    assert antigravity_session_mode("auto", ["default"]) == "default"
+    assert antigravity_session_mode("plan", ["default", "plan"]) == "plan"
+    assert antigravity_session_mode("plan", ["default"]) == "default"
+}
+
+test "builds provider entry and models from session configOptions" {
+    let cfg = r#"[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"gemini-3.8-flash","options":[{"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"},{"value":"gemini-3.8-pro","name":"Gemini 3.8 Pro"}]},{"id":"thought_level","category":"thought_level","name":"Thinking","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]"#
+    let entry = antigravity_provider_entry("1.5.26", "2026-12-29T00:00:00Z", "/home/u", cfg, "")
+    assert(entry.contains(r#""instanceId":"antigravity""#))
+    assert(entry.contains(r#""driver":"antigravity""#))
+    assert(entry.contains(r#""version":"1.5.26""#))
+    assert(entry.contains(r#""slug":"gemini-3.8-flash""#))
+    assert(entry.contains(r#""isDefault":true"#))
+    assert(entry.contains(r#""id":"thought_level""#))
+    assert(entry.contains(r#""role":"reasoning""#))
+    let legacy = r#"{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model One"}]}"#
+    let models = antigravity_models_from_session(legacy)
+    assert(models.contains(r#""slug":"m1""#))
+}
+
+test "unknown notifications are ignored and unknown requests refused" {
+    let out: Vec<Msg> = []
+    parse_line(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"vendor/event","params":{}}"#).view_of(), mut out)?
+    parse_line(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"mystery"}}}"#).view_of(), mut out)?
+    assert out.len() == 0
+    parse_line(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":7,"method":"fs/write_text_file","params":{"sessionId":"s1","path":"/x","content":"y"}}"#).view_of(), mut out)?
+    parse_line(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":8,"method":"terminal/create","params":{"sessionId":"s1"}}"#).view_of(), mut out)?
+    assert out.len() == 2
+    assert(out[0] is .Refuse { rpc: "7", method: "fs/write_text_file" })
+    assert(out[1] is .Refuse { rpc: "8", method: "terminal/create" })
+}
+
+test "tool name mapping matches core/chat/src/tools.blood" {
+    assert antigravity_tool_name("execute", "Run ls", false) == "Bash"
+    assert antigravity_tool_name("edit", "Edit file", true) == "Edit"
+    assert antigravity_tool_name("edit", "Write file", false) == "Write"
+    assert antigravity_tool_name("read", "Read file", false) == "Read"
+    assert antigravity_tool_name("search", "Grep", false) == "Grep"
+    assert antigravity_tool_name("search", "Web Search", false) == "WebSearch"
+    assert antigravity_tool_name("fetch", "Fetch URL", false) == "WebFetch"
+    assert antigravity_tool_name("other", "Run mcp_docs_find?", false) == "mcp__docs__find"
+}
+
+test "fs/read_text_file enforces workspace root, line/limit, and rejects NUL" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/acp-files-test-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let sample = std.path.join(dir, "sample.txt")
+        std.sys.Fs.write(sample, std.bytes.of_str("line1\nline2\nline3\nline4"))?
+        let bin = std.path.join(dir, "bin.dat")
+        std.sys.Fs.write(bin, [65u8, 0u8, 66u8])?
+        let sliced = read_client_text_file(dir, [dir.clone()], "sample.txt", .Some(2), .Some(2))?
+        assert sliced == "line2\nline3"
+        let outside = handle_read_text_file("9", dir, [dir.clone()], "/etc/hosts", .None, .None)
+        assert outside.contains("-32602")
+        let nul_res = handle_read_text_file("10", dir, [dir.clone()], "bin.dat", .None, .None)
+        assert nul_res.contains("-32602")
+        let _ = try std.sys.Fs.remove(sample)
+        let _ = try std.sys.Fs.remove(bin)
+        let _ = try std.sys.Fs.remove(dir)
+    }
+}

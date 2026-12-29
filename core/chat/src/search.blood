@@ -1,0 +1,647 @@
+/// Full-text search over thread titles and message text using `bsqlite` FTS5
+/// (`content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 1'`).
+/// Message text is never held in memory: FTS5 returns candidate doc ids, and only those
+/// rows are read from `entity` to grade matches and build 240-character snippets.
+namespace chat
+
+const SEARCH_MAX_LIMIT: u64 = 50
+const SEARCH_DEFAULT_LIMIT: u64 = 20
+const SEARCH_CANDIDATE_LIMIT: u64 = 250
+const SEARCH_SNIPPET_MAX_LEN: u64 = 240
+const SEARCH_SNIPPET_LEAD: u64 = 24
+const SEARCH_NEAR_SPAN: u64 = 120
+const SEARCH_OLDER_SETTLED_TITLE_LIMIT: u64 = 15
+
+/// One staged search index update waiting to be committed.
+struct SearchMsgUpdate {
+    thread: str,
+    message_id: str,
+    source: str,
+    created_at: str,
+    body: str,
+}
+
+/// Remove non-ASCII/punctuation safely and split a query into lowercase word tokens.
+priv fn query_tokens(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < query.len() {
+        let d = std.text.decode_char(query, i)
+        let ch = d.c
+        let is_word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch >= 0x80u32
+        if is_word {
+            if ch >= 'A' && ch <= 'Z' {
+                cur.push_byte((ch + 32).to_u8())
+            } else {
+                cur.push(query[i..i + d.len])
+            }
+        } else if cur.len() != 0 {
+            out.push(cur.clone())
+            cur = ""
+        }
+        i += d.len
+    }
+    if cur.len() != 0 { out.push(cur) }
+    out
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_word_boundary_at(text: str, pos: u64) -> bool {
+    if pos == 0 || pos >= text.len() { return true }
+    let b = text.byte(pos)
+    if b >= 0x80u8 { return false }
+    !is_ascii_word_byte(b)
+}
+
+/// Build a safe `bsqlite` FTS5 MATCH string from normalized tokens.
+/// Returns `""` when there are no searchable tokens.
+priv fn fts_match_query(tokens: [str], exact: bool) -> str {
+    if tokens.len() == 0 { return "" }
+    if exact && tokens.len() > 1 {
+        let phrase = ""
+        for i in 0..tokens.len() {
+            if i != 0 { phrase.push(" ") }
+            phrase.push(tokens[i])
+        }
+        return "\"${phrase}\""
+    }
+    let parts: Vec<str> = []
+    for t in tokens {
+        if t.len() == 0 { continue }
+        let term = if exact { "\"${t}\"" } else { "\"${t}\"*" }
+        parts.push(term)
+    }
+    std.text.join(parts, " ")
+}
+
+/// ASCII-fold a string to lowercase, replacing curly apostrophes and keeping UTF-8 intact.
+priv fn fold_search_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strip markdown emphasis/code delimiters and collapse whitespace runs into single spaces.
+priv fn clean_snippet_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            i += 1
+        } else if b == '`' {
+            i += 1
+        } else if b == '*' && i + 1 < s.len() && s.byte(i + 1) == '*' {
+            i += 2
+        } else {
+            out.push_byte(b)
+            prev_space = false
+            i += 1
+        }
+    }
+    let res = std.text.from_utf8_lossy(out.view_of()).trim()
+    res
+}
+
+/// Best match quality for `token` inside `haystack` (already lowercased), plus first match offset.
+/// Returns `(quality, offset)` where quality is 1.0 (whole), 0.8 (prefix), or 0.3 (mid-word).
+priv fn find_token_match(haystack: str, token: str) -> Option<(f64, u64)> {
+    let from: u64 = 0
+    let best_q: f64 = 0.0
+    let best_at: u64 = 0
+    let found = false
+    loop {
+        if from >= haystack.len() { break }
+        let at = (try haystack.find_from(token, from)).ok() ?? break
+        let end = at + token.len()
+        let left_ok = at == 0 || is_word_boundary_at(haystack, at - 1)
+        let right_ok = is_word_boundary_at(haystack, end)
+        let q: f64 = if left_ok && right_ok {
+            1.0
+        } else if left_ok {
+            0.8
+        } else {
+            0.3
+        }
+        if !found || q > best_q {
+            found = true
+            best_q = q
+            best_at = at
+            if q == 1.0 { return .Some((q, at)) }
+        }
+        from = at + 1
+    }
+    if found { .Some((best_q, best_at)) } else { .None }
+}
+
+/// Grade a message body against normalized query tokens. Returns `(quality, offset)` or `None`.
+priv fn grade_message(text: str, tokens: [str], phrase: str, exact: bool) -> Option<(f64, u64)> {
+    if tokens.len() == 0 { return .None }
+    let hay = fold_search_text(text)
+    let min_q: f64 = 1.0
+    let first_off: u64 = 0
+    let max_off: u64 = 0
+    let seen = false
+    for t in tokens {
+        let .Some((q, off)) = find_token_match(hay, t) else { return .None }
+        if exact && q < 1.0 { return .None }
+        if q < min_q { min_q = q }
+        if !seen {
+            first_off = off
+            max_off = off
+            seen = true
+        } else {
+            if off < first_off { first_off = off }
+            if off > max_off { max_off = off }
+        }
+    }
+    if phrase.len() != 0 {
+        if (try hay.find(phrase)).ok() is .Some(at) {
+            return .Some((min_q + 0.25, at))
+        }
+        if exact { return .None }
+    }
+    if tokens.len() > 1 && max_off - first_off <= SEARCH_NEAR_SPAN {
+        return .Some((min_q + 0.1, first_off))
+    }
+    .Some((min_q, first_off))
+}
+
+/// Build a single-line snippet at most 240 chars with the match near the start.
+priv fn build_snippet(raw_text: str, tokens: [str], phrase: str) -> str {
+    let cleaned = clean_snippet_text(raw_text)
+    if cleaned.len() <= SEARCH_SNIPPET_MAX_LEN { return cleaned }
+    let hay = fold_search_text(cleaned)
+    let match_at: u64 = 0
+    if phrase.len() != 0 {
+        match_at = (try hay.find(phrase)).ok() ?? 0
+    } else if tokens.len() != 0 {
+        match_at = (try hay.find(tokens[0])).ok() ?? 0
+    }
+    let start: u64 = if match_at > SEARCH_SNIPPET_LEAD { match_at - SEARCH_SNIPPET_LEAD } else { 0 }
+    if start > 0 {
+        // Back up slightly to avoid starting mid-word when close.
+        let back = start
+        while back > 0 && start - back < 12 && !is_word_boundary_at(cleaned, back - 1) {
+            back -= 1
+        }
+        if is_word_boundary_at(cleaned, back) || back == 0 { start = back }
+        start = cleaned.floor_char_boundary(start)
+    }
+    let prefix = if start > 0 { "…" } else { "" }
+    let avail = SEARCH_SNIPPET_MAX_LEN - prefix.len() - 1
+    let end = start + avail
+    if end >= cleaned.len() {
+        let slice = cleaned[start..cleaned.len()]
+        return "${prefix}${slice}"
+    }
+    let safe_end = cleaned.floor_char_boundary(end)
+    let slice = cleaned[start..safe_end]
+    "${prefix}${slice}…"
+}
+
+/// Parse a `str` array field like `projectIds` from JSON payload.
+priv fn str_list_field(payload: str, name: str) -> Option<Vec<str>> {
+    let raw = raw_field(payload, name)
+    if raw.len() == 0 || raw == "null" { return .None }
+    let bytes = std.bytes.of_str(raw)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(elem) {
+            let v = elem.as_str()?.trim()
+            if v.len() != 0 { out.push(v) }
+        }
+        Option.Some(out)
+    }).ok().unwrap_or(.None)
+}
+
+/// Insert a brand new document into `search_doc` + `search_fts` without checking for an old row.
+priv fn insert_search_doc_new(
+    mut db: bsqlite.Database,
+    next_doc_id: i64,
+    doc_key: str,
+    thread: str,
+    kind: str,
+    message_id: str,
+    source: str,
+    created_at: str,
+    title: str,
+    body: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = next_doc_id + 1
+    run(mut db, "INSERT INTO search_doc(doc_id,doc_key,thread,kind,message_id,source,created_at) VALUES(?,?,?,?,?,?,?)", [
+        bsqlite.OwnedVal.Int(id),
+        text(doc_key),
+        text(thread),
+        text(kind),
+        text(message_id),
+        text(source),
+        text(created_at),
+    ])?
+    run(mut db, "INSERT INTO search_fts(rowid,title,body) VALUES(?,?,?)", [
+        bsqlite.OwnedVal.Int(id),
+        text(title),
+        text(body),
+    ])?
+    id
+}
+
+/// Upsert one document in `search_doc` + `search_fts`.
+fn upsert_search_doc(
+    mut db: bsqlite.Database,
+    next_doc_id: i64,
+    doc_key: str,
+    thread: str,
+    kind: str,
+    message_id: str,
+    source: str,
+    created_at: str,
+    title: str,
+    body: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existing = db.query_params("SELECT doc_id FROM search_doc WHERE doc_key = ?", [text(doc_key)])?
+    for r in existing.rows {
+        let old_id = r.vals[0].as_i64() ?? 0
+        if old_id > 0 {
+            run(mut db, "DELETE FROM search_fts WHERE rowid = ?", [bsqlite.OwnedVal.Int(old_id)])?
+            run(mut db, "DELETE FROM search_doc WHERE doc_id = ?", [bsqlite.OwnedVal.Int(old_id)])?
+        }
+    }
+    insert_search_doc_new(mut db, next_doc_id, doc_key, thread, kind, message_id, source, created_at, title, body)?
+}
+
+fn delete_thread_search_docs(mut db: bsqlite.Database, thread: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT doc_id FROM search_doc WHERE thread = ?", [text(thread)])?
+    for r in rows.rows {
+        let doc_id = r.vals[0].as_i64() ?? 0
+        if doc_id > 0 {
+            run(mut db, "DELETE FROM search_fts WHERE rowid = ?", [bsqlite.OwnedVal.Int(doc_id)])?
+        }
+    }
+    run(mut db, "DELETE FROM search_doc WHERE thread = ?", [text(thread)])?
+}
+
+priv fn should_index_message_json(json: str) -> bool {
+    if raw_field(json, "streaming") == "true" { return false }
+    let role = field(json, "role")
+    if role == "assistant" { return true }
+    if role == "user" {
+        let by = field(json, "createdBy")
+        return by.len() == 0 || by == "user"
+    }
+    false
+}
+
+/// Populate `search_doc` and `search_fts` once for databases created before schema version 3.
+fn migrate_search_v3(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let saved = column(mut db, "SELECT value FROM meta WHERE key = 'schema_version'", [])?
+    let version: u64 = (try std.num.parse_u64(saved.get_cloned(0) ?? "1")).ok().unwrap_or(1)
+    let max_rows = db.query_params("SELECT coalesce(max(doc_id), 0) FROM search_doc", [])?
+    let next_id: i64 = 0
+    for r in max_rows.rows {
+        next_id = r.vals[0].as_i64() ?? 0
+    }
+    if version >= 3 { return next_id }
+
+    // Index existing thread titles in bounded batches.
+    let last_t_rowid: i64 = 0
+    let fresh = next_id == 0
+    loop {
+        let batch = db.query_params("SELECT rowid, id, json FROM thread WHERE rowid > ? ORDER BY rowid LIMIT 2000", [bsqlite.OwnedVal.Int(last_t_rowid)])?
+        if batch.rows.len() == 0 { break }
+        let _ = db.exec("BEGIN")?
+        let done = false
+        defer {
+            if !done && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        }
+        for r in batch.rows {
+            last_t_rowid = r.vals[0].as_i64() ?? last_t_rowid
+            let tid = r.vals[1].as_str() ?? ""
+            let json = r.vals[2].as_str() ?? ""
+            let tjson = raw_field(json, "thread")
+            if tjson.len() == 0 || (raw_field(tjson, "deletedAt") != "null" && raw_field(tjson, "deletedAt").len() != 0) { continue }
+            let title = field(tjson, "title")
+            if tid.len() == 0 || title.len() == 0 { continue }
+            next_id = if fresh {
+                insert_search_doc_new(mut db, next_id, "t\n${tid}", tid, "title", "", "title", field(tjson, "createdAt"), title, "")?
+            } else {
+                upsert_search_doc(mut db, next_id, "t\n${tid}", tid, "title", "", "title", field(tjson, "createdAt"), title, "")?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        done = true
+        if batch.rows.len() < 2000 { break }
+    }
+
+    // Index existing non-streaming user/assistant messages in bounded batches without holding texts in RAM.
+    let last_m_rowid: i64 = 0
+    loop {
+        let batch = db.query_params("SELECT rowid, thread, json FROM entity WHERE kind = 'message' AND rowid > ? ORDER BY rowid LIMIT 2000", [bsqlite.OwnedVal.Int(last_m_rowid)])?
+        if batch.rows.len() == 0 { break }
+        let _ = db.exec("BEGIN")?
+        let done = false
+        defer {
+            if !done && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        }
+        for r in batch.rows {
+            last_m_rowid = r.vals[0].as_i64() ?? last_m_rowid
+            let tid = r.vals[1].as_str() ?? ""
+            let json = r.vals[2].as_str() ?? ""
+            if tid.len() == 0 || !should_index_message_json(json) { continue }
+            let mid = field(json, "id")
+            let body = field(json, "text")
+            if mid.len() == 0 || body.trim().len() == 0 { continue }
+            let role = field(json, "role")
+            let created = field(json, "createdAt")
+            next_id = if fresh {
+                insert_search_doc_new(mut db, next_id, "m\n${tid}\n${mid}", tid, "message", mid, role, created, "", body)?
+            } else {
+                upsert_search_doc(mut db, next_id, "m\n${tid}\n${mid}", tid, "message", mid, role, created, "", body)?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        done = true
+        if batch.rows.len() < 2000 { break }
+    }
+
+    put_keyed(mut db, "meta", "schema_version", "3")?
+    next_id
+}
+
+struct SearchMatchRow {
+    thread_id: str,
+    project_id: str,
+    source: str,
+    snippet: str,
+    created_at: str,
+    quality: f64,
+    hits: u64,
+    message_id: str,
+}
+
+priv fn format_search_match(m: SearchMatchRow) -> str {
+    let created = if m.created_at.len() == 0 { "null" } else { quote(m.created_at) }
+    "{\"threadId\":${quote(m.thread_id)},\"projectId\":${quote(m.project_id)},\"source\":${quote(m.source)},\"snippet\":${quote(m.snippet)},\"messageCreatedAt\":${created},\"quality\":${m.quality},\"hits\":${m.hits},\"messageId\":${quote(m.message_id)}}"
+}
+
+priv fn parse_search_query(raw: str) -> (str, Vec<str>, bool) {
+    let trimmed = raw.trim()
+    let exact = trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"")
+    let inner = if exact { trimmed[1..trimmed.len() - 1].trim() } else { trimmed }
+    let tokens = query_tokens(inner)
+    let phrase = if tokens.len() > 1 { fold_search_text(inner) } else { "" }
+    (phrase, tokens, exact)
+}
+
+priv fn project_allowed(projects: Option<Vec<str>>, project_id: str) -> bool {
+    let .Some(list) = projects else { return true }
+    list.contains(project_id)
+}
+
+priv fn search_error(message: str) -> str {
+    "{\"_tag\":\"OrchestrationSearchThreadsError\",\"message\":${quote(message)}}"
+}
+
+/// Answer `orchestration.searchThreads` using FTS5.
+/// Returns `(ok, json_body)`.
+pub fn Chat.search_threads(mut chat: Chat, payload: str) -> (bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let raw_query = field(payload, "query").trim()
+    if raw_query.len() < 2 {
+        return (false, search_error("Search query must be at least 2 characters."))
+    }
+    let clipped_query = clip(raw_query, 200)
+    let requested_limit = (try std.num.parse_u64(raw_field(payload, "limit"))).ok().unwrap_or(SEARCH_DEFAULT_LIMIT)
+    let limit = if requested_limit == 0 {
+        SEARCH_DEFAULT_LIMIT
+    } else if requested_limit > SEARCH_MAX_LIMIT {
+        SEARCH_MAX_LIMIT
+    } else {
+        requested_limit
+    }
+    let project_filter = str_list_field(payload, "projectIds")
+    let older_before = field(payload, "olderSettledBefore")
+    let titles_only = raw_field(payload, "titlesOnly") == "true"
+    let (phrase, tokens, exact) = parse_search_query(clipped_query)
+    if tokens.len() == 0 {
+        return (true, "{\"matches\":[]}")
+    }
+
+    let matches: Vec<SearchMatchRow> = []
+    let hit_counts: Map<str, u64> = Map.new()
+    let best_by_thread: Map<str, SearchMatchRow> = Map.new()
+    let message_thread_ids: Vec<str> = []
+
+    if !titles_only {
+        let fts_q = fts_match_query(tokens.view_of(), exact)
+        if fts_q.len() != 0 {
+            let candidates = chat.db.query_params(
+                "SELECT d.thread, d.message_id, d.source, d.created_at FROM search_doc d JOIN search_fts f ON d.doc_id = f.rowid WHERE d.kind = 'message' AND body MATCH ? ORDER BY d.doc_id DESC LIMIT ?",
+                [text(fts_q), bsqlite.OwnedVal.Int(SEARCH_CANDIDATE_LIMIT.to_i64())],
+            )?
+            for r in candidates.rows {
+                let tid = r.vals[0].as_str() ?? ""
+                let .Some(row) = chat.rows.get_view(tid) else { continue }
+                if row.thread.archived_at.is_some() || row.thread.deleted_at.is_some() { continue }
+                if !project_allowed(project_filter.clone(), row.thread.project_id) { continue }
+                let mid = r.vals[1].as_str() ?? ""
+                let .Some(mjson) = saved_entity(mut chat, tid, "message", mid)? else { continue }
+                let body = field(mjson, "text")
+                let .Some((quality, _)) = grade_message(body, tokens.view_of(), phrase, exact) else { continue }
+                let count = (hit_counts.lookup(tid) ?? 0) + 1
+                hit_counts.insert(tid.clone(), count)
+                let src = r.vals[2].as_str() ?? "user"
+                let created = r.vals[3].as_str() ?? ""
+                let replace = match best_by_thread.get_view(tid) {
+                    .Some(old) => quality > old.quality || (quality == old.quality && created.cmp(old.created_at) == .Greater),
+                    .None => true,
+                }
+                if replace {
+                    let snippet = build_snippet(body, tokens.view_of(), phrase)
+                    best_by_thread.insert(tid.clone(), SearchMatchRow {
+                        thread_id: tid.clone(),
+                        project_id: row.thread.project_id.clone(),
+                        source: src,
+                        snippet,
+                        created_at: created,
+                        quality,
+                        hits: count,
+                        message_id: mid,
+                    })
+                }
+            }
+            for tid in best_by_thread.keys_view() {
+                let .Some(m) = best_by_thread.lookup(tid) else { continue }
+                m.hits = hit_counts.lookup(tid) ?? 1
+                matches.push(move m)
+            }
+            matches.sort_by { a, b =>
+                if a.quality > b.quality {
+                    .Less
+                } else if a.quality < b.quality {
+                    .Greater
+                } else {
+                    b.created_at.cmp(a.created_at)
+                }
+            }
+            while matches.len() > limit {
+                let _ = try matches.pop()
+            }
+            for m in matches {
+                message_thread_ids.push(m.thread_id.clone())
+            }
+        }
+    }
+
+    let match_parts: Vec<str> = []
+    for m in matches {
+        match_parts.push(format_search_match(m))
+    }
+    let matches_json = "[${std.text.join(match_parts, ",")}]"
+
+    if older_before.len() == 0 {
+        return (true, "{\"matches\":${matches_json}}")
+    }
+
+    let older_threads: Vec<str> = []
+    let shown: Set<str> = Set.new()
+    let title_q = fts_match_query(tokens.view_of(), exact)
+    if title_q.len() != 0 {
+        let title_hits = chat.db.query_params(
+            "SELECT d.thread FROM search_doc d JOIN search_fts f ON d.doc_id = f.rowid WHERE d.kind = 'title' AND title MATCH ? ORDER BY d.doc_id DESC LIMIT ?",
+            [text(title_q), bsqlite.OwnedVal.Int((SEARCH_OLDER_SETTLED_TITLE_LIMIT * 4).to_i64())],
+        )?
+        for r in title_hits.rows {
+            if older_threads.len() >= SEARCH_OLDER_SETTLED_TITLE_LIMIT { break }
+            let tid = r.vals[0].as_str() ?? ""
+            let .Some(row) = chat.rows.get_view(tid) else { continue }
+            if row.thread.archived_at.is_some() || row.thread.deleted_at.is_some() { continue }
+            if !project_allowed(project_filter.clone(), row.thread.project_id) { continue }
+            let .Some(sat) = row.thread.settled_at.clone() else { continue }
+            if sat.cmp(older_before) != .Less { continue }
+            if shown.insert(tid.clone()) {
+                older_threads.push(std.json.encode(shell_of(row)))
+            }
+        }
+    }
+    for tid in message_thread_ids {
+        if shown.contains(tid) { continue }
+        let .Some(row) = chat.rows.get_view(tid) else { continue }
+        let .Some(sat) = row.thread.settled_at.clone() else { continue }
+        if sat.cmp(older_before) != .Less { continue }
+        if shown.insert(tid.clone()) {
+            older_threads.push(std.json.encode(shell_of(row)))
+        }
+    }
+    (true, "{\"matches\":${matches_json},\"snapshotSequence\":${chat.seq},\"threads\":[${std.text.join(older_threads, ",")}]}")
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0 { return 0 }
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        if from >= haystack.len() { break }
+        let at = (try haystack.find_from(needle, from)).ok() ?? break
+        count += 1
+        from = at + needle.len()
+    }
+    count
+}
+
+/// Answer `orchestration.searchThread` and `orchestration.searchThreadStream` (in-thread find).
+/// Returns `(ok, json_body)`.
+pub fn Chat.search_thread(mut chat: Chat, payload: str) -> (bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let thread_id = field(payload, "threadId")
+    if !chat.rows.contains(thread_id) {
+        return (false, "{\"_tag\":\"OrchestrationV2SearchThreadError\",\"cause\":\"Thread ${thread_id} does not exist.\"}")
+    }
+    let query = clip(field(payload, "query").trim(), 200)
+    let needle = fold_search_text(query)
+    if needle.len() == 0 {
+        return (true, "{\"complete\":true,\"snapshotSequence\":${chat.seq},\"totalMatches\":0,\"activeIndex\":0,\"match\":null,\"navigation\":[]}")
+    }
+    let records = saved_entities(mut chat, thread_id)?
+    let docs: Vec<(u64, str, str, u64)> = []
+    for (kind, json) in records {
+        if kind != "item" { continue }
+        let item_kind = field(json, "type")
+        if item_kind != "user_message" && item_kind != "assistant_message" && item_kind != "proposed_plan" { continue }
+        let body = if item_kind == "proposed_plan" { field(json, "markdown") } else { field(json, "text") }
+        let c = count_occurrences(fold_search_text(body), needle)
+        if c == 0 { continue }
+        let (ord, item_id) = item_key(json)
+        let run_id = field(json, "runId")
+        docs.push((ord, item_id, run_id, c))
+    }
+    docs.sort_by { a, b => a.0.cmp(b.0) }
+    let total: u64 = 0
+    for d in docs {
+        total += d.3
+    }
+    if total == 0 {
+        return (true, "{\"complete\":true,\"snapshotSequence\":${chat.seq},\"totalMatches\":0,\"activeIndex\":0,\"match\":null,\"navigation\":[]}")
+    }
+    let start_obj = raw_field(payload, "start")
+    let base_index: u64 = 0
+    if start_obj.len() != 0 && start_obj != "null" {
+        let target_entry = field(start_obj, "entryId")
+        let target_occ = (try std.num.parse_u64(raw_field(start_obj, "occurrence"))).ok().unwrap_or(0)
+        let running: u64 = 0
+        for d in docs {
+            if d.1 == target_entry {
+                base_index = running + (if target_occ < d.3 { target_occ } else { 0 })
+                break
+            }
+            running += d.3
+        }
+    }
+    let raw_idx = raw_field(payload, "index")
+    let raw_off = raw_field(payload, "offset")
+    let active: u64 = if raw_idx.len() != 0 && raw_idx != "null" {
+        (try std.num.parse_u64(raw_idx)).ok().unwrap_or(0) % total
+    } else if raw_off.len() != 0 && raw_off != "null" {
+        let off = (try std.num.parse_i64(raw_off)).ok().unwrap_or(0)
+        let t = total.to_i64()
+        ((((base_index.to_i64() + off) % t) + t) % t).to_u64()
+    } else {
+        base_index % total
+    }
+    let match_json = "null"
+    let nav_parts: Vec<str> = []
+    let running: u64 = 0
+    for d in docs {
+        if active >= running && active < running + d.3 {
+            let occ = active - running
+            let run_json = if d.2.len() == 0 { "null" } else { quote(d.2) }
+            match_json = "{\"entryId\":${quote(d.1)},\"runId\":${run_json},\"occurrence\":${occ}}"
+        }
+        if nav_parts.len() < 17 {
+            let run_json = if d.2.len() == 0 { "null" } else { quote(d.2) }
+            nav_parts.push("{\"entryId\":${quote(d.1)},\"runId\":${run_json},\"startIndex\":${running},\"count\":${d.3}}")
+        }
+        running += d.3
+    }
+    (true, "{\"complete\":true,\"snapshotSequence\":${chat.seq},\"totalMatches\":${total},\"activeIndex\":${active},\"match\":${match_json},\"navigation\":[${std.text.join(nav_parts, ",")}]}")
+}

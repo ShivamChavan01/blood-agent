@@ -1,0 +1,11 @@
+/// Interactive pseudo-terminal sessions for T3 Code's web terminal drawer.
+Package {
+    name: "term"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "shape", caps: [] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true, caps: [] }
+    ]
+}

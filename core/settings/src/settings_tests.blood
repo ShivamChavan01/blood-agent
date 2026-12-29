@@ -1,0 +1,190 @@
+/// Tests for `settings`: open, deep merge, validation, secret redaction, damaged files, and keybindings.
+namespace settings
+
+const SAMPLE_DEFAULTS: str = "{\"config\":{\"settings\":{\"responseStreamingMode\":\"paragraph\",\"defaultRuntimeMode\":\"full-access\",\"sidebarAutoSettleAfterDays\":7,\"workflowSkippedRunsKept\":500,\"usageHistoryRetentionDays\":92,\"cloudSpeechCredentials\":{\"openai\":\"\",\"xai\":\"\",\"openrouter\":\"\",\"elevenlabs\":\"\"},\"observability\":{\"otlpTracesUrl\":\"\",\"otlpMetricsUrl\":\"\",\"otlpLogsUrl\":\"\"},\"providerInstances\":{},\"sourceControlHosts\":{},\"usageLimitSources\":{},\"textGenerators\":{},\"mcpServers\":{},\"fastWorktreeCheckout\":false,\"worktreesDirectory\":\"\",\"defaultSidebarRowLayout\":{}},\"keybindings\":[{\"command\":\"sidebar.toggle\",\"shortcut\":{\"key\":\"b\",\"metaKey\":false,\"ctrlKey\":false,\"shiftKey\":false,\"altKey\":false,\"modKey\":true}},{\"command\":\"terminal.split\",\"shortcut\":{\"key\":\"d\",\"metaKey\":false,\"ctrlKey\":false,\"shiftKey\":false,\"altKey\":false,\"modKey\":true},\"whenAst\":{\"type\":\"identifier\",\"name\":\"terminalFocus\"}},{\"command\":\"commandPalette.toggle\",\"shortcut\":{\"key\":\"k\",\"metaKey\":false,\"ctrlKey\":false,\"shiftKey\":false,\"altKey\":false,\"modKey\":true},\"whenAst\":{\"type\":\"not\",\"node\":{\"type\":\"identifier\",\"name\":\"terminalFocus\"}}}]}}"
+
+test "settings open, deep merge, preserve unknown keys, and validate bad values" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-basic")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+
+    let s: Settings = Settings.open(dir.clone(), SAMPLE_DEFAULTS)?
+    let initial: str = s.json()
+    assert(initial.contains("\"responseStreamingMode\":\"paragraph\""))
+    assert(s.damaged_backup().is_none())
+
+    // Deep merge keeps sibling fields and unknown keys
+    let updated: str = s.update("{\"patch\":{\"sidebarAutoSettleAfterDays\":14,\"futureFlag\":{\"a\":1},\"cloudSpeechCredentials\":{\"note\":\"compact\"}}}")?
+    assert(updated.contains("\"sidebarAutoSettleAfterDays\":14"))
+    assert(updated.contains("\"futureFlag\":{\"a\":1}"))
+    assert(updated.contains("\"note\":\"compact\""))
+    assert(updated.contains("\"responseStreamingMode\":\"paragraph\""))
+
+    // Reload preserves merged values and unknown keys
+    let s2: Settings = Settings.open(dir.clone(), SAMPLE_DEFAULTS)?
+    let reloaded: str = s2.json()
+    assert(reloaded.contains("\"sidebarAutoSettleAfterDays\":14"))
+    assert(reloaded.contains("\"futureFlag\":{\"a\":1}"))
+
+    // Invalid enum rejected with T3-style error and does not mutate state
+    let bad_enum: Option<str> = try {
+        let _ = s2.update("{\"patch\":{\"responseStreamingMode\":\"bogus\"}}")?
+        .None
+    } catch {
+        e => .Some(e.message),
+    }
+    match bad_enum {
+        .Some(m) => assert(m.contains("Server settings update failed at")),
+        .None => assert(false),
+    }
+    assert(s2.json().contains("\"responseStreamingMode\":\"paragraph\""))
+
+    // Out-of-range numeric field rejected
+    let bad_num: bool = try {
+        let _ = s2.update("{\"patch\":{\"sidebarAutoSettleAfterDays\":999}}")?
+        false
+    } catch {
+        e => e.kind is .Validation,
+    }
+    assert(bad_num)
+
+    // Missing patch wrapper rejected
+    let bad_wrap: bool = try {
+        let _ = s2.update("{\"fastWorktreeCheckout\":true}")?
+        false
+    } catch {
+        e => e.kind is .BadInput,
+    }
+    assert(bad_wrap)
+    }
+}
+
+test "secrets are redacted in output and preserved when echoed back" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-secrets")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+
+    let s: Settings = Settings.open(dir.clone(), SAMPLE_DEFAULTS)?
+    let out: str = s.update("{\"patch\":{\"cloudSpeechCredentials\":{\"openai\":\"sk-super-secret\"},\"observability\":{\"otlpTracesUrl\":\"https://user:pass@otel.example.com/v1/traces?token=xyz\"},\"sourceControlHosts\":{\"gh\":{\"accessToken\":\"ghp_real\"}},\"providerInstances\":{\"c1\":{\"environment\":[{\"name\":\"API_KEY\",\"value\":\"val-secret\",\"sensitive\":true}]}}}}")?
+    assert(!out.contains("sk-super-secret"))
+    assert(!out.contains("user:pass"))
+    assert(!out.contains("token=xyz"))
+    assert(!out.contains("ghp_real"))
+    assert(!out.contains("val-secret"))
+    assert(out.contains("\"valueRedacted\":true"))
+    assert(out.contains(SECRET_REDACTED))
+
+    // Echoing redacted marker preserves original secret on disk
+    let _ = s.update("{\"patch\":{\"cloudSpeechCredentials\":{\"openai\":\"$SECRET_REDACTED\"},\"fastWorktreeCheckout\":true}}")?
+    let disk: str = std.sys.Fs.read_text(std.path.join(dir, "settings.json"))?
+    assert(disk.contains("sk-super-secret"))
+    assert(disk.contains("ghp_real"))
+    }
+}
+
+test "damaged settings.json and keybindings.json are backed up and fall back to defaults" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-corrupt")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+
+    let s_path: str = std.path.join(dir.clone(), "settings.json")
+    let k_path: str = std.path.join(dir.clone(), "keybindings.json")
+    std.sys.Fs.write(s_path, std.bytes.of_str("{broken json"))?
+    std.sys.Fs.write(k_path, std.bytes.of_str("not-an-array"))?
+
+    let s: Settings = Settings.open(dir, SAMPLE_DEFAULTS)?
+    let .Some(sbak) = s.damaged_backup() else {
+        assert(false)
+        return
+    }
+    let .Some(kbak) = s.keybindings_backup() else {
+        assert(false)
+        return
+    }
+    assert(std.sys.Fs.read_text(sbak)? == "{broken json")
+    assert(std.sys.Fs.read_text(kbak)? == "not-an-array")
+    assert(s.json().contains("\"responseStreamingMode\":\"paragraph\""))
+    }
+}
+
+test "keybindings upsert, replace, remove, and reject invalid input" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-kb")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+
+    let s: Settings = Settings.open(dir.clone(), SAMPLE_DEFAULTS)?
+    let r1: str = s.upsert_keybinding("{\"key\":\"mod+shift+k\",\"command\":\"commandPalette.toggle\",\"when\":\"!terminalFocus\",\"replace\":{\"key\":\"mod+k\",\"command\":\"commandPalette.toggle\",\"when\":\"!terminalFocus\"}}")?
+    assert(r1.contains("\"issues\":[]"))
+    assert(r1.contains("\"key\":\"k\""))
+    assert(r1.contains("\"shiftKey\":true"))
+
+    // Script run command allowed
+    let r2: str = s.upsert_keybinding("{\"key\":\"ctrl+alt+1\",\"command\":\"script.build-app.run\"}")?
+    assert(r2.contains("script.build-app.run"))
+
+    // Unknown command rejected
+    let bad_cmd: bool = try {
+        let _ = s.upsert_keybinding("{\"key\":\"mod+x\",\"command\":\"nope.invalid\"}")?
+        false
+    } catch {
+        e => e.kind is .Keybindings,
+    }
+    assert(bad_cmd)
+
+    // Remove rule using normalized alias (`mod` + `shift` + `k` with spaced when expression)
+    let r3: str = s.remove_keybinding("{\"key\":\"mod+shift+k\",\"command\":\"commandPalette.toggle\",\"when\":\"! terminalFocus\"}")?
+    let disk: str = std.sys.Fs.read_text(std.path.join(dir, "keybindings.json"))?
+    assert(!disk.contains("commandPalette.toggle"))
+    assert(disk.contains("script.build-app.run"))
+    assert(r3.contains("commandPalette.toggle"))
+    }
+}
+
+test "a change can remove an entry, edit one item of a list and keep a hidden secret" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-edits")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let s: Settings = Settings.open(tmp.path(), SAMPLE_DEFAULTS)?
+    let _ = s.update(r#"{"patch":{"mcpServers":{"one":{"transport":{"type":"stdio","headers":[{"name":"K","value":"hush","sensitive":true}]}},"two":{"a":1}},"providerInstances":{"x":{"v":1},"y":{"v":2}}}}"#)?
+    let out: str = s.update(r#"{"patch":{"mcpServers":{"two":null},"providerInstances":{"y":{"v":3}}}}"#)?
+    assert(!out.contains("\"two\"") && out.contains("\"one\""))
+    assert(out.contains("\"providerInstances\":{\"y\":{\"v\":3}}"))
+    // The screen sends the server back with the value it never saw.
+    let _ = s.update(r#"{"patch":{"mcpServers":{"one":{"enabled":false,"transport":{"type":"stdio","headers":[{"name":"K","value":"","sensitive":true,"valueRedacted":true}]}}}}}"#)?
+    let disk: str = std.sys.Fs.read_text(std.path.join(tmp.path(), "settings.json"))?
+    assert(disk.contains("hush") && disk.contains("\"enabled\":false") && !disk.contains("valueRedacted"))
+
+    out = s.update(r#"{"patch":{"setModelFavorites":[{"provider":"p","model":"a","favorite":true},{"provider":"p","model":"b","favorite":true}]}}"#)?
+    out = s.update(r#"{"patch":{"setModelFavorites":[{"provider":"p","model":"a","favorite":false}],"setModelsHidden":[{"provider":"p","model":"c","hidden":true}]}}"#)?
+    assert(out.contains(r#""favorites":[{"provider":"p","model":"b"}]"#))
+    assert(out.contains(r#""providerModelPreferences":{"p":{"hiddenModels":["c"],"modelOrder":[]}}"#))
+    assert(!out.contains("setModel"))
+
+    out = s.update(r#"{"patch":{"projectSettingsOverrides":{"p1":{"defaultAutoPull":true},"p2":{"defaultAutoPull":true}},"worktreesDirectory":"/a"}}"#)?
+    out = s.update(r#"{"patch":{"projectSettingsOverrides":{"p1":null},"worktreesDirectory":"/b","telemetryTier":"full","backgroundActivityProfile":"performance"}}"#)?
+    assert(out.contains(r#""projectSettingsOverrides":{"p2":{"defaultAutoPull":true}}"#))
+    assert(out.contains(r#""previousWorktreesDirectories":["/a"]"#))
+    assert(!out.contains(r#""telemetryTier":"full""#) && out.contains(r#""profile":"performance""#))
+    }
+}
+
+test "one provider can be turned off, reset and added" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings-provider")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let s: Settings = Settings.open(tmp.path(), r#"{"settings":{"providerInstances":{"a":{"driver":"a","enabled":true}}}}"#)?
+    let out: str = s.update(r#"{"patch":{},"providerInstanceMutation":{"operation":"upsert","instanceId":"a","instance":{"driver":"a","enabled":false}}}"#)?
+    assert(out.contains(r#""providerInstances":{"a":{"driver":"a","enabled":false}}"#))
+    out = s.update(r#"{"patch":{},"providerInstanceMutation":{"operation":"create","instanceId":"b","instance":{"driver":"b"}}}"#)?
+    assert(out.contains(r#""b":{"driver":"b"}"#))
+    let again: Result<str, SettingsError> = try { s.update(r#"{"patch":{},"providerInstanceMutation":{"operation":"create","instanceId":"b","instance":{"driver":"b"}}}"#)? }
+    assert(again is .Err(_))
+    out = s.update(r#"{"patch":{},"providerInstanceMutation":{"operation":"remove","instanceId":"b"}}"#)?
+    out = s.update(r#"{"patch":{},"providerInstanceMutation":{"operation":"remove","instanceId":"a"}}"#)?
+    assert(out.contains(r#""providerInstances":{"a":{"driver":"a","enabled":true}}"#))
+    }
+}

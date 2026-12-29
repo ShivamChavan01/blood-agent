@@ -1,0 +1,774 @@
+/// Drives the stand-in `fake-codex.mjs` through a real `Fleet`.
+namespace codex
+
+priv const WAIT_NS: u64 = 20_000_000_000
+
+priv fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["fixtures/fake-codex.mjs", "codex/fixtures/fake-codex.mjs", "core/codex/fixtures/fake-codex.mjs"] {
+        if std.sys.Fs.exists(path)? { return std.sys.Fs.resolve(path)? }
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, "fake-codex.mjs")
+}
+
+/// A folder for one test's saved conversations, and the config that uses it.
+priv fn config(name: str) -> (Config, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let home = "/tmp/codex-test-${std.sys.Process.pid()}-$name-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(home)?
+    let c = Config.new()
+    c.command = ["node", fixture()?]
+    c.env = ["FAKE_CODEX_HOME=$home"]
+    (c.clone(), home.clone())
+}
+
+/// An item id without the part that names its turn.
+priv fn short(item: str) -> str {
+    if item.starts_with("steer:") { return item.clone() }
+    try {
+        let at = item.find(":")? + 1
+        item[at..item.len()].clone()
+    } catch {
+        std.NotFound => item.clone(),
+    }
+}
+
+/// One event as a short line, so a test can compare a whole turn.
+priv fn line_of(event: shape.AgentEvent) -> str {
+    match event {
+        .Started { session } => "started $session",
+        .Text { item, delta } => "text ${short(item)} $delta",
+        .TextDone { item, text } => "done ${short(item)} $text",
+        .Thinking { item, delta } => "thinking ${short(item)} $delta",
+        .ToolStarted { item, name, input } => "tool ${short(item)} $name $input",
+        .ToolDone { item, output, failed } => "result ${short(item)} $failed $output",
+        .Asked { request, item, name, input } => "asked ${short(item)} $name $input #$request",
+        .Finished { outcome, error, input_tokens, output_tokens } => {
+            let word = match outcome {
+                .Completed => "completed",
+                .Interrupted => "interrupted",
+                .Failed => "failed",
+            }
+            "finished $word $input_tokens $output_tokens $error"
+        },
+        .Exited { message } => "exited $message",
+    }
+}
+
+priv struct Seen { thread: str, line: str }
+
+priv fn next(events: std.sync.Channel<shape.Event>) -> Option<Seen> {
+    match events.recv_timeout(WAIT_NS) {
+        .Ok(event) => match event {
+            .Agent { thread, event: e, .. } => .Some(Seen { thread: thread.clone(), line: line_of(e) }),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The events up to the first line starting with `end`.
+priv fn until(events: std.sync.Channel<shape.Event>, end: str) -> Vec<str> {
+    let got: Vec<str> = []
+    loop {
+        let .Some(seen) = next(events) else {
+            got.push("nothing more")
+            return got
+        }
+        got.push(seen.line.clone())
+        if seen.line.starts_with(end) { return got }
+    }
+}
+
+priv fn turn(events: std.sync.Channel<shape.Event>) -> str {
+    std.text.join(until(events, "finished"), "\n")
+}
+
+/// The request id at the end of an `asked` line.
+priv fn request_of(line: str) -> str {
+    try {
+        let at = line.find("#codex-")? + 1
+        line[at..line.len()].clone()
+    } catch {
+        std.NotFound => "no request",
+    }
+}
+
+priv fn last_of(lines: Vec<str>) -> str {
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+}
+
+priv fn digits_after(text: str, key: str) -> u64 {
+    try {
+        let at = text.find(key)? + key.len()
+        let end = at
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        std.num.parse_u64(text[at..end])?
+    } catch {
+        std.NotFound => 0,
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+/// False once the process is gone or only waits to be reaped.
+priv fn alive(pid: u64) -> bool needs { std.sys.Fs } {
+    let status = text_of_file("/proc/$pid/status")
+    status.len() > 0 && !status.contains("State:\tZ")
+}
+
+priv fn text_of_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if bytes is .Some(read) { return std.text.from_utf8_lossy(read.view_of()) }
+    ""
+}
+
+priv fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.Channel.new<u64>(0)
+    let _ = never.recv_timeout(ms * 1_000_000)
+    std.sync.Channel.release(move never)
+}
+
+/// Waits up to five seconds for a process to end.
+priv fn ends(pid: u64) -> bool needs { std.sys.Fs } {
+    for _ in 0..500 {
+        if !alive(pid) { return true }
+        pause(10)
+    }
+    false
+}
+
+priv fn open(config: Config, events: std.sync.Channel<shape.Event>) -> Fleet needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    Fleet.new(config.clone(), events.sink())?
+}
+
+priv fn spec(thread: str, mode: str) -> Spec {
+    Spec { thread: thread.clone(), cwd: ".", model: "", mode: mode.clone(), effort: "", resume: "" }
+}
+
+priv fn say(f: Fleet, thread: str, mode: str, prompt: str) {
+    f.say(spec(thread, mode), prompt)
+}
+
+test "a turn streams its reply and thinking, and reports tokens and errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("stream")?
+        let fleet = open(c, events)?
+        fleet.warm(spec("t", "approval-required"))
+        say(fleet, "t", "approval-required", "hello")
+        let got = until(events, "finished")
+        assert got[0].starts_with("started thread-")
+        assert got[1] == "text msg-2 Hel"
+        assert got[2] == "text msg-2 lo "
+        assert got[3].starts_with("text msg-2 pid=")
+        assert got[4].starts_with("done msg-2 Hello pid=")
+        assert got[5] == "finished completed 100 20 "
+        say(fleet, "t", "approval-required", "think")
+        let thought = until(events, "finished")
+        assert thought[1] == "thinking item-3 hmm"
+        assert thought[2] == "thinking item-3 \n\nso"
+        // A reply that never came in pieces.
+        assert thought[3] == "text msg-4 done"
+        assert thought[4] == "done msg-4 done"
+        assert thought[5] == "finished completed 100 20 "
+        say(fleet, "t", "approval-required", "fail")
+        assert last_of(until(events, "finished")) == "finished failed 0 0 unexpected status 401 Unauthorized Run `codex login` to sign in again."
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "commands, file changes, MCP tools and web search show as Claude's tools" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("tools")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "tool")
+        let got = until(events, "finished")
+        let want: Vec<str> = [
+            r#"tool item-1 Bash {"command":"/bin/bash -lc ls"}"#,
+            "result item-1 false a.txt\n",
+            r#"tool item-1b Bash {"command":"false"}"#,
+            "result item-1b true ",
+            r#"tool item-1c:0 Write {"file_path":"/w/new.txt","content":"one\ntwo\n"}"#,
+            r#"tool item-1c:1 Edit {"file_path":"/w/old.txt","old_string":"same\nbefore\n","new_string":"same\nafter\n"}"#,
+            "result item-1c:0 false ",
+            "result item-1c:1 false ",
+            r#"tool item-1d mcp__docs__find {"q":"x"}"#,
+            "result item-1d false found",
+            r#"tool item-1e WebSearch {"query":"blood lang"}"#,
+            "result item-1e false ",
+        ]
+        assert got.len() == want.len() + 2
+        for i in 0..want.len() {
+            assert got[i + 1] == want[i]
+        }
+        say(fleet, "t", "approval-required", "big")
+        let big = until(events, "finished")
+        assert big[2].starts_with("result item-2 false é")
+        assert big[2].ends_with("é\n[output cut at 1 MiB]")
+        assert big[2].len() < 1048576 + 64
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "model, effort and mode go with each turn" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("modes")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "args")
+        let first = turn(events)
+        assert first.contains(r#""approval":"untrusted","reviewer":"user","sandbox":{"type":"readOnly"},"collaboration":"default""#)
+        assert first.contains("\"how\":\"thread/start\",\"turns\":1,\"approval\"")
+        fleet.say(Spec { thread: "t", cwd: ".", model: "gpt-x", mode: "auto", effort: "high", resume: "" }, "args")
+        let second = turn(events)
+        assert second.contains(r#""model":"gpt-x","effort":"high","approval":"on-request","reviewer":"auto_review","sandbox":{"type":"workspaceWrite"}"#)
+        assert digits_after(second, "\"pid\":") == digits_after(first, "\"pid\":")
+        assert second.contains("\"turns\":2")
+        say(fleet, "t", "auto-accept-edits", "args")
+        assert turn(events).contains(r#""approval":"on-request","reviewer":"user","sandbox":{"type":"workspaceWrite"}"#)
+        say(fleet, "t", "full-access", "args")
+        assert turn(events).contains(r#""sandbox":{"type":"dangerFullAccess"}"#)
+        say(fleet, "t", "plan", "args")
+        let plan = turn(events)
+        assert plan.contains(r#""sandbox":{"type":"readOnly"},"collaboration":"plan""#)
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "an approval is accepted or declined, and full access asks only for the network" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("approve")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "approve")
+        let asked = last_of(until(events, "asked"))
+        assert asked.starts_with(r#"asked item-1 Bash {"command":"rm x"} #codex-"#)
+        fleet.answer("t", request_of(asked), true, "")
+        let yes = turn(events)
+        assert yes.contains("result item-1 false removed")
+        assert yes.contains("decision=accept")
+        say(fleet, "t", "approval-required", "approve")
+        let again = last_of(until(events, "asked"))
+        fleet.answer("t", request_of(again), false, "no thanks")
+        let no = turn(events)
+        assert no.contains("result item-3 true The command was declined.")
+        assert no.contains("decision=decline")
+        say(fleet, "t", "approval-required", "patch")
+        let patch = last_of(until(events, "asked"))
+        assert patch.starts_with(r#"asked item-5 Write {"file_path":"/w/new.txt","content":"one\n"}"#)
+        fleet.answer("t", request_of(patch), false, "")
+        let refused = turn(events)
+        assert refused.contains("result item-5 true The change was declined.")
+        say(fleet, "f", "full-access", "approve")
+        let free = turn(events)
+        assert !free.contains("asked")
+        assert free.contains("decision=accept")
+        say(fleet, "f", "full-access", "network")
+        let net = last_of(until(events, "asked"))
+        assert net.contains(r#"Bash {"command":"rm x"}"#)
+        fleet.answer("f", request_of(net), true, "")
+        assert turn(events).contains("decision=accept")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a question, an MCP tool's question and a subagent's approval are asked and answered" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("ask")?
+        let fleet = open(c, events)?
+        // Full access still asks what only the user can answer.
+        say(fleet, "t", "full-access", "question")
+        let asked = last_of(until(events, "asked"))
+        assert asked.starts_with(r#"asked item-1 AskUserQuestion {"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Red","description":"Warm"},{"label":"Blue","description":"Cool"}],"multiSelect":false},{"question":"What \"name\"?","header":"Name","options":[],"multiSelect":false}]}"#)
+        fleet.answer("t", request_of(asked), true, r#"{"Which colour?":"Blue","What \"name\"?":["Ada","B"]}"#)
+        assert turn(events).contains(r#"{"answers":{"colour":{"answers":["Blue"]},"name":{"answers":["Ada","B"]}}}"#)
+        say(fleet, "t", "approval-required", "mcp")
+        let mcp = last_of(until(events, "asked"))
+        assert mcp.starts_with(r#"asked item-3 mcp__docs {"server":"docs","message":"Allow docs to write?"}"#)
+        fleet.answer("t", request_of(mcp), true, "")
+        assert turn(events).contains("result item-3 false accept")
+        say(fleet, "t", "approval-required", "subagent")
+        let got = until(events, "asked")
+        assert got[1] == r#"tool item-4 Agent {"prompt":"look around"}"#
+        let child = last_of(got)
+        assert child.contains(r#"Bash {"command":"make"}"#)
+        fleet.answer("t", request_of(child), true, "")
+        let rest = turn(events)
+        assert !rest.contains("SUBAGENT")
+        assert rest.contains("decision=accept")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "stop interrupts the turn, and the waiting message is served" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("stop")?
+        let fleet = open(c, events)?
+        // Stopped before the process was ready.
+        say(fleet, "early", "approval-required", "hello")
+        fleet.stop("early")
+        assert turn(events) == "finished interrupted 0 0 "
+        say(fleet, "t", "approval-required", "slow")
+        say(fleet, "t", "approval-required", "args")
+        let _ = until(events, "text")
+        fleet.stop("t")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        // It waited for the stopped one.
+        assert turn(events).contains("\"turns\":1")
+        say(fleet, "t", "approval-required", "approve")
+        let asked = last_of(until(events, "asked"))
+        fleet.stop("t")
+        assert turn(events) == "finished interrupted 0 0 "
+        // An answer that comes too late goes nowhere.
+        fleet.answer("t", request_of(asked), true, "")
+        say(fleet, "t", "approval-required", "hello")
+        assert turn(events).contains("finished completed 100 20 ")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "two threads run at once in one process" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("two")?
+        let fleet = open(c, events)?
+        say(fleet, "a", "approval-required", "slow")
+        say(fleet, "b", "approval-required", "slow")
+        let a: u64 = 0
+        let b: u64 = 0
+        while a < 3 || b < 3 {
+            let .Some(seen) = next(events) else { break }
+            if seen.line.starts_with("text") {
+                if seen.thread == "a" { a += 1 } else { b += 1 }
+            }
+        }
+        assert a >= 3 && b >= 3
+        fleet.stop("a")
+        let ended = ""
+        while ended.len() == 0 {
+            let .Some(seen) = next(events) else { break }
+            if seen.line.starts_with("finished") { ended = seen.thread.clone() }
+        }
+        assert ended == "a"
+        // The other goes on.
+        let .Some(more) = next(events) else {
+            assert false
+            return
+        }
+        assert more.thread == "b" && more.line.starts_with("text")
+        fleet.stop("b")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        say(fleet, "a", "approval-required", "args")
+        let first = digits_after(turn(events), "\"pid\":")
+        say(fleet, "b", "approval-required", "args")
+        let second = digits_after(turn(events), "\"pid\":")
+        assert first > 0 && first == second
+        Fleet.close(move fleet)
+        assert ends(first)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a crash in the middle of a turn fails it, and the next message resumes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("crash")?
+        let fleet = open(c, events)?
+        say(fleet, "other", "approval-required", "slow")
+        let _ = until(events, "text")
+        say(fleet, "t", "approval-required", "crash")
+        say(fleet, "t", "approval-required", "hello")
+        let failed: u64 = 0
+        let exited: u64 = 0
+        // Both threads hear of it, and so does the message that was waiting.
+        while failed < 3 || exited < 2 {
+            let .Some(seen) = next(events) else { break }
+            if seen.line.starts_with("finished failed 0 0 Codex exited: boom: something broke") { failed += 1 }
+            if seen.line == "exited Codex exited: boom: something broke" { exited += 1 }
+        }
+        assert failed == 3 && exited == 2
+        say(fleet, "t", "approval-required", "args")
+        let after = turn(events)
+        assert after.contains("\"how\":\"thread/resume\"")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "an idle process is closed, and a new one resumes the conversation" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("idle")?
+        c.idle_ms = 200
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "args")
+        let first = turn(events)
+        let pid = digits_after(first, "\"pid\":")
+        assert ends(pid)
+        say(fleet, "t", "approval-required", "args")
+        let second = turn(events)
+        assert digits_after(second, "\"pid\":") != pid
+        assert second.contains("\"how\":\"thread/resume\"")
+        // Only this turn's tokens, though Codex counts the whole thread.
+        assert second.ends_with("finished completed 100 20 ")
+        // A turn longer than the idle time keeps it.
+        say(fleet, "t", "approval-required", "slow")
+        let _ = until(events, "text")
+        pause(500)
+        fleet.stop("t")
+        assert turn(events).ends_with("finished interrupted 0 0 ")
+        // Warming starts it again.
+        let now = digits_after(second, "\"pid\":")
+        assert ends(now)
+        fleet.warm(spec("t", "approval-required"))
+        say(fleet, "t", "approval-required", "args")
+        assert turn(events).contains("\"how\":\"thread/resume\"")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a saved id is resumed, and one Codex never saved starts afresh" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("resume")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "hello")
+        let begun = until(events, "finished")[0].replace("started ", "")
+        let id = begun.split("@")[0].clone()
+        let turn_id = begun.split("@")[1].clone()
+        Fleet.close(move fleet)
+        // A channel closes with its last sink, so the next fleet gets its own.
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let second = open(c, events)?
+        second.say(Spec { thread: "t", cwd: ".", model: "", mode: "auto", effort: "", resume: id.clone() }, "args")
+        let resumed = turn(events)
+        assert resumed.starts_with("started $id@turn-")
+        assert resumed.contains("\"how\":\"thread/resume\"")
+        second.say(Spec { thread: "u", cwd: ".", model: "", mode: "auto", effort: "", resume: "gone" }, "args")
+        // The chat has to know, so it can tell a new conversation what was said.
+        assert turn(events) == "finished failed 0 0 ${shape.LOST}"
+        // A copy up to a turn gets its own id, and one that can't be made fails rather than starting blank.
+        second.warm(Spec { thread: "f", cwd: ".", model: "", mode: "auto", effort: "", resume: "fork:$id@$turn_id" })
+        second.say(Spec { thread: "f", cwd: ".", model: "", mode: "auto", effort: "", resume: "fork:$id@$turn_id" }, "args")
+        let copied = turn(events)
+        assert copied.starts_with("started thread-") && !copied.starts_with("started $id@")
+        assert copied.contains("\"how\":\"thread/fork $id $turn_id\"")
+        let copy = copied.split("@")[0].replace("started ", "")
+        second.say(Spec { thread: "f", cwd: ".", model: "", mode: "auto", effort: "", resume: copy.clone() }, "args")
+        let again = turn(events)
+        assert again.starts_with("started $copy@") && again.contains("\"turns\":2")
+        second.say(Spec { thread: "g", cwd: ".", model: "", mode: "auto", effort: "", resume: "fork:gone@$turn_id" }, "args")
+        assert turn(events) == "finished failed 0 0 ${shape.LOST}"
+        second.say(Spec { thread: "v", cwd: "/no/such/folder", model: "", mode: "auto", effort: "", resume: "" }, "hello")
+        assert turn(events) == "finished failed 0 0 Codex couldn't open the conversation: cwd does not exist"
+        Fleet.close(move second)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a Codex that isn't signed in says so, and is asked again next time" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("signin")?
+        std.sys.write_text("$home/signed-out", "")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "hello")
+        say(fleet, "t", "approval-required", "hello")
+        let message = "finished failed 0 0 Codex isn't signed in. Run `codex login` in a terminal, then send the message again."
+        assert turn(events) == message
+        assert turn(events) == message
+        assert remove_file("$home/signed-out")
+        say(fleet, "t", "approval-required", "hello")
+        assert turn(events).contains("finished completed")
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a command left running keeps the process, and ends with its thread" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("background")?
+        c.idle_ms = 100
+        let fleet = open(c, events)?
+        // It ends by itself after a while, and then the process may close.
+        say(fleet, "t", "approval-required", "background brief")
+        let got = turn(events)
+        let pid = digits_after(got, "pid=")
+        pause(350)
+        assert alive(pid)
+        assert ends(pid)
+        say(fleet, "t", "approval-required", "background")
+        let second = turn(events)
+        let server = digits_after(second, "pid=")
+        let child = digits_after(second, "child=")
+        pause(350)
+        assert alive(server) && alive(child)
+        fleet.forget("t")
+        assert ends(server)
+        assert ends(child)
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "forget ends the turns, and close leaves no process behind" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("close")?
+        let fleet = open(c, events)?
+        say(fleet, "a", "approval-required", "background")
+        let a = turn(events)
+        let server = digits_after(a, "pid=")
+        let child = digits_after(a, "child=")
+        say(fleet, "b", "approval-required", "slow")
+        say(fleet, "b", "approval-required", "hello")
+        let _ = until(events, "text")
+        fleet.forget("b")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        assert turn(events) == "finished interrupted 0 0 "
+        // `a` has a command running, so the process stays.
+        pause(200)
+        assert alive(server)
+        say(fleet, "c", "approval-required", "slow")
+        let _ = until(events, "text")
+        Fleet.close(move fleet)
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        assert ends(server)
+        assert ends(child)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a stop Codex ignores is given up, and the conversation goes on" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("deaf")?
+        c.stop_ms = 300
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "deaf")
+        let _ = until(events, "text")
+        fleet.stop("t")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        say(fleet, "t", "approval-required", "args")
+        assert turn(events).contains("\"how\":\"thread/resume\"")
+        // While another thread works, the stuck one has to wait.
+        say(fleet, "other", "approval-required", "slow")
+        let _ = until(events, "text")
+        say(fleet, "t", "approval-required", "deaf")
+        let got: u64 = 0
+        while got == 0 {
+            let .Some(seen) = next(events) else { break }
+            if seen.thread == "t" && seen.line.starts_with("text") { got = 1 }
+        }
+        fleet.stop("t")
+        fleet.say(spec("t", "approval-required"), "hello")
+        let ended: Vec<str> = []
+        while ended.len() < 2 {
+            let .Some(seen) = next(events) else { break }
+            if seen.thread == "t" && seen.line.starts_with("finished") { ended.push(seen.line.clone()) }
+        }
+        assert ended.len() == 2 && ended[1] == "finished failed 0 0 Codex hasn't stopped the last turn yet. Try again in a moment."
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a Codex that can't be run or doesn't answer fails the turn" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("mute")?
+        c.react_ms = 800
+        std.sys.write_text("$home/mute", "")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "hello")
+        assert turn(events) == "finished failed 0 0 Codex didn't answer"
+        assert last_of(until(events, "exited")) == "exited Codex didn't answer"
+        Fleet.close(move fleet)
+        c.command = ["/no/such/codex"]
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let missing = open(c, events)?
+        say(missing, "t", "approval-required", "hello")
+        let got = turn(events)
+        assert got.starts_with("finished failed 0 0 Codex exited: ")
+        assert got.contains("/no/such/codex")
+        Fleet.close(move missing)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "allow_for_session grants command, file and permission requests for the session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("session")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "approve")
+        let asked = last_of(until(events, "asked"))
+        fleet.allow_for_session("t", request_of(asked))
+        let yes = turn(events)
+        assert yes.contains("decision=acceptForSession")
+        say(fleet, "t", "approval-required", "patch")
+        let patch = last_of(until(events, "asked"))
+        fleet.allow_for_session("t", request_of(patch))
+        let patched = turn(events)
+        assert patched.contains("decision=acceptForSession")
+        say(fleet, "t", "approval-required", "perms")
+        let perm = last_of(until(events, "asked"))
+        fleet.allow_for_session("t", request_of(perm))
+        let granted = turn(events)
+        assert granted.contains(r#"perms={"permissions":{"network":{"enabled":true}},"scope":"session"}"#)
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "steer sends into a running turn, waits while starting, and reports failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("steer")?
+        let fleet = open(c, events)?
+        // No running turn fails immediately.
+        fleet.steer("t", "m0", "orphan")
+        assert last_of(until(events, "result")) == "result steer:m0 true No running turn to steer."
+        // Steer queued before Codex names the turn waits and succeeds once running.
+        say(fleet, "t", "approval-required", "slow")
+        fleet.steer("t", "m1", "before-start")
+        let got_m1 = false
+        let saw_m1 = false
+        while !got_m1 || !saw_m1 {
+            let .Some(seen) = next(events) else { break }
+            if seen.line == "result steer:m1 false " { got_m1 = true }
+            if seen.line.contains("steered:m1:before-start") { saw_m1 = true }
+        }
+        assert got_m1 && saw_m1
+        // Steer while running succeeds immediately.
+        fleet.steer("t", "m2", "mid-turn")
+        let got_m2 = false
+        let saw_m2 = false
+        while !got_m2 || !saw_m2 {
+            let .Some(seen) = next(events) else { break }
+            if seen.line == "result steer:m2 false " { got_m2 = true }
+            if seen.line.contains("steered:m2:mid-turn") { saw_m2 = true }
+        }
+        assert got_m2 && saw_m2
+        fleet.stop("t")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        // Steer rejected by Codex reports failed: true with its error.
+        say(fleet, "t", "approval-required", "nosteer")
+        let _ = until(events, "text")
+        fleet.steer("t", "m3", "blocked")
+        assert last_of(until(events, "result")) == "result steer:m3 true turn cannot be steered"
+        fleet.stop("t")
+        assert last_of(until(events, "finished")) == "finished interrupted 0 0 "
+        // Steer queued before stop fails instead of hanging.
+        say(fleet, "t", "approval-required", "slow")
+        fleet.steer("t", "m4", "too-late")
+        fleet.stop("t")
+        let got_m4 = false
+        let got_end = false
+        while !got_m4 || !got_end {
+            let .Some(seen) = next(events) else { break }
+            if seen.line.starts_with("result steer:m4 true ") { got_m4 = true }
+            if seen.line == "finished interrupted 0 0 " { got_end = true }
+        }
+        assert got_m4 && got_end
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a stop before Codex names a turn leaves other chats running and interrupts the late start" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("late-start")?
+        c.stop_ms = 100
+        let fleet = open(c, events)?
+        say(fleet, "other", "approval-required", "slow")
+        let _ = until(events, "text")
+        say(fleet, "t", "approval-required", "late-start")
+        for _ in 0..200 {
+            if text_of_file("$home/starting").len() > 0 { break }
+            pause(10)
+        }
+        fleet.stop("t")
+        say(fleet, "t", "approval-required", "must wait")
+        let ended: Vec<str> = []
+        for _ in 0..150 {
+            let .Some(seen) = next(events) else { break }
+            if seen.thread == "t" && seen.line.starts_with("finished") { ended.push(seen.line.clone()) }
+            if ended.len() == 2 && text_of_file("$home/interrupted").len() > 0 { break }
+        }
+        let interrupted = text_of_file("$home/interrupted")
+        Fleet.close(move fleet)
+        assert ended.len() == 2 && ended[0].contains("interrupted") && ended[1].contains("hasn't stopped")
+        assert interrupted.len() > 0 && interrupted == text_of_file("$home/starting")
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "turn_line sends images as data URLs with sniffed mime and files as path context" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = "/tmp/codex-att-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let img_id = "t1-11111111-1111-1111-1111-111111111111"
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 5u8, 6u8, 7u8, 8u8]
+        let img_path = std.path.join(dir, "$img_id.jpg")
+        std.sys.Fs.write(img_path, png)?
+
+        let file_id = "t1-22222222-2222-2222-2222-222222222222-txt"
+        let file_path = std.path.join(dir, "$file_id.txt")
+        std.sys.write_text(file_path, "notes")?
+
+        let spec = Spec { thread: "t1", cwd: dir.clone(), model: "", mode: "approval-required", effort: "", resume: "" }
+        let atts = "[{\"type\":\"image\",\"id\":\"$img_id\",\"name\":\"pic.jpg\",\"mimeType\":\"image/jpeg\",\"sizeBytes\":${png.len()}},{\"type\":\"file\",\"id\":\"$file_id\",\"name\":\"note.txt\",\"mimeType\":\"text/plain\",\"sizeBytes\":5}]"
+        let line = turn_line(7u64, "codex-1", spec, "gpt-5", "look", atts, dir)
+        let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+        assert line.contains("\"type\":\"image\"")
+        assert line.contains("\"url\":\"data:image/png;base64,$b64\"")
+        assert line.contains("[Attached file \\\"note.txt\\\" is saved at: $file_path]")
+        // Path trick in ID is unavailable and never read.
+        let bad_line = turn_line(8u64, "codex-1", spec, "gpt-5", "trick", r#"[{"type":"image","id":"../secret","name":"evil.png","mimeType":"image/png","sizeBytes":5}]"#, dir)
+        assert bad_line.contains("is unavailable")
+        assert !bad_line.contains("data:image/")
+    }
+}

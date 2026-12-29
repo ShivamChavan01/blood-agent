@@ -1,0 +1,263 @@
+/// HMAC-SHA256 URL token signing and constant-time verification with key persisted at mode 0600.
+namespace attach
+
+priv const KEY_FILE: str = "asset-signing-key"
+priv const KEY_TMP_FILE: str = "asset-signing-key.tmp"
+priv const KEY_LEN: u64 = 32u64
+
+/// Shareable HMAC-SHA256 signer holding a 32-byte secret key.
+@derive(Copy)
+pub struct Signer {
+    priv key: [u8; 32],
+}
+
+priv fn load_existing_key(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    if !is_regular_file_nofollow(path) { return .None }
+    let raw = (try std.sys.Fs.read(path)).ok() ?? return .None
+    let bytes = raw.view_of()
+    if bytes.len() != KEY_LEN { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..KEY_LEN {
+        key[i] = bytes[i]
+    }
+    .Some(key)
+}
+
+priv fn save_key_0600(data_dir: str, key: [u8; 32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir)?
+    let tmp_path = std.path.join(data_dir, KEY_TMP_FILE)
+    let final_path = std.path.join(data_dir, KEY_FILE)
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.Truncate, 0o600u32)?
+    let write_res = try {
+        std.sys.Fs.write_all(fd, key)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail err
+        },
+    }
+    match close_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail err
+        },
+    }
+    std.sys.Fs.rename(tmp_path, final_path)?
+}
+
+/// Loads `<data_dir>/asset-signing-key` or creates a fresh random 32-byte key with mode 0600.
+pub fn Signer.load_or_create(data_dir: str) -> Signer needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = std.path.join(data_dir, KEY_FILE)
+    if load_existing_key(path) is .Some(existing) {
+        return Signer { key: existing }
+    }
+    let raw = std.sys.Random.bytes(KEY_LEN)?
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..KEY_LEN {
+        key[i] = raw[i]
+    }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    save_key_0600(data_dir, key)?
+    Signer { key }
+}
+
+/// Signs `payload` with HMAC-SHA256 and encodes the tag as unpadded base64url.
+pub fn Signer.sign(s: Signer, payload: str) -> str {
+    let tag = std.crypto.hmac_sha256(s.key, std.bytes.of_str(payload).view_of())
+    std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+}
+
+/// Verifies `signature` (canonical unpadded base64url) against `payload` in constant time.
+pub fn Signer.verify(s: Signer, payload: str, signature: str) -> bool {
+    if signature.is_empty() { return false }
+    let decoded = (try std.enc.base64_decode_vec(std.bytes.of_str(signature).view_of(), std.enc.Base64.UrlNoPad)).ok() ?? return false
+    if decoded.len() != std.crypto.HMAC_SHA256_LEN { return false }
+    // Reject non-canonical base64url encodings (matching T3 PayloadSigner.ts).
+    if std.enc.base64_str(decoded.view_of(), std.enc.Base64.UrlNoPad) != signature {
+        return false
+    }
+    std.crypto.hmac_sha256_verify(s.key, std.bytes.of_str(payload).view_of(), decoded.view_of())
+}
+
+/// Builds a `<base64url(claims_json)>.<base64url(hmac)>` token.
+pub fn Signer.encode_token(s: Signer, claims_json: str) -> str {
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(claims_json).view_of(), std.enc.Base64.UrlNoPad)
+    let sig = s.sign(payload_b64)
+    "$payload_b64.$sig"
+}
+
+/// Verifies a `<payload>.<signature>` token in constant time and returns the decoded JSON payload.
+pub fn Signer.decode_token(s: Signer, token: str) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 2u64 { return .None }
+    let payload_b64 = parts[0]
+    let sig = parts[1]
+    if payload_b64.is_empty() || sig.is_empty() { return .None }
+    if !s.verify(payload_b64, sig) { return .None }
+    let decoded = (try std.enc.base64_decode_vec(std.bytes.of_str(payload_b64).view_of(), std.enc.Base64.UrlNoPad)).ok() ?? return .None
+    if std.enc.base64_str(decoded.view_of(), std.enc.Base64.UrlNoPad) != payload_b64 {
+        return .None
+    }
+    (try std.text.from_utf8(decoded)).ok()
+}
+
+/// Claims encoded in an attachment upload token.
+pub struct UploadClaims {
+    pub att_type: str,
+    pub attachment_id: str,
+    pub name: str,
+    pub mime_type: str,
+    pub size_bytes: u64,
+    pub expires_at: i64,
+}
+
+/// Claims encoded in an asset download/preview token.
+pub struct AssetClaims {
+    pub kind: str,
+    pub attachment_id: str,
+    pub workspace_root: str,
+    pub relative_path: str,
+    pub file_path: str,
+    pub download: bool,
+    pub file_name: str,
+    pub mime_type: str,
+    pub expires_at: i64,
+}
+
+pub fn encode_upload_claims(c: UploadClaims) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"{"version":1,"kind":"attachment-upload","type":"#)
+    std.json.push_str(mut out, c.att_type)
+    out.push_str(r#","attachmentId":"#)
+    std.json.push_str(mut out, c.attachment_id)
+    out.push_str(r#","name":"#)
+    std.json.push_str(mut out, c.name)
+    out.push_str(r#","mimeType":"#)
+    std.json.push_str(mut out, c.mime_type)
+    out.push_str(r#","sizeBytes":"#)
+    out.push_u64(c.size_bytes)
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(c.expires_at)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_upload_claims(json: str) -> Option<UploadClaims> {
+    let cur = std.json.Cursor.new(json)
+    let ok_obj = (try cur.kind()).ok() ?? return .None
+    if ok_obj != .Object { return .None }
+    let ver = (try cur.u64_or("version", 0u64)).ok() ?? 0u64
+    if ver != 1u64 { return .None }
+    let kind = (try cur.str_or("kind", "")).ok() ?? ""
+    if kind != "attachment-upload" { return .None }
+    let att_type = (try cur.str_or("type", "image")).ok() ?? "image"
+    if att_type != "image" && att_type != "file" { return .None }
+    let attachment_id = (try cur.str_or("attachmentId", "")).ok() ?? ""
+    if parse_thread_segment(attachment_id) != .Some(PENDING_THREAD_SEGMENT) { return .None }
+    let name = (try cur.str_or("name", "")).ok() ?? ""
+    let mime_type = (try cur.str_or("mimeType", "")).ok() ?? ""
+    let size_bytes = (try cur.u64_or("sizeBytes", 0u64)).ok() ?? 0u64
+    let expires_at = (try cur.i64_or("expiresAt", 0i64)).ok() ?? 0i64
+    if name.is_empty() || size_bytes == 0u64 || expires_at <= 0i64 { return .None }
+    .Some(UploadClaims { att_type, attachment_id, name, mime_type, size_bytes, expires_at })
+}
+
+pub fn encode_attachment_asset_claims(
+    attachment_id: str,
+    download: bool,
+    file_name: str,
+    mime_type: str,
+    expires_at: i64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"{"version":1,"kind":"attachment","attachmentId":"#)
+    std.json.push_str(mut out, attachment_id)
+    if download {
+        out.push_str(r#","download":true"#)
+    }
+    if !file_name.is_empty() {
+        out.push_str(r#","fileName":"#)
+        std.json.push_str(mut out, file_name)
+    }
+    if !mime_type.is_empty() {
+        out.push_str(r#","mimeType":"#)
+        std.json.push_str(mut out, mime_type)
+    }
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(expires_at)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn encode_favicon_asset_claims(workspace_root: str, relative_path: Option<str>, expires_at: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"{"version":1,"kind":"project-favicon","workspaceRoot":"#)
+    std.json.push_str(mut out, workspace_root)
+    out.push_str(r#","relativePath":"#)
+    match relative_path {
+        .Some(rp) => std.json.push_str(mut out, rp),
+        .None => out.push_str("null"),
+    }
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(expires_at)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn encode_favicon_external_claims(file_path: str, expires_at: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"{"version":1,"kind":"project-favicon-external","filePath":"#)
+    std.json.push_str(mut out, file_path)
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(expires_at)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_asset_claims(json: str) -> Option<AssetClaims> {
+    let cur = std.json.Cursor.new(json)
+    let ok_obj = (try cur.kind()).ok() ?? return .None
+    if ok_obj != .Object { return .None }
+    let ver = (try cur.u64_or("version", 0u64)).ok() ?? 0u64
+    if ver != 1u64 { return .None }
+    let kind = (try cur.str_or("kind", "")).ok() ?? ""
+    let expires_at = (try cur.i64_or("expiresAt", 0i64)).ok() ?? 0i64
+    if expires_at <= 0i64 { return .None }
+    match kind {
+        "attachment" => {
+            let attachment_id = (try cur.str_or("attachmentId", "")).ok() ?? ""
+            if attachment_id.is_empty() { return .None }
+            let download = (try cur.bool_or("download", false)).ok() ?? false
+            let file_name = (try cur.str_or("fileName", "")).ok() ?? ""
+            let mime_type = (try cur.str_or("mimeType", "")).ok() ?? ""
+            .Some(AssetClaims {
+                kind, attachment_id, workspace_root: "", relative_path: "",
+                file_path: "", download, file_name, mime_type, expires_at,
+            })
+        },
+        "project-favicon" => {
+            let workspace_root = (try cur.str_or("workspaceRoot", "")).ok() ?? ""
+            let relative_path = ((try cur.opt_str("relativePath")).ok() ?? .None) ?? ""
+            if workspace_root.is_empty() || relative_path.is_empty() { return .None }
+            .Some(AssetClaims {
+                kind, attachment_id: "", workspace_root, relative_path,
+                file_path: "", download: false, file_name: "", mime_type: "", expires_at,
+            })
+        },
+        "project-favicon-external" => {
+            let file_path = (try cur.str_or("filePath", "")).ok() ?? ""
+            if file_path.is_empty() { return .None }
+            .Some(AssetClaims {
+                kind, attachment_id: "", workspace_root: "", relative_path: "",
+                file_path, download: false, file_name: "", mime_type: "", expires_at,
+            })
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,7 @@
+/// Attachment storage, pending upload cleanup, HMAC-signed URLs, and project favicon lookup.
+Package {
+    name: "attach"
+    src: "src"
+    caps: [.Clock, .Fs, .Random]
+    deps: []
+}

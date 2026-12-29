@@ -1,0 +1,65 @@
+/// Everything that can happen to the core. One owner thread receives these in order and is the only
+/// one that changes chat state. The other threads do the slow work and send events.
+namespace shape
+
+pub enum Event {
+    /// A screen connected or left. `conn` is never reused.
+    Opened { conn: u64 },
+    Closed { conn: u64 },
+    /// A screen called an operation. `payload` is the raw JSON of the request's payload.
+    Request { conn: u64, id: u64, tag: str, payload: str },
+    /// A screen stopped listening to request `id`.
+    Cancelled { conn: u64, id: u64 },
+    /// The screen received one value list of stream `id`. Only sent for terminal output, whose
+    /// sender has to wait for a slow screen.
+    Acked { conn: u64, id: u64 },
+    /// An agent working for `thread` reported something. `driver` is the kind of agent, or empty when the
+    /// core speaks for whichever one has the turn.
+    Agent { thread: str, driver: str, event: AgentEvent },
+    /// The models an agent offers, in its own words, or why it couldn't say (then `options` is empty).
+    /// Sent when it opens a new conversation, or was asked to list them.
+    Models { driver: str, options: str, problem: str },
+    /// Slow work started for a request has finished. `body` is the JSON result, or the error when `failed`.
+    Done { conn: u64, id: u64, body: str, failed: bool },
+    /// Snapshot `ordinal` of `thread` was saved as Git commit `commit`, or failed when it is empty.
+    /// `files` is a JSON array of changed files.
+    Captured { thread: str, ordinal: u64, commit: str, files: str },
+    WorktreeReady { thread: str, path: str, branch: str, error: str },
+    Restored { thread: str, ordinal: u64, error: str },
+    /// The name asked for by title request `request`, empty when none could be made.
+    Titled { thread: str, request: str, title: str },
+    /// More values for the open stream `id`, as a JSON array. Goes to the screen as it is.
+    Stream { conn: u64, id: u64, values: str },
+    /// Files changed under a watched folder.
+    Changed { cwd: str },
+    Tick { now_ms: i64 },
+    Stop,
+}
+
+/// What an agent reports, the same for every kind of agent. `item` is the agent's own id for a piece
+/// of its reply, so text and results can be matched to it.
+pub enum AgentEvent {
+    /// The agent is ready. `session` resumes this conversation later.
+    Started { session: str },
+    /// More text for a reply that is still being written.
+    Text { item: str, delta: str },
+    /// `text` is all of it, or empty when the pieces were.
+    TextDone { item: str, text: str },
+    Thinking { item: str, delta: str },
+    /// `input` is the tool's input as JSON.
+    ToolStarted { item: str, name: str, input: str },
+    ToolDone { item: str, output: str, failed: bool },
+    /// The agent waits until `request` is answered.
+    Asked { request: str, item: str, name: str, input: str },
+    /// The turn is over. `error` is empty unless it failed.
+    Finished { outcome: Outcome, error: str, input_tokens: u64, output_tokens: u64 },
+    /// The process ended without being asked to.
+    Exited { message: str },
+}
+
+/// The `error` of a turn that never ran because the agent lost the conversation it was to go on with.
+/// The chat starts it again, told what was said.
+pub const LOST: str = "The agent no longer has this conversation."
+
+@derive(Copy)
+pub enum Outcome { Completed, Interrupted, Failed }

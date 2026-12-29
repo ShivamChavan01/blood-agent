@@ -1,0 +1,7 @@
+/// The project folder: Git state, diffs, snapshots and file reads, refreshed when files change.
+Package {
+    name: "work"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [Dep { name: "shape", caps: [] }]
+}

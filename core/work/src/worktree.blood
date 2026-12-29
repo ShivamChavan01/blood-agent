@@ -1,0 +1,13 @@
+namespace work
+
+/// Always create a fresh branch. The screen supplies refs, never the destination path.
+pub fn create_worktree(cwd: str, root: str, thread: str, base: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    validate_ref_segment(thread, "thread")?
+    validate_git_ref(base)?
+    validate_git_ref(branch)?
+    let .Some(repo) = find_repo(cwd)? else { fail make_error(.NotARepo, "A worktree needs a Git repository") }
+    std.sys.Fs.make_dir_all(root)? catch { e => fail io_error("create worktrees directory", e) }
+    let path = std.path.join(root, thread)
+    let _ = run_git_write(repo.root, "", [], ["worktree", "add", "-b", branch.clone(), "--", path.clone(), base.clone()], "create worktree")?
+    path
+}

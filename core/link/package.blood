@@ -1,0 +1,11 @@
+/// Talks to the screen: HTTP, WebSocket, sign-in, static files and the request envelope.
+Package {
+    name: "link"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env]
+    deps: [
+        Dep { name: "shape", caps: [] }
+        Dep { name: "attach", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,61 @@
+/// Failed requests, in the shapes the screen knows. It shows any other failure as a crash.
+namespace coreapp
+
+/// The JSON of the error for `tag`, or the plain text for requests without one.
+pub fn failure(tag: str, payload: str, error: work.WorkError) -> str {
+    let what: str = if error.message.trim().is_empty() { "This didn't work." } else { error.message.trim() }
+    let why: str = std.json.encode(what)
+    let cwd: str = std.json.encode(text_field(payload, "cwd"))
+    if tag.starts_with("git.") {
+        return "{\"_tag\":\"GitManagerError\",\"operation\":\"$tag\",\"cwd\":$cwd,\"detail\":$why}"
+    }
+    if tag.starts_with("vcs.") {
+        return "{\"_tag\":\"GitCommandError\",\"operation\":\"$tag\",\"command\":\"git\",\"cwd\":$cwd,\"detail\":$why}"
+    }
+    match tag {
+        "projects.readFile" => "{\"_tag\":\"ProjectReadFileError\",\"failure\":\"${file_failure(error)}\",\"message\":$why}",
+        "projects.writeFile" => "{\"_tag\":\"ProjectWriteFileError\",\"failure\":\"${file_failure(error)}\",\"message\":$why}",
+        "projects.listEntries" | "projects.listIgnoredFiles" => "{\"_tag\":\"ProjectListEntriesError\",\"message\":$why}",
+        "projects.searchEntries" => "{\"_tag\":\"ProjectSearchEntriesError\",\"message\":$why}",
+        "projects.searchContents" => "{\"_tag\":\"ProjectSearchContentsError\",\"message\":$why}",
+        "projects.createNew" | "projects.ensureScratch" => "{\"_tag\":\"OrchestrationDispatchCommandError\",\"message\":$why}",
+        "filesystem.browse" => "{\"_tag\":\"FilesystemBrowseError\",\"pathMissing\":${error.kind is .NotFound},\"message\":$why}",
+        "shell.openInEditor" => editor_failure(payload, what),
+        _ => what,
+    }
+}
+
+/// The screen offers to reload or overwrite only for `changed_on_disk`.
+priv fn file_failure(error: work.WorkError) -> str {
+    if error.message.contains("changed on disk") { return "changed_on_disk" }
+    match error.kind {
+        .OutsideRoot => "workspace_path_outside_root",
+        .NotFile => "path_not_file",
+        .BinaryFile => "binary_file",
+        _ => "operation_failed",
+    }
+}
+
+priv fn editor_failure(payload: str, what: str) -> str {
+    let editor: str = std.json.encode(text_field(payload, "editor"))
+    let target: str = std.json.encode(text_field(payload, "cwd"))
+    let missing: str = "Editor command not found: "
+    if what.starts_with(missing) {
+        return "{\"_tag\":\"ExternalLauncherCommandNotFoundError\",\"editor\":$editor,\"command\":${std.json.encode(what.replace(missing, ""))}}"
+    }
+    if what.starts_with("Unknown editor") { return "{\"_tag\":\"ExternalLauncherUnknownEditorError\",\"editor\":$editor}" }
+    if what.starts_with("No file or folder exists") {
+        return "{\"_tag\":\"ExternalLauncherRevealTargetMissingError\",\"editor\":$editor,\"target\":$target}"
+    }
+    "{\"_tag\":\"ExternalLauncherEditorSpawnError\",\"command\":$editor,\"args\":[],\"editor\":$editor,\"target\":$target,\"cause\":${std.json.encode(what)}}"
+}
+
+/// The error for a settings or keyboard shortcut change that wasn't saved.
+pub fn settings_failure(tag: str, data: str, error: settings.SettingsError) -> str {
+    let why: str = std.json.encode(error.message)
+    if tag.ends_with("Keybinding") {
+        return "{\"_tag\":\"KeybindingsConfigParseError\",\"configPath\":${std.json.encode(std.path.join(data, "keybindings.json"))},\"detail\":$why}"
+    }
+    let step: str = if error.kind is .IoFailed { "write-file" } else { "normalize" }
+    "{\"_tag\":\"ServerSettingsError\",\"settingsPath\":${std.json.encode(std.path.join(data, "settings.json"))},\"operation\":\"$step\",\"cause\":$why}"
+}

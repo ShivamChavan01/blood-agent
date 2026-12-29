@@ -1,0 +1,311 @@
+/// What the recordings don't show: streaming, queueing, restarts, repeats, large output and the
+/// commands that put threads away.
+namespace chat;
+
+priv const SELECTION: str = "{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}"
+
+priv fn send_to(mut chat: Chat, command: str, kind: str, rest: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = "{\"commandId\":${quote(command)},\"type\":\"${kind}\",\"threadId\":\"t1\"${rest}}"
+    chat.command("orchestration.dispatchCommand", payload, now)?
+}
+
+/// A project, a thread `t1` in it, and one message already sent to the agent.
+priv fn started(mut chat: Chat, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let project = chat.add_project("/work", "work", now)?
+    let made = send_to(mut chat, "c-create", "thread.create", ",\"projectId\":${quote(project)},\"modelSelection\":${SELECTION}", now)?
+    assert made.ok
+    let sent = send_to(mut chat, "c-1", "message.dispatch", ",\"messageId\":\"m1\",\"text\":\"hi\"", now)?
+    assert sent.ok
+    let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-1" }, now)?
+    let _ = chat.take_changes()
+}
+
+priv fn view(mut chat: Chat) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    chat.thread_snapshot("t1")? ?? ""
+}
+
+priv fn done(outcome: shape.Outcome) -> shape.AgentEvent {
+    shape.AgentEvent.Finished { outcome, error: "", input_tokens: 10, output_tokens: 5 }
+}
+
+priv fn sent_to_thread(mut chat: Chat) -> str {
+    let out = ""
+    for change in chat.take_changes() {
+        out.push(change.thread)
+        out.push("\n")
+    }
+    out
+}
+
+test "streamed text is sent as pieces with UTF-16 offsets and saved whole" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/s.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let _ = chat.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "h\u{1F600}" }, 1001)?
+        let _ = chat.take_changes()
+        let _ = chat.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "yo" }, 1002)?
+        let second = sent_to_thread(mut chat)
+        assert second.contains("\"kind\":\"text-delta\"")
+        assert second.contains("\"offset\":3,\"chunk\":\"yo\"")
+        assert !second.contains("\"kind\":\"event\"")
+        // Within the batching delay the database is behind; a snapshot saves first.
+        let shown = view(mut chat)?
+        assert shown.contains("h\u{1F600}yo")
+        let _ = chat.agent_event("t1", shape.AgentEvent.TextDone { item: "a", text: "h\u{1F600}yo!" }, 1003)?
+        assert view(mut chat)?.contains("h\u{1F600}yo!")
+    }
+}
+
+test "streamed text is still saved after the computer's clock is set back" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/b.db", 1000)?
+        defer chat.close()
+        started(mut chat, 900_000)?
+        let _ = chat.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "hey" }, 900_001)?
+        assert chat.last_commit == 900_000
+        chat.tick(5000)?
+        assert chat.last_commit == 5000
+    }
+}
+
+test "a message sent during a turn waits, then starts after the snapshot" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/q.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let second = send_to(mut chat, "c-2", "message.dispatch", ",\"messageId\":\"m2\",\"text\":\"and then\"", 1001)?
+        assert second.ok
+        assert second.effects.len() == 0
+        let third = send_to(mut chat, "c-3", "message.dispatch", ",\"messageId\":\"m3\",\"text\":\"never mind\"", 1002)?
+        assert third.ok
+        let cancelled = send_to(mut chat, "c-4", "queued-run.cancel", ",\"runId\":\"run:thread:t1:ordinal:3\"", 1003)?
+        assert cancelled.ok
+        let finished = chat.agent_event("t1", done(.Completed), 1004)?
+        assert finished.len() == 1
+        let next = chat.captured("t1", 1, "abc", "[]", 1005)?
+        assert next.len() == 1
+        let started_next = match next[0] {
+            .StartTurn { prompt, resume_session, .. } => prompt == "and then" && resume_session == "s-1",
+            _ => false,
+        }
+        assert started_next
+    }
+}
+
+test "a restart marks the running turn interrupted and the next message resumes" {
+    provide { std.sys.MemFs } {
+        {
+            let first = Chat.open("/r.db", 1000)?
+            defer first.close()
+            started(mut first, 1000)?
+            let _ = first.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "half " }, 1001)?
+            let _ = first.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "a reply" }, 2000)?
+        }
+        let chat = Chat.open("/r.db", 5000)?
+        defer chat.close()
+        let shown = view(mut chat)?
+        assert shown.contains("\"status\":\"interrupted\"")
+        assert !shown.contains("\"status\":\"running\"")
+        assert shown.contains("half a reply")
+        let again = send_to(mut chat, "c-2", "message.dispatch", ",\"messageId\":\"m2\",\"text\":\"go on\"", 5001)?
+        assert again.ok
+        let resumed = match again.effects[again.effects.len() - 1] {
+            .StartTurn { resume_session, .. } => resume_session == "s-1",
+            _ => false,
+        }
+        assert resumed
+    }
+}
+
+priv fn prompt_of(effects: Vec<Effect>) -> str {
+    let found = "no StartTurn"
+    for effect in effects {
+        if effect is .StartTurn { prompt, .. } { found = prompt.clone() }
+    }
+    found
+}
+
+test "StartTurn carries the exact prompt, however the turn starts" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/p.db", 1000)?
+        defer chat.close()
+        let project = chat.add_project("/work", "work", 1000)?
+        assert chat.next_turn("t9") is .None
+        let launch = "{\"commandId\":\"l\",\"threadId\":\"t9\",\"projectId\":${quote(project)},\"modelSelection\":${SELECTION},\"initialMessage\":{\"messageId\":\"m0\",\"text\":\"launch me\",\"attachments\":[]}}"
+        let launched = chat.command("orchestration.launchThread", launch, 1000)?
+        assert launched.ok
+        assert prompt_of(launched.effects) == "launch me"
+        assert chat.thread_cwd("t9") == .Some("/work")
+
+        let made = send_to(mut chat, "c-create", "thread.create", ",\"projectId\":${quote(project)},\"modelSelection\":${SELECTION}", 1000)?
+        assert made.ok
+        let first = send_to(mut chat, "c-1", "message.dispatch", ",\"messageId\":\"m1\",\"text\":\"first words\"", 1001)?
+        assert prompt_of(first.effects) == "first words"
+        let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-9" }, 1002)?
+        let _ = send_to(mut chat, "c-2", "message.dispatch", ",\"messageId\":\"m2\",\"text\":\"after a \\\"commit\\\"\"", 1003)?
+        let _ = chat.agent_event("t1", done(.Completed), 1004)?
+        chat.tick(9000)?
+        assert prompt_of(chat.captured("t1", 1, "abc", "[]", 9001)?) == "after a \"commit\""
+        let ready = match chat.next_turn("t1") {
+            .Some(spec) => spec.resume_session == "s-9" && spec.cwd == "/work" && spec.model == "claude-opus-5-6" && spec.runtime_mode == "full-access" && spec.interaction_mode == "default",
+            .None => false,
+        }
+        assert ready
+    }
+}
+
+test "a repeated command answers the same and does nothing twice" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/i.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let first = send_to(mut chat, "c-p", "thread.pin", "", 1001)?
+        let _ = chat.take_changes()
+        let again = send_to(mut chat, "c-p", "thread.pin", "", 1002)?
+        assert again.ok
+        assert again.body == first.body
+        assert chat.take_changes().len() == 0
+        let resent = send_to(mut chat, "c-1", "message.dispatch", ",\"messageId\":\"m1\",\"text\":\"hi\"", 1003)?
+        assert resent.ok
+        assert resent.effects.len() == 0
+    }
+}
+
+test "the Stop button stops the running turn, and is no error when nothing runs" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/stop.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let first = send_to(mut chat, "s-1", "thread.stop", "", 1001)?
+        assert first.ok
+        assert first.effects.len() == 1
+        assert first.effects[0] is .Stop { .. }
+        let _ = chat.agent_event("t1", done(.Interrupted), 1002)?
+        assert view(mut chat)?.contains("\"run_interrupt_result\"")
+        let again = send_to(mut chat, "s-2", "thread.stop", "", 1003)?
+        assert again.ok
+        assert again.effects.is_empty()
+    }
+}
+
+test "an unknown command fails by name" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/u.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let reply = send_to(mut chat, "c-x", "thread.not-a-real-command", "", 1001)?
+        assert !reply.ok
+        assert reply.body.contains("\"_tag\":\"OrchestrationV2DispatchCommandError\"")
+        assert reply.body.contains("thread.not-a-real-command")
+    }
+}
+
+test "large tool output stays out of events and is read on request" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/o.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let _ = chat.agent_event("t1", shape.AgentEvent.ToolStarted { item: "tool", name: "Bash", input: "{\"command\":\"yes\"}" }, 1001)?
+        let output = ""
+        for i in 0..4000 {
+            output.push("line ${i} of output\n")
+        }
+        let _ = chat.take_changes()
+        let _ = chat.agent_event("t1", shape.AgentEvent.ToolDone { item: "tool", output: output.clone(), failed: false }, 1002)?
+        let sent = sent_to_thread(mut chat)
+        assert sent.contains("\"outputOmitted\":true")
+        assert !sent.contains("line 3999")
+        let shown = view(mut chat)?
+        assert !shown.contains("line 3999")
+        let id = "turn-item:run-attempt:1000-3:1:2"
+        assert sent.contains(id)
+        let whole = chat.turn_item("{\"threadId\":\"t1\",\"itemId\":${quote(id)}}")?
+        assert whole.contains("line 3999")
+    }
+}
+
+test "threads can be put away, brought back and deleted" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/a.db", 1000)?
+        defer chat.close()
+        started(mut chat, 1000)?
+        let busy = send_to(mut chat, "s-0", "thread.settle", "", 1001)?
+        assert !busy.ok
+        let _ = chat.agent_event("t1", done(.Completed), 1002)?
+        let _ = chat.captured("t1", 1, "abc", "[]", 1003)?
+        let steps: Vec<(str, str)> = [
+            ("thread.settle", ""),
+            ("thread.unsettle", ""),
+            ("thread.pin", ",\"orderKey\":\"a\""),
+            ("thread.unpin", ""),
+            ("thread.snooze", ",\"snoozedUntil\":\"2999-01-01T00:00:00.000Z\""),
+            ("thread.unsnooze", ""),
+            ("thread.mark-unread", ""),
+            ("thread.visit", ",\"visitedAt\":\"2999-01-01T00:00:00.000Z\""),
+            ("thread.metadata.update", ",\"title\":\"Renamed\""),
+            ("thread.runtime-mode.set", ",\"runtimeMode\":\"approval-required\""),
+            ("thread.interaction-mode.set", ",\"interactionMode\":\"plan\""),
+            ("thread.model-selection.set", ",\"modelSelection\":${SELECTION}"),
+            ("thread.archive", ""),
+        ]
+        let n: u64 = 0
+        for (kind, rest) in steps {
+            n += 1
+            let reply = send_to(mut chat, "s-${n}", kind, rest, 1004)?
+            assert reply.ok
+        }
+        assert chat.archived_snapshot().contains("Renamed")
+        assert !chat.shell_snapshot().contains("Renamed")
+        let back = send_to(mut chat, "s-u", "thread.unarchive", "", 1005)?
+        assert back.ok
+        assert chat.shell_snapshot().contains("Renamed")
+        let gone = send_to(mut chat, "s-d", "thread.delete", "", 1006)?
+        assert gone.ok
+        assert gone.effects.len() == 2
+        assert !chat.shell_snapshot().contains("Renamed")
+        assert view(mut chat)?.len() == 0
+    }
+}
+
+/// Not a check of behaviour: prints the two costs the server is judged by.
+test "timing: a text event, and opening 1000 threads" {
+    provide { std.sys.Host } {
+        let path = "/tmp/chat-timing-${std.time.wall_ns()}.db"
+        {
+            let chat = Chat.open(path, 1000)?
+            defer chat.close()
+            started(mut chat, 1000)?
+            let _ = chat.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "x" }, 1000)?
+            let _ = chat.take_changes()
+            let timer = std.time.Timer.start()
+            for i in 0..20000 {
+                // A piece every 5 ms, so one save for every 50 pieces.
+                let _ = chat.agent_event("t1", shape.AgentEvent.Text { item: "a", delta: "word " }, 1000 + i.to_i64() * 5)?
+                let _ = chat.take_changes()
+            }
+            std.sys.Stdio.eprintln("text event: ${std.time.Timer.elapsed_ns(timer) / 20000} ns each, 20000 events")
+
+            let project = chat.add_project("/work", "work", 1)?
+            for i in 0..999 {
+                let payload = "{\"commandId\":\"bulk-${i}\",\"type\":\"thread.create\",\"threadId\":\"b${i}\",\"projectId\":${quote(project)},\"modelSelection\":${SELECTION}}"
+                let reply = chat.command("orchestration.dispatchCommand", payload, 2000)?
+                assert reply.ok
+            }
+        }
+        let opening = std.time.Timer.start()
+        let again = Chat.open(path, 500000)?
+        defer again.close()
+        let took = std.time.Timer.elapsed_ns(opening)
+        std.sys.Stdio.eprintln("open with 1000 threads: ${took / 1000} us")
+        let listing = std.time.Timer.start()
+        let shell = again.shell_snapshot()
+        std.sys.Stdio.eprintln("shell snapshot: ${std.time.Timer.elapsed_ns(listing) / 1000} us, ${shell.len()} bytes")
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+test "an approval says why the agent asks" {
+    assert tool_prompt("command", "{\"command\":\"ls\",\"reason\":\"\"}") == "ls"
+    assert tool_prompt("command", "{\"command\":\"ls\",\"reason\":\"command failed; retry without sandbox?\"}") == "command failed; retry without sandbox?\n\nls"
+}

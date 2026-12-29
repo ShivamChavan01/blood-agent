@@ -1,0 +1,1344 @@
+/// `projects.writeFile`, `projects.searchContents`, `projects.listIgnoredFiles`,
+/// `projects.createNew`, and `projects.ensureScratch`.
+namespace work
+
+const PROJECT_FILE_PATH_MAX_LENGTH: u64 = 4_096u64
+const SAVE_COMPARE_MAX_BYTES: u64 = 8_388_608u64
+const PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH: u64 = 256u64
+const PROJECT_SEARCH_CONTENTS_MAX_LIMIT: u64 = 500u64
+const CONTENT_SEARCH_MAX_MATCHES_PER_FILE: u64 = 100u64
+const CONTENT_LINE_MAX_LENGTH: u64 = 512u64
+const IGNORED_FILES_LIMIT: u64 = 200u64
+const MAX_NAMED_FOLDER_ATTEMPTS: u64 = 100u64
+
+/// Implements `projects.writeFile`: contained atomic write (including symlink checks,
+/// `.git` refusal, mode preservation, UTF-8 BOM preservation, and `ifRevisions` conflict check).
+pub fn write_file(payload_json: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = req_str_field(c, "cwd")?.trim()
+    let rel_in: str = req_str_field(c, "relativePath")?
+    let contents: str = req_str_field(c, "contents")?
+    let encoding: Option<str> = opt_str_field(c, "encoding")?
+    let as_base64: bool = match encoding {
+        .Some(e) => {
+            if e != "base64" {
+                fail make_error(.BadInput, "invalid field 'encoding': expected 'base64'")
+            }
+            true
+        },
+        .None => false,
+    }
+    if cwd.is_empty() || rel_in.is_empty() {
+        fail make_error(.BadInput, "cwd and relativePath must be non-empty")
+    }
+    if rel_in.len() > PROJECT_FILE_PATH_MAX_LENGTH {
+        fail make_error(.BadInput, "relativePath exceeds maximum length")
+    }
+    if cwd.contains("\0") || rel_in.contains("\0") {
+        fail make_error(.BadInput, "path contains NUL byte")
+    }
+    if rel_in.starts_with("/") {
+        fail make_error(.OutsideRoot, "Workspace file path '$rel_in' escapes workspace root '$cwd'.")
+    }
+
+    let if_revisions: Option<Vec<str>> = read_opt_str_array(c, "ifRevisions")?
+
+    let real_root: str = try {
+        std.sys.Fs.resolve(cwd.clone())?
+    } catch {
+        e => fail io_error("Workspace file operation 'realpath-workspace-root' failed at '$cwd'", e),
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(real_root.clone())?
+    } catch {
+        e => fail io_error("Workspace file operation 'stat' failed at '$real_root'", e),
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        fail make_error(.BadInput, "Workspace root is not a directory: $real_root")
+    }
+
+    let abs_target: str = std.path.normalize(std.path.join(real_root.clone(), rel_in.clone()))
+    if !is_within_root(real_root.clone(), abs_target.clone()) || abs_target == real_root {
+        fail make_error(.OutsideRoot, "Workspace file path '$rel_in' escapes workspace root '$cwd'.")
+    }
+    let rel_clean: str = relative_to_root(real_root.clone(), abs_target.clone())
+    if rel_clean.is_empty() || rel_clean == "." || rel_clean == ".." || rel_clean.starts_with("../") {
+        fail make_error(.OutsideRoot, "Workspace file path '$rel_in' escapes workspace root '$cwd'.")
+    }
+
+    let real_target: str = resolve_write_target(real_root.clone(), cwd.clone(), rel_in.clone(), rel_clean.clone())?
+    if !is_within_root(real_root.clone(), real_target.clone()) || real_target == real_root {
+        fail make_error(
+            .OutsideRoot,
+            "Workspace file '$rel_in' resolves outside workspace root '$cwd': $real_target",
+        )
+    }
+    let named_target: str = std.path.join(real_root.clone(), rel_clean.clone())
+    if is_in_git_folder(real_target.clone())? || is_in_git_folder(named_target)? {
+        fail make_error(
+            .OutsideRoot,
+            "Workspace file '$rel_in' resolves outside workspace root '$cwd': $real_target",
+        )
+    }
+
+    let mode_res: Result<Option<u32>, WorkError> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(real_target.clone())?
+        if st.kind is std.sys.FileKind.Dir {
+            fail make_error(.NotFile, "Workspace path '$rel_in' in '$cwd' is not a file: $real_target")
+        }
+        let m: u32 = (st.mode & 0o777u16).to_u32()
+        Result.Ok(Option.Some(if m == 0u32 { 0o600u32 } else { m }))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                Result.Ok(Option.None)
+            } else {
+                Result.Err(make_error(.IoFailed, "Workspace file operation 'stat' failed at '$real_target': ${std.text.show(kind)}"))
+            }
+        },
+        e => Result.Err(e),
+    }
+    let existing_mode: Option<u32> = mode_res?
+    let replaces_file: bool = existing_mode.is_some()
+    let mode: u32 = existing_mode ?? 0o644u32
+
+    let bom: str = "\u{FEFF}"
+    let keeps_bom: bool = !as_base64 && replaces_file && !contents.starts_with(bom) && starts_with_utf8_bom(real_target.clone())
+
+    match if_revisions {
+        .Some(expected) => {
+            let current_opt: Option<str> = read_text_for_compare(real_target.clone(), as_base64)
+            let .Some(current_text) = current_opt else {
+                fail make_error(
+                    .IoFailed,
+                    "Workspace file '$rel_in' in '$cwd' changed on disk and was not written: $real_target",
+                )
+            }
+            let current_rev: str = file_content_revision(current_text)
+            let new_rev: str = file_content_revision(contents.clone())
+            let ok: bool = current_rev == new_rev
+            if !ok {
+                for i in 0u64..expected.len() {
+                    if expected[i] == current_rev {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            if !ok {
+                fail make_error(
+                    .IoFailed,
+                    "Workspace file '$rel_in' in '$cwd' changed on disk and was not written: $real_target",
+                )
+            }
+        },
+        .None => (),
+    }
+
+    let out_bytes: Vec<u8> = if as_base64 {
+        try {
+            std.enc.base64_decode_vec(std.bytes.of_str(contents).view_of(), .Standard)?
+        } catch {
+            _ => fail make_error(.BadInput, "invalid base64 contents"),
+        }
+    } else if keeps_bom {
+        std.bytes.of_str("$bom$contents")
+    } else {
+        std.bytes.of_str(contents)
+    }
+
+    let parent: str = try {
+        std.path.parent(real_target.clone())?
+    } catch {
+        NotFound {} => real_root.clone(),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent.clone())?
+    } catch {
+        e => fail io_error("Workspace file operation 'make-directory' failed at '$parent'", e),
+    }
+
+    atomic_write_bytes(real_target.clone(), out_bytes.view_of(), mode)?
+
+    let j: JsonBuf = JsonBuf.new(rel_clean.len() + 32u64)
+    j.raw("{\"relativePath\":")
+    j.str_val(rel_clean)
+    j.byte('}')
+    j.into_str()
+}
+
+/// Writes `bytes` to a sibling temp file, preserves `mode`, syncs, closes, renames, and syncs dir.
+pub fn atomic_write_bytes(target_path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { WorkError } {
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(target_path.clone(), mode)?
+    } catch {
+        e => fail io_error("Workspace file operation 'write-file' failed at '$target_path'", e),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, bytes)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match write_res {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail io_error("Workspace file operation 'write-file' failed at '$target_path'", e)
+        },
+        .Ok(_) => (),
+    }
+    let (tmp_path, fd) = std.sys.AtomicFile.into_parts(move af)
+    let _ = try { std.sys.set_file_mode(fd, mode)? } catch { _ => () }
+    let sync_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match sync_res {
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_os(tmp_path)? } catch { _ => () }
+            fail io_error("Workspace file operation 'write-file' failed at '$target_path'", e)
+        },
+        .Ok(_) => (),
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(target_path.clone())
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_path.clone(), target_os)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match rename_res {
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_os(tmp_path)? } catch { _ => () }
+            fail io_error("Workspace file operation 'write-file' failed at '$target_path'", e)
+        },
+        .Ok(_) => (),
+    }
+    let par_opt: Option<str> = try {
+        Option.Some(std.path.parent(target_path)?)
+    } catch {
+        NotFound {} => Option.None,
+    }
+    match par_opt {
+        .Some(p) => {
+            let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p))? } catch { _ => () }
+        },
+        .None => (),
+    }
+}
+
+/// Computes T3 Code's `fileContentRevision(contents)`: `${utf16_len}:${sha256_hex}`.
+pub fn file_content_revision(contents: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(contents)
+    let b: [u8] = raw.view_of()
+    let utf16_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let byte: u8 = b[i]
+        if byte < 0x80u8 {
+            utf16_len += 1u64
+            i += 1u64
+        } else if byte < 0xE0u8 {
+            utf16_len += 1u64
+            i += 2u64
+        } else if byte < 0xF0u8 {
+            utf16_len += 1u64
+            i += 3u64
+        } else {
+            utf16_len += 2u64
+            i += 4u64
+        }
+    }
+    let digest: [u8; 32] = std.crypto.sha256(b)
+    let hex: str = std.enc.hex_32(digest)
+    "$utf16_len:$hex"
+}
+
+priv fn starts_with_utf8_bom(file_path: str) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(file_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    let n: u64 = try {
+        std.sys.Fs.read_at(fd, 0u64, 3u64, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let v: [u8] = buf.view_of()
+    n == 3u64 && v[0] == 0xEFu8 && v[1] == 0xBBu8 && v[2] == 0xBFu8
+}
+
+priv fn read_text_for_compare(file_path: str, as_base64: bool) -> Option<str> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(file_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > SAVE_COMPARE_MAX_BYTES {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if st.len < 65_536u64 { st.len } else { 65_536u64 })
+    let off: u64 = 0u64
+    while off < st.len {
+        let rem: u64 = st.len - off
+        let step: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, off, step, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 { break }
+        off += n
+    }
+    let bytes: [u8] = buf.view_of()
+    if as_base64 {
+        return .Some(std.enc.base64_str(bytes, .Standard))
+    }
+    for i in 0u64..bytes.len {
+        if bytes[i] == 0u8 { return .None }
+    }
+    let start: u64 = if bytes.len >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 { 3u64 } else { 0u64 }
+    try {
+        Option.Some(std.text.from_utf8_slice(bytes[start..bytes.len])?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn resolve_write_target(real_root: str, cwd: str, rel_in: str, rel_clean: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let segs: Vec<str> = split_slashes(rel_clean)
+    let depth: u64 = segs.len()
+    while depth > 0u64 {
+        let cand: str = real_root.clone()
+        for i in 0u64..depth {
+            cand = std.path.join(cand, segs[i])
+        }
+        let res: Result<str, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.resolve(cand.clone())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(resolved) => {
+                let out: str = resolved
+                for i in depth..segs.len() {
+                    out = std.path.join(out, segs[i])
+                }
+                return out
+            },
+            .Err(err) => {
+                let exists: bool = try {
+                    let _ = std.sys.Fs.lstat(cand.clone())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !(err.kind is std.sys.IoKind.NotFound) || exists {
+                    fail make_error(
+                        .OutsideRoot,
+                        "Workspace file '$rel_in' resolves outside workspace root '$cwd': $cand",
+                    )
+                }
+            },
+        }
+        depth -= 1u64
+    }
+    std.path.join(real_root, rel_clean)
+}
+
+priv fn is_in_git_folder(abs_path: str) -> bool needs { std.sys.Fs } fails { WorkError } {
+    let segs: Vec<str> = split_slashes(abs_path.clone())
+    for i in 0u64..segs.len() {
+        let name: str = to_ascii_upper(segs[i])
+        if name == ".GIT" || name == "GIT~1" { return true }
+    }
+    let folder: str = abs_path.clone()
+    loop {
+        let parent: str = try {
+            std.path.parent(folder.clone())?
+        } catch {
+            NotFound {} => return false,
+        }
+        if parent == folder { return false }
+        folder = parent
+        let has_head: bool = path_entry_exists(std.path.join(folder.clone(), "HEAD"))?
+        if has_head {
+            let has_common: bool = path_entry_exists(std.path.join(folder.clone(), "commondir"))?
+            let has_objects: bool = path_entry_exists(std.path.join(folder.clone(), "objects"))?
+            let has_refs: bool = path_entry_exists(std.path.join(folder.clone(), "refs"))?
+            if has_common || (has_objects && has_refs) {
+                return true
+            }
+        }
+        let dot_git: str = std.path.join(folder.clone(), ".git")
+        let dg_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(dot_git)?)
+        } catch {
+            e => {
+                if e.kind is std.sys.IoKind.NotFound || e.kind is std.sys.IoKind.NotDir {
+                    Option.None
+                } else {
+                    fail io_error("stat git check", e)
+                }
+            },
+        }
+        match dg_opt {
+            .Some(st) if st.kind is std.sys.FileKind.File => return false,
+            _ => (),
+        }
+    }
+}
+
+priv fn path_entry_exists(p: str) -> bool needs { std.sys.Fs } fails { WorkError } {
+    try {
+        let _ = std.sys.Fs.lstat(p.clone())?
+        true
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound || e.kind is std.sys.IoKind.NotDir {
+                false
+            } else {
+                fail io_error("stat '$p'", e)
+            }
+        },
+    }
+}
+
+priv fn split_slashes(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == '/' {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch >= 'a' && ch <= 'z' {
+            b[i] = ch - 32u8
+        }
+    }
+    std.sys.decode_utf8_lossy(b)
+}
+
+priv fn read_opt_str_array(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails { WorkError } {
+    let f_opt: Option<std.json.Cursor> = try {
+        Option.Some(c.field(key)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(fc) = f_opt else { return .None }
+    let kind: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        e => fail json_error("invalid field '$key'", e),
+    }
+    if kind is std.json.Kind.Null { return .None }
+    if !(kind is std.json.Kind.Array) {
+        fail make_error(.BadInput, "invalid field '$key': expected array")
+    }
+    let items: Vec<str> = try {
+        fc.decode<Vec<str>>()?
+    } catch {
+        e => fail json_error("invalid field '$key'", e),
+    }
+    .Some(items)
+}
+
+// ---------------------------------------------------------------------------
+// projects.searchContents
+// ---------------------------------------------------------------------------
+
+struct ContentMatchRange {
+    start: u64,
+    end: u64,
+}
+
+struct ContentMatch {
+    path: str,
+    line_number: u64,
+    line_content: str,
+    ranges: Vec<ContentMatchRange>,
+}
+
+/// Implements `projects.searchContents` using streaming `rg --json` (falling back to literal
+/// search with `regexFallbackError` on bad regex). Stops the child process once enough results arrive.
+pub fn search_contents(payload_json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = req_str_field(c, "cwd")?.trim()
+    let query: str = req_str_field(c, "query")?
+    let limit: u64 = u64_field(c, "limit", 50u64)?
+    let case_sensitive: bool = bool_field(c, "caseSensitive", false)?
+    let whole_word: bool = bool_field(c, "wholeWord", false)?
+    let use_regex: bool = bool_field(c, "useRegex", false)?
+
+    if cwd.is_empty() {
+        fail make_error(.BadInput, "cwd must be non-empty")
+    }
+    if query.is_empty() {
+        fail make_error(.BadInput, "query must be non-empty")
+    }
+    if query.len() > PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH {
+        fail make_error(.BadInput, "query exceeds maximum length of $PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH")
+    }
+    if limit == 0u64 || limit > PROJECT_SEARCH_CONTENTS_MAX_LIMIT {
+        fail make_error(.BadInput, "limit must be between 1 and $PROJECT_SEARCH_CONTENTS_MAX_LIMIT")
+    }
+    let real_root: str = try {
+        std.sys.Fs.resolve(cwd.clone())?
+    } catch {
+        e => fail io_error("resolve workspace root", e),
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(real_root.clone())?
+    } catch {
+        e => fail io_error("stat workspace root", e),
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        fail make_error(.BadInput, "workspace root is not a directory")
+    }
+
+    let (matches, truncated, regex_err) = run_rg_search(real_root.clone(), query.clone(), limit, case_sensitive, whole_word, use_regex)?
+    let j: JsonBuf = JsonBuf.new(matches.len() * 96u64 + 64u64)
+    j.raw("{\"matches\":[")
+    for i in 0u64..matches.len() {
+        if i > 0u64 { j.byte(',') }
+        let m: ContentMatch = matches[i]
+        j.raw("{\"path\":")
+        j.str_val(m.path)
+        j.raw(",\"lineNumber\":")
+        j.u64_val(m.line_number)
+        j.raw(",\"lineContent\":")
+        j.str_val(m.line_content)
+        j.raw(",\"matchRanges\":[")
+        for r in 0u64..m.ranges.len() {
+            if r > 0u64 { j.byte(',') }
+            j.raw("{\"start\":")
+            j.u64_val(m.ranges[r].start)
+            j.raw(",\"end\":")
+            j.u64_val(m.ranges[r].end)
+            j.byte('}')
+        }
+        j.raw("]}")
+    }
+    j.raw("],\"truncated\":")
+    j.bool_val(truncated)
+    match regex_err {
+        .Some(err_msg) => {
+            j.raw(",\"regexFallbackError\":")
+            j.str_val(err_msg)
+        },
+        .None => (),
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn run_rg_search(
+    real_root: str,
+    query: str,
+    limit: u64,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> (Vec<ContentMatch>, bool, Option<str>) needs { std.sys.Process } fails { WorkError } {
+    let (matches, truncated, exit_code, bad_regex) = stream_rg_once(
+        real_root.clone(),
+        query.clone(),
+        limit,
+        case_sensitive,
+        whole_word,
+        use_regex,
+    )?
+    if use_regex && exit_code == 2 {
+        let fallback_err: str = if bad_regex.is_empty() { "Invalid regex" } else { bad_regex }
+        let (fb_matches, fb_trunc, _fb_code, _fb_err) = stream_rg_once(
+            real_root,
+            query,
+            limit,
+            case_sensitive,
+            whole_word,
+            false,
+        )?
+        return (fb_matches, fb_trunc, .Some(fallback_err))
+    }
+    (matches, truncated, .None)
+}
+
+priv fn stream_rg_once(
+    real_root: str,
+    query: str,
+    limit: u64,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> (Vec<ContentMatch>, bool, i32, str) needs { std.sys.Process } fails { WorkError } {
+    let args: Vec<str> = [
+        "--no-config",
+        "--json",
+        "--color",
+        "never",
+        "--max-count",
+        "${CONTENT_SEARCH_MAX_MATCHES_PER_FILE + 1u64}",
+        "--glob",
+        "!.git",
+    ]
+    if case_sensitive {
+        args.push("--case-sensitive")
+    } else {
+        args.push("--ignore-case")
+    }
+    if whole_word {
+        args.push("--word-regexp")
+    }
+    if !use_regex {
+        args.push("--fixed-strings")
+    }
+    args.push("-e")
+    args.push(query.clone())
+    args.push(".")
+
+    let cmd: std.sys.RawCommand = make_raw_cmd("rg", args.view_of(), real_root.clone())
+
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_res: Result<std.sys.ReadPipeChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_stdout_raw(cmd, opts)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let child: std.sys.ReadPipeChild = match child_res {
+        .Ok(ch) => ch,
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound {
+                fail make_error(.IoFailed, "ripgrep (rg) is not installed")
+            }
+            fail io_error("spawn rg", e)
+        },
+    }
+
+    let matches: Vec<ContentMatch> = []
+    let per_file: Map<str, u64> = Map.new()
+    let truncated: bool = false
+    let stopped_early: bool = false
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.ReadPipeChild.read_some(mut child, mut chunk)?
+        } catch {
+            e => {
+                std.sys.ReadPipeChild.abort(move child)
+                fail io_error("read rg output", e)
+            },
+        }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+        let pb: [u8] = pending.view_of()
+        let start: u64 = 0u64
+        for i in 0u64..pb.len {
+            if pb[i] == '\n' {
+                let line: [u8] = pb[start..i]
+                start = i + 1u64
+                if line.len > 0u64 {
+                    let keep_going: bool = handle_rg_json_line(line, limit, mut per_file, mut matches, mut truncated)
+                    if !keep_going {
+                        stopped_early = true
+                        break
+                    }
+                }
+            }
+        }
+        if stopped_early { break }
+        if start > 0u64 {
+            let rem: Vec<u8> = pb[start..pb.len].to_vec()
+            pending.clear()
+            pending.push_bytes(rem.view_of())
+        }
+    }
+
+    if stopped_early {
+        std.sys.ReadPipeChild.abort(move child)
+        return (matches, true, 0, "")
+    }
+    let exit: std.sys.Exit = try {
+        std.sys.ReadPipeChild.close(move child)?
+    } catch {
+        e => fail io_error("wait rg", e),
+    }
+    let code: i32 = match exit {
+        .Code(c) => c.to_i32(),
+        _ => 1,
+    }
+    let err_line: str = if use_regex && code == 2 {
+        read_rg_regex_error(real_root, query, case_sensitive, whole_word)
+    } else {
+        ""
+    }
+    (matches, truncated, code, err_line)
+}
+
+priv fn read_rg_regex_error(real_root: str, query: str, case_sensitive: bool, whole_word: bool) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("rg")
+    std.sys.arg(mut cmd, "--no-config")
+    std.sys.arg(mut cmd, "--color")
+    std.sys.arg(mut cmd, "never")
+    if case_sensitive { std.sys.arg(mut cmd, "--case-sensitive") } else { std.sys.arg(mut cmd, "--ignore-case") }
+    if whole_word { std.sys.arg(mut cmd, "--word-regexp") }
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, query)
+    std.sys.arg(mut cmd, ".")
+    std.sys.in_dir(mut cmd, real_root)
+    let out_opt: Option<std.sys.BytesOutput> = try {
+        Option.Some(std.sys.run_bytes(cmd, 4_096u64)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(out) = out_opt else { return "Invalid regex" }
+    let err_s: str = std.sys.decode_utf8_lossy(out.stderr).trim()
+    let lines: Vec<str> = err_s.lines()
+    for i in 0u64..lines.len() {
+        let l: str = lines[i].trim()
+        if !l.is_empty() { return l }
+    }
+    "Invalid regex"
+}
+
+priv fn handle_rg_json_line(
+    line: [u8],
+    limit: u64,
+    mut per_file: Map<str, u64>,
+    mut matches: Vec<ContentMatch>,
+    mut truncated: bool,
+) -> bool {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let typ: Option<str> = try { c.opt_str("type")? } catch { _ => .None }
+    let .Some(t) = typ else { return true }
+    if t != "match" { return true }
+    let data: std.json.Cursor = try { c.field("data")? } catch { _ => return true }
+    let raw_path_opt: Option<str> = try { data.field("path")?.opt_str("text")? } catch { _ => .None }
+    let .Some(raw_path) = raw_path_opt else { return true }
+    let rel_path: str = if raw_path.starts_with("./") { raw_path[2u64..raw_path.len()].clone() } else { raw_path }
+
+    let seen: u64 = per_file.get_cloned(rel_path) ?? 0u64
+    if seen >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE {
+        truncated = true
+        return true
+    }
+
+    let line_num: u64 = try { data.field("line_number")?.as_u64()? } catch { _ => return true }
+    let raw_line_opt: Option<str> = try { data.field("lines")?.opt_str("text")? } catch { _ => .None }
+    let .Some(raw_line) = raw_line_opt else { return true }
+    let trimmed_line: str = strip_line_ending(raw_line)
+    let shown_line: str = truncate_utf16(trimmed_line.clone(), CONTENT_LINE_MAX_LENGTH)
+    let shown_utf16: u64 = utf16_len_of(shown_line.clone())
+
+    let ranges: Vec<ContentMatchRange> = []
+    let line_bytes_vec: Vec<u8> = std.bytes.of_str(trimmed_line)
+    let line_bytes: [u8] = line_bytes_vec.view_of()
+    let sub_opt: Option<std.json.Cursor> = try { Option.Some(data.field("submatches")?) } catch { _ => .None }
+    match sub_opt {
+        .Some(sub) => {
+            let sub_cur: std.json.Cursor = sub
+            loop {
+                let elem_opt: Option<std.json.Cursor> = try { sub_cur.next_elem()? } catch { _ => .None }
+                let .Some(sc) = elem_opt else { break }
+                let sb: u64 = try { sc.field("start")?.as_u64()? } catch { _ => continue }
+                let eb: u64 = try { sc.field("end")?.as_u64()? } catch { _ => continue }
+                if eb <= line_bytes.len && sb <= eb {
+                    let s16: u64 = byte_offset_to_utf16(line_bytes, sb)
+                    let e16: u64 = byte_offset_to_utf16(line_bytes, eb)
+                    if e16 <= shown_utf16 {
+                        ranges.push(ContentMatchRange { start: s16, end: e16 })
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+
+    if matches.len() >= limit {
+        truncated = true
+        return false
+    }
+    per_file.insert(rel_path.clone(), seen + 1u64)
+    matches.push(ContentMatch { path: rel_path, line_number: line_num, line_content: shown_line, ranges })
+    true
+}
+
+priv fn strip_line_ending(s: str) -> str {
+    let end: u64 = s.len()
+    if end > 0u64 && s.byte(end - 1u64) == '\n' { end -= 1u64 }
+    if end > 0u64 && s.byte(end - 1u64) == '\r' { end -= 1u64 }
+    if end == s.len() { s } else { s[0u64..end].clone() }
+}
+
+priv fn utf16_len_of(s: str) -> u64 {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    byte_offset_to_utf16(raw.view_of(), raw.len())
+}
+
+priv fn byte_offset_to_utf16(b: [u8], byte_off: u64) -> u64 {
+    let lim: u64 = if byte_off < b.len { byte_off } else { b.len }
+    let u16_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        let ch: u8 = b[i]
+        if ch < 0x80u8 {
+            u16_n += 1u64
+            i += 1u64
+        } else if ch < 0xE0u8 {
+            u16_n += 1u64
+            i += 2u64
+        } else if ch < 0xF0u8 {
+            u16_n += 1u64
+            i += 3u64
+        } else {
+            u16_n += 2u64
+            i += 4u64
+        }
+    }
+    u16_n
+}
+
+priv fn truncate_utf16(s: str, max_u16: u64) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = raw.view_of()
+    let u16_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch: u8 = b[i]
+        let step_b: u64 = if ch < 0x80u8 { 1u64 } else if ch < 0xE0u8 { 2u64 } else if ch < 0xF0u8 { 3u64 } else { 4u64 }
+        let step_u: u64 = if step_b == 4u64 { 2u64 } else { 1u64 }
+        if u16_n + step_u > max_u16 {
+            return s[0u64..i].clone()
+        }
+        u16_n += step_u
+        i += step_b
+    }
+    s.clone()
+}
+
+// ---------------------------------------------------------------------------
+// projects.listIgnoredFiles
+// ---------------------------------------------------------------------------
+
+/// Implements `projects.listIgnoredFiles`, streaming `git ls-files --others --ignored ... -z`
+/// and keeping only the first 200 matching paths in sort order.
+pub fn list_ignored_files(payload_json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = req_str_field(c, "cwd")?.trim()
+    let query_lower: str = to_ascii_lower((opt_str_field(c, "query")? ?? "").trim())
+    if cwd.is_empty() {
+        fail make_error(.BadInput, "cwd must be non-empty")
+    }
+    if query_lower.len() > 256u64 {
+        fail make_error(.BadInput, "query exceeds maximum length of 256")
+    }
+    let real_root: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        e => fail io_error("resolve workspace root", e),
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(real_root.clone())?
+    } catch {
+        e => fail io_error("stat workspace root", e),
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        fail make_error(.BadInput, "workspace root is not a directory")
+    }
+
+    let cmd: std.sys.RawCommand = make_raw_cmd(
+        "git",
+        ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"],
+        real_root.clone(),
+    )
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_opt: Option<std.sys.ReadPipeChild> = try {
+        Option.Some(std.sys.spawn_stdout_raw(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(child) = child_opt else {
+        return "{\"files\":[],\"truncated\":false}"
+    }
+
+    let paths: Vec<str> = []
+    let truncated: bool = false
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.ReadPipeChild.read_some(mut child, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.ReadPipeChild.abort(move child)
+                return "{\"files\":[],\"truncated\":false}"
+            },
+        }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+        let pb: [u8] = pending.view_of()
+        let start: u64 = 0u64
+        for i in 0u64..pb.len {
+            if pb[i] == 0u8 {
+                let rec: [u8] = pb[start..i]
+                start = i + 1u64
+                if rec.len > 0u64 && rec[rec.len - 1u64] != '/' {
+                    let entry: str = std.text.from_utf8_lossy(rec)
+                    if query_lower.is_empty() || to_ascii_lower(entry.clone()).contains(query_lower.clone()) {
+                        paths.push(entry)
+                        if paths.len() > IGNORED_FILES_LIMIT * 4u64 {
+                            keep_smallest_paths(mut paths, mut truncated)
+                        }
+                    }
+                }
+            }
+        }
+        if start > 0u64 {
+            let rem: Vec<u8> = pb[start..pb.len].to_vec()
+            pending.clear()
+            pending.push_bytes(rem.view_of())
+        }
+    }
+
+    let exit: std.sys.Exit = try {
+        std.sys.ReadPipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => return "{\"files\":[],\"truncated\":false}",
+    }
+    if !(exit is .Code(0)) {
+        return "{\"files\":[],\"truncated\":false}"
+    }
+    keep_smallest_paths(mut paths, mut truncated)
+
+    let j: JsonBuf = JsonBuf.new(paths.len() * 48u64 + 64u64)
+    j.raw("{\"files\":[")
+    let wrote: u64 = 0u64
+    for i in 0u64..paths.len() {
+        let rel: str = paths[i]
+        let full: str = std.path.join(real_root.clone(), rel.clone())
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match st_opt {
+            .Some(st) if st.kind is std.sys.FileKind.File => {
+                if wrote > 0u64 { j.byte(',') }
+                j.raw("{\"path\":")
+                j.str_val(rel)
+                j.raw(",\"byteLength\":")
+                j.u64_val(st.len)
+                j.byte('}')
+                wrote += 1u64
+            },
+            _ => (),
+        }
+    }
+    j.raw("],\"truncated\":")
+    j.bool_val(truncated)
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn keep_smallest_paths(mut paths: Vec<str>, mut truncated: bool) {
+    paths.sort_by { a, b => cmp_str(a, b) }
+    if paths.len() > IGNORED_FILES_LIMIT {
+        truncated = true
+        while paths.len() > IGNORED_FILES_LIMIT {
+            let _ = try { paths.pop()? } catch { _ => break }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// projects.createNew & projects.ensureScratch
+// ---------------------------------------------------------------------------
+
+/// Creates and scaffolds a new Git-backed project directory under `projectsRoot` (or
+/// `newProjectsRoot`). Returns `{"title","workspaceRoot"}` plus `"commitError"` when the
+/// initial commit failed.
+pub fn create_new_project(payload_json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let name: str = req_str_field(c, "name")?.trim()
+    if name.is_empty() || name.len() > 200u64 {
+        fail make_error(.BadInput, "name must be between 1 and 200 characters")
+    }
+    let root_opt: Option<str> = match opt_str_field(c, "projectsRoot")? {
+        .Some(r) => .Some(r),
+        .None => opt_str_field(c, "newProjectsRoot")?,
+    }
+    let .Some(raw_root) = root_opt else {
+        fail make_error(.BadInput, "missing required string field 'projectsRoot'")
+    }
+    let projects_root: str = raw_root.trim()
+    if projects_root.is_empty() {
+        fail make_error(.BadInput, "projectsRoot must be non-empty")
+    }
+    try {
+        std.sys.Fs.make_dir_all(projects_root.clone())?
+    } catch {
+        e => fail io_error("Failed to create the project folder.", e),
+    }
+
+    let slug: str = new_project_folder_name(name.clone())
+    let claimed: Option<str> = .None
+    for attempt in 1u64..(MAX_NAMED_FOLDER_ATTEMPTS + 1u64) {
+        let dir_name: str = if attempt == 1u64 { slug.clone() } else { "$slug-$attempt" }
+        let candidate: str = std.path.join(projects_root.clone(), dir_name)
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir(candidate.clone())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(_) => {
+                claimed = .Some(candidate)
+                break
+            },
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.Exists) {
+                    fail make_error(.IoFailed, "Failed to create the project folder.")
+                }
+            },
+        }
+    }
+    let .Some(workspace_root) = claimed else {
+        fail make_error(.IoFailed, "Failed to create the project folder: every folder name for \"$slug\" is taken.")
+    }
+
+    let commit_err_res: Result<Option<str>, WorkError> = try {
+        Result.Ok(scaffold_named_project(workspace_root.clone(), name.clone())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let commit_error: Option<str> = match commit_err_res {
+        .Ok(ce) => ce,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(workspace_root.clone())? } catch { _ => () }
+            fail e
+        },
+    }
+
+    let j: JsonBuf = JsonBuf.new(workspace_root.len() + name.len() + 96u64)
+    j.raw("{\"title\":")
+    j.str_val(name)
+    j.raw(",\"workspaceRoot\":")
+    j.str_val(workspace_root)
+    match commit_error {
+        .Some(msg) => {
+            j.raw(",\"commitError\":")
+            j.str_val(msg)
+        },
+        .None => (),
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+/// Validates that the scratch directory is not inside an enclosing Git repository, creates it,
+/// and returns `{"title":"No project","workspaceRoot":...}`.
+pub fn ensure_scratch(payload_json: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let base_opt: Option<str> = match opt_str_field(c, "dataDir")? {
+        .Some(d) => .Some(d),
+        .None => opt_str_field(c, "baseDir")?,
+    }
+    let scratch_opt: Option<str> = opt_str_field(c, "scratchRoot")?
+    let (base_dir, scratch_root): (str, str) = match (base_opt, scratch_opt) {
+        (.Some(b), .Some(s)) => (b.trim(), s.trim()),
+        (.Some(b), .None) => {
+            let bt: str = b.trim()
+            (bt.clone(), std.path.join(bt, "scratch"))
+        },
+        (.None, .Some(s)) => {
+            let st: str = s.trim()
+            let par: str = try { std.path.parent(st.clone())? } catch { NotFound {} => st.clone() }
+            (par, st)
+        },
+        (.None, .None) => fail make_error(.BadInput, "missing required string field 'dataDir'"),
+    }
+    if base_dir.is_empty() || scratch_root.is_empty() {
+        fail make_error(.BadInput, "dataDir and scratchRoot must be non-empty")
+    }
+
+    let check_dir: str = if (try { std.sys.Fs.exists(base_dir.clone())? } catch { _ => false }) {
+        base_dir.clone()
+    } else {
+        nearest_existing_dir(base_dir.clone())
+    }
+    let repo_opt: Option<RepoInfo> = try {
+        find_repo(check_dir)?
+    } catch {
+        _ => .None,
+    }
+    match repo_opt {
+        .Some(repo) => {
+            fail make_error(
+                .BadInput,
+                "Chats without a project are off because the data folder $base_dir is inside the Git repository ${repo.root}. Move the data folder outside it with --data, then start the core again.",
+            )
+        },
+        .None => (),
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(scratch_root.clone())?
+    } catch {
+        _ => fail make_error(.IoFailed, "Failed to create the folder for threads without a project."),
+    }
+    let real_scratch: str = try {
+        std.sys.Fs.resolve(scratch_root.clone())?
+    } catch {
+        _ => scratch_root,
+    }
+
+    let j: JsonBuf = JsonBuf.new(real_scratch.len() + 64u64)
+    j.raw("{\"title\":\"No project\",\"workspaceRoot\":")
+    j.str_val(real_scratch)
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn make_raw_cmd(prog: str, args: [str], cwd: str) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len + 1u64)
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(prog)))
+    for i in 0u64..args.len {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i])))
+    }
+    std.sys.RawCommand { argv, cwd: cwd.clone(), raw_win_args: .None }
+}
+
+priv fn nearest_existing_dir(p: str) -> str needs { std.sys.Fs } {
+    let cur: str = p.clone()
+    loop {
+        let par: str = try {
+            std.path.parent(cur.clone())?
+        } catch {
+            NotFound {} => return "/",
+        }
+        if par == cur { return cur }
+        cur = par
+        let ok: bool = try { std.sys.Fs.exists(cur.clone())? } catch { _ => false }
+        if ok { return cur }
+    }
+}
+
+priv fn scaffold_named_project(cwd: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let branch_out: std.sys.BytesOutput = run_git_raw(cwd.clone(), "", true, [], ["config", "--get", "init.defaultBranch"], 256u64)?
+    let branch_raw: str = if branch_out.status is .Code(0) { std.sys.decode_utf8_lossy(branch_out.stdout).trim() } else { "" }
+    let branch: str = if branch_raw.is_empty() { "main" } else { branch_raw }
+
+    let init_res: Result<std.sys.BytesOutput, WorkError> = try {
+        Result.Ok(run_git_raw(cwd.clone(), "", false, [], ["init", "--initial-branch=$branch"], 4_096u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match init_res {
+        .Err(e) => {
+            if e.message.contains("not installed") || e.kind is .NotFound {
+                fail make_error(.GitFailed, "Git isn't installed on this machine. Install Git to create a project.")
+            }
+            fail e
+        },
+        .Ok(out) => {
+            if !(out.status is .Code(0)) {
+                if out.status is .Code(127) {
+                    fail make_error(.GitFailed, "Git isn't installed on this machine. Install Git to create a project.")
+                }
+                fail git_failure("init", out.status, std.sys.decode_utf8_lossy(out.stderr))
+            }
+        },
+    }
+
+    let readme: str = "<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# $name\n"
+    try {
+        std.sys.Fs.write(std.path.join(cwd.clone(), "README.md"), std.bytes.of_str(readme))?
+        let assets: str = std.path.join(cwd.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        std.sys.Fs.write(std.path.join(assets, "icon.svg"), std.bytes.of_str(named_project_icon_svg(name)))?
+    } catch {
+        e => fail io_error("Failed to create the project folder.", e),
+    }
+
+    let _ = run_git_write(cwd.clone(), "", [], ["-c", "core.safecrlf=false", "add", "--force", "--", "README.md", "assets/icon.svg"], "add initial files")?
+    let commit_out: std.sys.BytesOutput = run_git_raw(cwd, "", false, [], ["commit", "--message", "Initial commit"], 4_096u64)?
+    if commit_out.status is .Code(0) {
+        return .None
+    }
+    .Some(describe_commit_failure(std.sys.decode_utf8_lossy(commit_out.stderr)))
+}
+
+priv fn describe_commit_failure(stderr: str) -> str {
+    let low: str = to_ascii_lower(stderr.clone())
+    if low.contains("identity unknown") || low.contains("tell me who you are") || low.contains("no name") || low.contains("no email") {
+        return "Git has no name or email on this machine. Set user.name and user.email, then commit."
+    }
+    let lines: Vec<str> = stderr.lines()
+    let last: str = ""
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if !t.is_empty() { last = t }
+    }
+    if last.is_empty() { "Git could not make the first commit." } else { last }
+}
+
+/// Matches `newProjectFolderName` in `packages/shared/src/path.ts`.
+pub fn new_project_folder_name(name: str) -> str {
+    let lower: str = to_ascii_lower(name)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_dash: bool = true
+    for i in 0u64..lower.len() {
+        let ch: u8 = lower.byte(i)
+        let is_alnum: bool = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+        if is_alnum {
+            buf.push_byte(ch)
+            prev_dash = false
+        } else if !prev_dash {
+            buf.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw: str = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+    let trimmed_len: u64 = if raw.len() > 64u64 { 64u64 } else { raw.len() }
+    while trimmed_len > 0u64 && raw.byte(trimmed_len - 1u64) == '-' {
+        trimmed_len -= 1u64
+    }
+    let slug: str = raw[0u64..trimmed_len].clone()
+    if slug.is_empty() { return "project" }
+    if is_windows_reserved_name(slug.clone()) { "$slug-project" } else { slug }
+}
+
+priv fn is_windows_reserved_name(slug: str) -> bool {
+    match slug {
+        "con" | "prn" | "aux" | "nul" => true,
+        "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9" => true,
+        "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => true,
+        _ => false,
+    }
+}
+
+priv fn named_project_icon_svg(name: str) -> str {
+    let words: Vec<str> = []
+    let start: u64 = 0u64
+    let in_word: bool = false
+    for i in 0u64..name.len() {
+        let ch: u8 = name.byte(i)
+        let is_alnum: bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        if is_alnum && !in_word {
+            start = i
+            in_word = true
+        } else if !is_alnum && in_word {
+            words.push(name[start..i].clone())
+            in_word = false
+        }
+    }
+    if in_word {
+        words.push(name[start..name.len()].clone())
+    }
+    let initials: str = if words.len() >= 2u64 {
+        to_ascii_upper("${words[0][0u64..1u64]}${words[1][0u64..1u64]}")
+    } else if words.len() == 1u64 {
+        to_ascii_upper(words[0][0u64..1u64].clone())
+    } else {
+        let t: str = name.trim()
+        if t.is_empty() { "?" } else { t[0u64..1u64].clone() }
+    }
+    let h: u32 = 0u32
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let b: [u8] = nb.view_of()
+    let bi: u64 = 0u64
+    while bi < b.len {
+        let b0: u32 = b[bi].to_u32()
+        let cp: u32 = if b0 < 0x80u32 {
+            bi += 1u64
+            b0
+        } else if b0 < 0xE0u32 && bi + 1u64 < b.len {
+            let v: u32 = ((b0 & 0x1Fu32) << 6u32) | (b[bi + 1u64].to_u32() & 0x3Fu32)
+            bi += 2u64
+            v
+        } else if b0 < 0xF0u32 && bi + 2u64 < b.len {
+            let v: u32 = ((b0 & 0x0Fu32) << 12u32) | ((b[bi + 1u64].to_u32() & 0x3Fu32) << 6u32) | (b[bi + 2u64].to_u32() & 0x3Fu32)
+            bi += 3u64
+            v
+        } else if bi + 3u64 < b.len {
+            let v: u32 = ((b0 & 0x07u32) << 18u32) | ((b[bi + 1u64].to_u32() & 0x3Fu32) << 12u32) | ((b[bi + 2u64].to_u32() & 0x3Fu32) << 6u32) | (b[bi + 3u64].to_u32() & 0x3Fu32)
+            bi += 4u64
+            v
+        } else {
+            bi += 1u64
+            0u32
+        }
+        h = u32.wrapping_add(u32.wrapping_mul(h, 31u32), cp)
+    }
+    let bg: str = match h % 15u32 {
+        0u32 => "#dc2626",
+        1u32 => "#ea580c",
+        2u32 => "#d97706",
+        3u32 => "#16a34a",
+        4u32 => "#059669",
+        5u32 => "#0d9488",
+        6u32 => "#0891b2",
+        7u32 => "#0284c7",
+        8u32 => "#2563eb",
+        9u32 => "#4f46e5",
+        10u32 => "#7c3aed",
+        11u32 => "#9333ea",
+        12u32 => "#c026d3",
+        13u32 => "#db2777",
+        _ => "#e11d48",
+    }
+    let fs: str = if initials.len() > 1u64 { "26" } else { "32" }
+    let esc: str = initials.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"$bg\"/>\n  <text x=\"32\" y=\"32\" dy=\"0.35em\" text-anchor=\"middle\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"$fs\" font-weight=\"600\" fill=\"#ffffff\">$esc</text>\n</svg>\n"
+}

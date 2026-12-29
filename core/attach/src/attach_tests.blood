@@ -1,0 +1,236 @@
+/// Unit tests for `core/attach`: limits, path tricks, HMAC signing/expiry/tampering,
+/// streaming large uploads, stale sweep, persist, claim, favicon lookup, and CSP headers.
+namespace attach
+
+priv fn test_png_bytes() -> Vec<u8> {
+    // Valid 1x1 PNG header + minimal bytes.
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+test "limits, extensions, magic bytes, and path tricks" {
+    assert is_supported_image_mime("image/png")
+    assert is_supported_image_mime("IMAGE/JPEG; charset=utf-8")
+    assert !is_supported_image_mime("image/svg+xml")
+
+    assert attachment_file_ext("report.PDF") == ".pdf"
+    assert attachment_file_ext("evil.part") == ".bin"
+    assert attachment_file_ext("weird.foo bar") == ".bin"
+    assert attachment_file_ext("noext") == ".bin"
+    assert attachment_file_ext("../dir/file.txt") == ".txt"
+
+    assert is_svg_attachment("icon.svg", "application/octet-stream")
+    assert is_svg_attachment("vector", "image/svg+xml")
+    assert !is_svg_attachment("photo.png", "image/png")
+
+    assert image_mime_from_bytes(test_png_bytes().view_of()) == .Some("image/png")
+    assert image_mime_from_bytes([0xffu8, 0xd8u8, 0xffu8, 0xe0u8]) == .Some("image/jpeg")
+    assert image_mime_from_bytes(std.bytes.of_str("GIF89a").view_of()) == .Some("image/gif")
+    assert image_mime_from_bytes(std.bytes.of_str("not an image").view_of()) is .None
+
+    assert parse_image_dimensions(test_png_bytes().view_of()) == .Some((3u32, 2u32))
+
+    // Path traversal tricks in names and IDs.
+    assert normalize_relative_path("../secret.txt") is .None
+    assert normalize_relative_path("a/../../secret.txt") is .None
+    assert normalize_relative_path("a\\b\\c") is .None
+    assert normalize_relative_path("foo\0bar") is .None
+    assert resolve_relative_path("/tmp/att", "../etc/passwd") is .None
+    assert resolve_relative_path("/tmp/att", "/../../etc/passwd") is .None
+    assert resolve_relative_path("/tmp/att", "ok-file.png") == .Some("/tmp/att/ok-file.png")
+
+    assert parse_attachment_id("../pending-12345678-1234-1234-1234-1234567890ab") is .None
+    assert parse_attachment_id("pending-12345678-1234-1234-1234-1234567890ab.png") is .None
+    assert parse_attachment_id("pending-12345678-1234-1234-1234-1234567890ab/x") is .None
+    assert parse_attachment_id("pending-12345678-1234-1234-1234-1234567890ab-pdf") is .Some(_)
+    assert to_safe_thread_segment("pending") == .Some("_pending")
+    assert to_safe_thread_segment("../../../evil") == .Some("evil")
+
+    assert check_upload_limits("image", "a.png", "image/png", MAX_IMAGE_BYTES + 1u64, true) is .Some(_)
+    assert check_upload_limits("image", "a.svg", "image/svg+xml", 10u64, true) is .Some(_)
+    assert check_upload_limits("file", "a.bin", "application/octet-stream", MAX_FILE_BYTES + 1u64, false) is .Some(_)
+    assert check_upload_limits("file", "a.bin", "application/octet-stream", MAX_FILE_BYTES + 1u64, true) is .None
+    assert check_upload_limits("file", "a.bin", "application/octet-stream", 0u64, true) is .Some(_)
+}
+
+test "signer persists key at 0600 and rejects expired or altered tokens" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp_dir = "/tmp/attach-sign-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let dir = tmp_dir.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let s1 = Signer.load_or_create(dir)?
+        let key_path = std.path.join(dir, "asset-signing-key")
+        let st = std.sys.Fs.stat(key_path)?
+        if st.mode != 0u16 {
+            assert (st.mode & 0o077u16) == 0u16
+        }
+
+        let tok = s1.encode_token(r#"{"hello":"world"}"#)
+        assert s1.decode_token(tok) == .Some(r#"{"hello":"world"}"#)
+
+        // Reloading returns the same key.
+        let s2 = Signer.load_or_create(dir)?
+        assert s2.decode_token(tok) == .Some(r#"{"hello":"world"}"#)
+
+        // Altered signature rejected.
+        let parts = tok.split(".")
+        let bad_sig = "${parts[0]}.${parts[1]}A"
+        assert s2.decode_token(bad_sig) is .None
+
+        // Altered payload rejected.
+        let bad_payload = "e30.${parts[1]}"
+        assert s2.decode_token(bad_payload) is .None
+
+        // Extra dot rejected.
+        assert s2.decode_token("$tok.extra") is .None
+    }
+}
+
+test "large streaming upload, idempotency, conflict, expiry, claim, delete, and sweep" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp_dir = "/tmp/attach-store-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let dir = tmp_dir.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let store = Store.open(dir)?
+        defer store.release()
+        let now_ms: i64 = 1_700_000_000_000i64
+
+        // Large 12 MiB streamed upload written in 64 KiB chunks.
+        let total: u64 = 12u64 * 1024u64 * 1024u64
+        let req = "{\"type\":\"file\",\"name\":\"big.bin\",\"mimeType\":\"application/octet-stream\",\"sizeBytes\":$total}"
+        let reply = store.create_upload_url(req, now_ms, true)
+        assert reply.ok
+        let cur = std.json.Cursor.new(reply.body)
+        let att_id = cur.str_or("attachmentId", "")?
+        let rel_url = cur.str_or("relativeUrl", "")?
+        let token_prefix = "$UPLOAD_ROUTE_PREFIX/"
+        let token: view str = rel_url[token_prefix.len()..]
+        let tok = token.to_owned()
+
+        // Expired token rejected.
+        assert store.validate_upload_token(tok, now_ms + UPLOAD_URL_TTL_MS + 1i64) is .None
+        // Valid token accepted.
+        let claims = store.validate_upload_token(tok, now_ms + 1000i64) ?? fail std.NotFound {}
+
+        let writer = (store.begin_upload(claims)).ok() ?? fail std.NotFound {}
+        let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+        for _ in 0u64..65_536u64 { chunk.push_byte(0x42u8) }
+        let remain = total
+        while remain > 0u64 {
+            let take = if remain > 65_536u64 { 65_536u64 } else { remain }
+            assert (writer.write_chunk(chunk.view_range(0u64, take))).is_ok()
+            remain -= take
+        }
+        assert (writer.finish()).is_ok()
+
+        let saved_path = resolve_by_id(store.attachments_dir(), att_id) ?? fail std.NotFound {}
+        assert (std.sys.Fs.lstat(saved_path)?).len == total
+
+        // Claim pending -> thread-scoped ID.
+        let claimed_json = match store.claim_pending_attachments("thread-1", "[{\"type\":\"file\",\"id\":\"$att_id\",\"name\":\"big.bin\",\"mimeType\":\"application/octet-stream\",\"sizeBytes\":$total}]") {
+            .Ok(j) => j,
+            .Err(_) => fail std.NotFound {},
+        }
+        let arr = std.json.Cursor.new(claimed_json)
+        let first = arr.next_elem()? ?? fail std.NotFound {}
+        let claimed_id = first.str_or("id", "")?
+        assert claimed_id != att_id
+        assert parse_thread_segment(claimed_id) == .Some("thread-1")
+
+        // Delete refuses non-pending ID.
+        let _ = store.delete_pending("{\"attachmentId\":\"$claimed_id\"}")
+        assert resolve_by_id(store.attachments_dir(), claimed_id) is .Some(_)
+
+        // Delete removes pending ID.
+        let _ = store.delete_pending("{\"attachmentId\":\"$att_id\"}")
+        assert resolve_by_id(store.attachments_dir(), att_id) is .None
+
+        // Sweep removes stale pending and .part files, keeps claimed.
+        let stale_id = create_pending_id(".txt")?
+        let stale_path = std.path.join(store.attachments_dir(), "$stale_id.txt")
+        let part_path = std.path.join(store.attachments_dir(), "junk.part")
+        std.sys.write_text(stale_path, "old")?
+        std.sys.write_text(part_path, "partial")?
+        let future_ms = std.sys.Clock.wall().ns / 1_000_000i64 + PENDING_MAX_AGE_MS + 60_000i64
+        let removed = store.sweep_stale(future_ms)
+        assert removed == 2u64
+        assert resolve_by_id(store.attachments_dir(), claimed_id) is .Some(_)
+    }
+}
+
+test "persistChatAttachments, asset URL creation, favicon lookup, and CSP headers" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp_dir = "/tmp/attach-misc-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let root = tmp_dir.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        let data_dir = std.path.join(root, "data")
+        let repo_dir = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "public"))?
+        std.sys.write_text(std.path.join(repo_dir, "public/favicon.svg"), "<svg></svg>")?
+
+        let store = Store.open(data_dir)?
+        defer store.release()
+        let now_ms: i64 = 1_700_000_000_000i64
+
+        let png = test_png_bytes()
+        let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+        let persist_req = "{\"threadId\":\"t1\",\"messageId\":\"m1\",\"attachments\":[{\"type\":\"image\",\"name\":\"dot.png\",\"mimeType\":\"image/png\",\"sizeBytes\":${png.len()},\"dataUrl\":\"data:image/png;base64,$b64\"}]}"
+        let persist_res = store.persist_chat_attachments(persist_req)
+        assert persist_res.ok
+        let pcur = std.json.Cursor.new(persist_res.body)
+        let plist = pcur.field("attachments")?
+        let pitem = plist.next_elem()? ?? fail std.NotFound {}
+        let pid = pitem.str_or("id", "")?
+
+        // Signed asset URL includes imageDimensions.
+        let url_reply = store.create_asset_url("{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"$pid\",\"fileName\":\"dot.png\"}}", now_ms) ?? fail std.NotFound {}
+        assert url_reply.ok
+        assert url_reply.body.contains("\"width\":3")
+        assert url_reply.body.contains("\"height\":2")
+
+        // Favicon resolves repo/public/favicon.svg.
+        let fav_reply = store.create_asset_url("{\"resource\":{\"_tag\":\"project-favicon\",\"cwd\":\"$repo_dir\"}}", now_ms) ?? fail std.NotFound {}
+        assert fav_reply.ok
+        assert fav_reply.body.contains("favicon.svg")
+        assert !fav_reply.body.contains(FAVICON_FALLBACK_MARKER)
+
+        // Missing favicon returns fallback marker.
+        let empty_dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let miss_reply = store.create_asset_url("{\"resource\":{\"_tag\":\"project-favicon\",\"cwd\":\"$empty_dir\"}}", now_ms) ?? fail std.NotFound {}
+        assert miss_reply.ok
+        assert miss_reply.body.contains(FAVICON_FALLBACK_MARKER)
+
+        // CSP and nosniff headers.
+        let svg_h = asset_headers("/x/a.svg", "image/svg+xml", false, "a.svg")
+        assert svg_h.nosniff
+        assert svg_h.content_security_policy.contains("default-src 'none'")
+        assert svg_h.content_security_policy.contains("sandbox")
+
+        let html_h = asset_headers("/x/a.html", "text/html", false, "a.html")
+        assert html_h.nosniff
+        assert html_h.content_security_policy.contains("sandbox")
+        assert !html_h.content_security_policy.contains("allow-same-origin")
+
+        let dl_h = asset_headers("/x/a.html", "text/html", true, "evil\"name.html")
+        assert dl_h.nosniff
+        assert dl_h.content_type == "application/octet-stream"
+        assert dl_h.content_security_policy == DOWNLOAD_CSP
+        assert dl_h.content_disposition.contains("attachment; filename=")
+        assert !dl_h.content_disposition.contains("\"evil\"")
+
+        // Range parsing.
+        assert parse_byte_range("bytes=0-9", 100u64) == ByteRange.Range { offset: 0u64, len: 10u64, content_range: "bytes 0-9/100" }
+        assert parse_byte_range("bytes=-10", 100u64) == ByteRange.Range { offset: 90u64, len: 10u64, content_range: "bytes 90-99/100" }
+        assert parse_byte_range("bytes=200-300", 100u64) == ByteRange.Unsatisfiable
+    }
+}

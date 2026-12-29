@@ -1,0 +1,1251 @@
+/// The life of a turn: queued, starting, running, then finished and snapshotted.
+namespace chat
+
+/// The provider a selection names.
+fn driver_of(selection: str) -> str {
+    let id = input_field(selection, ["instanceId"]) ?? ""
+    if id.len() == 0 { "claudeAgent" } else { id }
+}
+
+/// The selection's `options` array, which the caller reads the effort from.
+priv fn options_of(selection: str) -> str {
+    or_else(raw_field(selection, "options"), "[]")
+}
+
+priv fn provider_ref(driver: str, native: str, strength: str) -> Ref {
+    Ref { driver: driver.clone(), native_id: native.clone(), strength: strength.clone() }
+}
+
+priv fn project_root(chat: Chat, row: Row) -> str {
+    for p in chat.projects {
+        if p.id == row.thread.project_id { return p.workspace_root.clone() }
+    }
+    ""
+}
+
+fn cwd_of(chat: Chat, row: Row) -> str {
+    if row.thread.worktree_path is .Some(path) { return path.clone() }
+    project_root(chat, row)
+}
+
+fn model_name(selection: str) -> str {
+    input_field(selection, ["model"]) ?? ""
+}
+
+fn new_message(thread: str, id: str, text: str, attachments: str, source: str, now: i64) -> Message {
+    let at = iso(now)
+    Message {
+        created_by: "user",
+        creation_source: source.clone(),
+        id: id.clone(),
+        thread_id: thread.clone(),
+        run_id: .None,
+        node_id: .None,
+        role: "user",
+        text: text.clone(),
+        attachments: if attachments.len() == 0 || attachments == "null" { "[]" } else { attachments.clone() },
+        streaming: false,
+        created_at: at.clone(),
+        updated_at: at,
+    }
+}
+
+/// A run for `message`, not yet placed in the queue or started.
+fn run_for(mut chat: Chat, mut row: Row, move message: Message, now: i64) -> Queued {
+    row.runs += 1
+    let ordinal = row.runs
+    let thread = row.thread.id.clone()
+    let unique = next_id(mut chat)
+    let run_id = "run:thread:${thread}:ordinal:${ordinal}"
+    let node_id = "node:run:${unique}"
+    let attempt_id = "run-attempt:${unique}:1"
+    let at = iso(now)
+    let driver = driver_of(row.thread.model_selection)
+    let provider_id: Option<str> = .None
+    if row.provider is .Some(provider) {
+        if provider.provider_instance_id == driver { provider_id = .Some(provider.id.clone()) }
+    }
+    message.run_id = .Some(run_id.clone())
+    message.node_id = .Some(node_id.clone())
+    Queued {
+        run: Run {
+            id: run_id.clone(),
+            thread_id: thread.clone(),
+            ordinal,
+            provider_instance_id: driver.clone(),
+            model_selection: row.thread.model_selection.clone(),
+            provider_thread_id: provider_id.clone(),
+            user_message_id: message.id.clone(),
+            root_node_id: node_id.clone(),
+            active_attempt_id: attempt_id.clone(),
+            status: "queued",
+            queue_position: .None,
+            requested_at: at.clone(),
+            started_at: .None,
+            completed_at: .None,
+            checkpoint_id: .None,
+            context_handoff_id: .None,
+            workspace_preparation: "",
+        },
+        attempt: Attempt {
+            id: attempt_id,
+            native_thread_id: .None,
+            run_id: run_id.clone(),
+            attempt_ordinal: 1,
+            root_node_id: node_id.clone(),
+            provider_instance_id: driver,
+            provider_thread_id: provider_id.clone(),
+            provider_turn_id: .None,
+            status: "pending",
+            started_at: .None,
+            completed_at: .None,
+            started_modes: "",
+        },
+        node: Node {
+            id: node_id.clone(),
+            thread_id: thread,
+            run_id: .Some(run_id),
+            parent_node_id: .None,
+            root_node_id: node_id,
+            kind: "root_turn",
+            status: "pending",
+            counts_for_run: true,
+            provider_thread_id: provider_id,
+            provider_turn_id: .None,
+            native_item_ref: .None,
+            runtime_request_id: .None,
+            checkpoint_scope_id: .None,
+            started_at: .None,
+            completed_at: .None,
+        },
+        message: move message,
+    }
+}
+
+fn new_run(mut chat: Chat, mut row: Row, message_id: str, text: str, attachments: str, source: str, now: i64) -> Queued {
+    let message = new_message(row.thread.id, message_id, text, attachments, source, now)
+    run_for(mut chat, mut row, move message, now)
+}
+
+/// Give the thread the run's agent, with the conversation it had here before if there was one.
+fn ensure_provider(mut chat: Chat, mut row: Row, mut queued: Queued, now: i64) {
+    let at = iso(now)
+    let driver = queued.run.provider_instance_id.clone()
+    let old = agent_of(row)
+    let left: Option<(str, str)> = .None
+    if old.len() != 0 && old != driver {
+        if row.provider is .Some(provider) {
+            left = .Some((provider.id.clone(), if row.session is .Some(session) { session.model.clone() } else { "" }))
+        }
+        change_agent(mut row, driver, if queued.run.ordinal == 0 { 0 } else { queued.run.ordinal - 1 })
+    }
+    let provider = match std.mem.replace(mut row.provider, .None) {
+        .Some(known) => known,
+        .None => ProviderThread {
+            id: "provider-thread:${next_id(mut chat)}",
+            driver: driver.clone(),
+            provider_instance_id: driver.clone(),
+            provider_session_id: .None,
+            app_thread_id: row.thread.id.clone(),
+            owner_node_id: .None,
+            native_thread_ref: .None,
+            native_conversation_head_ref: .None,
+            status: "not_loaded",
+            first_run_ordinal: .Some(queued.run.ordinal),
+            last_run_ordinal: .Some(queued.run.ordinal),
+            forked_from: "null",
+            native_metadata: .Some(Metadata { title: row.thread.title.clone() }),
+            goal: .None,
+            created_at: at.clone(),
+            updated_at: at.clone(),
+        },
+    }
+    row.thread.active_provider_thread_id = .Some(provider.id.clone())
+    queued.run.provider_thread_id = .Some(provider.id.clone())
+    queued.attempt.provider_thread_id = .Some(provider.id.clone())
+    queued.node.provider_thread_id = .Some(provider.id.clone())
+    if left is .Some((from, model)) { put_handoff(mut chat, row, queued, old, from, model, provider.id, now) }
+    row.provider = .Some(move provider)
+}
+
+/// The line in the chat that says another agent took over.
+priv fn put_handoff(mut chat: Chat, row: Row, queued: Queued, old: str, from: str, model: str, to: str, now: i64) {
+    let at = iso(now)
+    let item = Item {
+        id: "turn-item:handoff:${queued.run.id}",
+        thread_id: row.thread.id.clone(),
+        run_id: .Some(queued.run.id.clone()),
+        node_id: .Some(queued.node.id.clone()),
+        provider_thread_id: .Some(to.clone()),
+        provider_turn_id: .None,
+        native_item_ref: .None,
+        parent_item_id: .None,
+        // Just in front of the message.
+        ordinal: queued.run.ordinal * 1_000_000,
+        status: "completed",
+        title: .Some("Provider handoff"),
+        started_at: .Some(at.clone()),
+        completed_at: .Some(at.clone()),
+        updated_at: at,
+        kind: "handoff",
+        context_handoff_id: .Some("context-handoff:${queued.run.id}"),
+        from_provider_thread_ids: "[${quote(from)}]",
+        to_provider_thread_id: .Some(to.clone()),
+        from_provider_instance_ids: "[${quote(old)}]",
+        to_provider_instance_id: .Some(queued.run.provider_instance_id.clone()),
+        from_model_selections: if model.len() == 0 { "[]" } else { "[{\"instanceId\":${quote(old)},\"model\":${quote(model)}}]" },
+        to_model: .Some(model_name(queued.run.model_selection)),
+        strategy: .Some(if row.knows == 0 { "full_thread_summary" } else { "delta_since_target_last_seen" }),
+    }
+    put_item(mut chat, item, now)
+}
+
+fn set_latest(mut row: Row, run: Run) {
+    row.latest = .Some(LatestRun {
+        id: run.id.clone(),
+        ordinal: run.ordinal,
+        status: run.status.clone(),
+        requested_at: run.requested_at.clone(),
+        started_at: run.started_at.clone(),
+        completed_at: run.completed_at.clone(),
+    })
+}
+
+fn announce(mut chat: Chat, queued: Queued, now: i64) {
+    put_run(mut chat, queued.run, "run.created", now)
+    put_attempt(mut chat, queued.run.thread_id, queued.attempt, "run-attempt.created", now)
+    put_node(mut chat, queued.node, now)
+    put_message(mut chat, queued.message, now)
+}
+
+/// Make `queued` the thread's running turn. `begin` then asks for it to start.
+/// `announced` says the screen already heard of the run, when it waited in the queue.
+fn prepare(mut chat: Chat, mut row: Row, move queued: Queued, status: str, announced: bool, now: i64) {
+    // Ordinals follow the order runs start in, so a run that was overtaken in the queue moves up.
+    if queued.run.ordinal <= row.started {
+        row.runs += 1
+        queued.run.ordinal = row.runs
+    }
+    row.started = queued.run.ordinal
+    ensure_provider(mut chat, mut row, mut queued, now)
+    queued.run.status = status.clone()
+    queued.run.queue_position = .None
+    queued.run.queue_held = .None
+    queued.run.steer_when_ready_run_id = .None
+    if !announced { announce(mut chat, queued, now) }
+    let at = iso(now)
+    row.items += 1
+    let item = Item {
+        id: "turn-item:message:${queued.message.id}",
+        thread_id: row.thread.id.clone(),
+        run_id: .Some(queued.run.id.clone()),
+        node_id: .Some(queued.node.id.clone()),
+        provider_thread_id: queued.run.provider_thread_id.clone(),
+        provider_turn_id: .None,
+        native_item_ref: .None,
+        parent_item_id: .None,
+        ordinal: queued.run.ordinal * 1_000_000 + 1,
+        status: "completed",
+        title: .None,
+        started_at: .Some(at.clone()),
+        completed_at: .Some(at.clone()),
+        updated_at: at.clone(),
+        kind: "user_message",
+        created_by: .Some("user"),
+        creation_source: .Some(queued.message.creation_source.clone()),
+        message_id: .Some(queued.message.id.clone()),
+        input_intent: .Some(if announced { "queued_turn" } else { "turn_start" }),
+        text: .Some(queued.message.text.clone()),
+        attachments: queued.message.attachments.clone(),
+    }
+    put_item(mut chat, item, now)
+    set_latest(mut row, queued.run)
+    row.user_message_at = .Some(at)
+    row.stop_requested = false
+    row.last_error = .None
+    let Queued { run, attempt, node, .. } = move queued
+    row.live = .Some(Live {
+        run,
+        attempt,
+        node,
+        turn: .None,
+        items: 1,
+        texts: [],
+        tools: [],
+        asks: [],
+        stop_requested: false,
+    })
+    touch(mut chat, mut row, now)
+}
+
+/// Move the prepared run to starting and say what the caller has to do. `message` is the one the
+/// run answers, handed over rather than looked up so a save in between can't lose the prompt.
+fn begin(mut chat: Chat, mut row: Row, message: Message, now: i64) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return effects }
+    let thread = row.thread.id.clone()
+    if row.worktree.len() != 0 {
+        let base = input_field(row.worktree, ["baseRef"]) ?? ""
+        let branch = or_else(field(row.worktree, "branch"), "blood/${next_id(mut chat)}")
+        live.run.status = "preparing"
+        live.run.workspace_preparation = row.worktree.clone()
+        put_run(mut chat, live.run, "run.updated", now)
+        set_latest(mut row, live.run)
+        live.preparing = .Some(message.clone())
+        effects.push(Effect.Worktree { thread, cwd: project_root(chat, row), base, branch })
+        row.live = .Some(move live)
+        touch(mut chat, mut row, now)
+        return effects
+    }
+    let cwd = cwd_of(chat, row)
+    let scope = Scope {
+        id: scope_id(thread),
+        thread_id: thread.clone(),
+        run_id: .Some(live.run.id.clone()),
+        node_id: live.node.id.clone(),
+        parent_scope_id: .None,
+        provider_thread_id: live.run.provider_thread_id.clone(),
+        ordinal_within_parent: 0,
+        cwd: cwd.clone(),
+        created_at: iso(now),
+    }
+    put_scope(mut chat, scope, now)
+    live.node.checkpoint_scope_id = .Some(scope_id(thread))
+    put_node(mut chat, live.node, now)
+    live.run.status = "starting"
+    put_run(mut chat, live.run, "run.updated", now)
+    set_latest(mut row, live.run)
+    // The turn's changes are those since the snapshot numbered one below it. One is taken now
+    // when that number isn't the last snapshot: the first turn, or after a gap.
+    let before = if live.run.ordinal == 0 { 0 } else { live.run.ordinal - 1 }
+    let due = !row.baseline || (if row.snapped is .Some(last) { last != before } else { false })
+    if due {
+        effects.push(Effect.Capture { thread: thread.clone(), cwd: cwd.clone(), ordinal: before })
+        row.snapped = .Some(before)
+    }
+    row.baseline = true
+    live.said = .Some(message.clone())
+    effects.push(start_effect(row, mut live, message, cwd))
+    row.live = .Some(move live)
+    touch(mut chat, mut row, now)
+    effects
+}
+
+/// Send `message` to the run's agent.
+priv fn start_effect(row: Row, mut live: Live, message: Message, cwd: str) -> Effect {
+    let driver = live.run.provider_instance_id.clone()
+    // An agent only runs a command that opens the prompt, so its turn leaves the telling to the next one.
+    live.telling = (row.untold || row.aside) && !opens_with_command(message.text)
+    Effect.StartTurn {
+        thread: row.thread.id.clone(),
+        run: live.run.id.clone(),
+        prompt: message.text.clone(),
+        attachments: message.attachments.clone(),
+        cwd: cwd.clone(),
+        model: model_name(live.run.model_selection),
+        runtime_mode: row.thread.runtime_mode.clone(),
+        interaction_mode: row.thread.interaction_mode.clone(),
+        resume_session: resume_of(row, driver),
+        driver,
+        options: options_of(live.run.model_selection),
+    }
+}
+
+/// The agent lost the conversation the turn was to go on with. Start the turn again in a new one, told
+/// what was said. Empty when that isn't what happened.
+priv fn start_over(mut chat: Chat, mut row: Row, error: str, now: i64) -> Vec<Effect> {
+    if error != shape.LOST || resume_of(row, agent_of(row)).len() == 0 { return [] }
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return [] }
+    let effects: Vec<Effect> = []
+    if !live.stop_requested && live.run.status == "starting" {
+        if live.said is .Some(message) {
+            forget_conversation(mut row)
+            effects.push(Effect.Reset { thread: row.thread.id.clone() })
+            effects.push(start_effect(row, mut live, message, cwd_of(chat, row)))
+        }
+    }
+    row.live = .Some(move live)
+    touch(mut chat, mut row, now)
+    effects
+}
+
+/// Start the message at the head of the queue, unless the queue is held.
+fn start_queued(mut chat: Chat, mut row: Row, now: i64) -> Vec<Effect> {
+    if row.queue.is_empty() || row.live.is_some() || row.capturing.is_some() || row.rewind.is_some() { return [] }
+    if row.queue[0].run.queue_held == .Some(true) { return [] }
+    let queued = row.queue[0].clone()
+    let rest: Vec<Queued> = []
+    for i in 1..row.queue.len() {
+        rest.push(row.queue[i].clone())
+    }
+    row.queue = move rest
+    let message = queued.message.clone()
+    prepare(mut chat, mut row, move queued, "queued", true, now)
+    begin(mut chat, mut row, message, now)
+}
+
+/// What a message sent to the thread now would run with.
+fn turn_spec(chat: Chat, row: Row) -> TurnSpec {
+    let driver = driver_of(row.thread.model_selection)
+    TurnSpec {
+        cwd: cwd_of(chat, row),
+        model: model_name(row.thread.model_selection),
+        runtime_mode: row.thread.runtime_mode.clone(),
+        interaction_mode: row.thread.interaction_mode.clone(),
+        resume_session: resume_of(row, driver),
+        driver,
+        options: options_of(row.thread.model_selection),
+    }
+}
+
+fn scope_id(thread: str) -> str {
+    "checkpoint-scope:thread:${thread}:name:root"
+}
+
+/// Move a starting run to running: the agent is there.
+priv fn start_running(mut chat: Chat, mut row: Row, mut live: Live, now: i64) {
+    if live.run.status != "starting" { return }
+    let at = iso(now)
+    let thread = row.thread.id.clone()
+    let model = model_name(live.run.model_selection)
+    let driver = live.run.provider_instance_id.clone()
+    let attached = row.session.is_some()
+    let session = match std.mem.replace(mut row.session, .None) {
+        .Some(known) => known,
+        .None => Session {
+            id: "provider-session:${next_id(mut chat)}:thread:${thread}",
+            driver: driver.clone(),
+            provider_instance_id: driver.clone(),
+            status: "ready",
+            cwd: cwd_of(chat, row),
+            model: model.clone(),
+            capabilities: capabilities_of(driver),
+            created_at: at.clone(),
+            updated_at: at.clone(),
+            last_error: .None,
+        },
+    }
+    session.status = "ready"
+    session.model = model
+    session.updated_at = at.clone()
+    put_session(mut chat, thread, session, if attached { "provider-session.updated" } else { "provider-session.attached" }, now)
+    let native = ""
+    if row.provider is .Some(known) {
+        if known.native_thread_ref is .Some(id) { native = id.native_id.clone() }
+    }
+    if row.provider.is_some() {
+        let .Some(provider) = std.mem.replace(mut row.provider, .None) else { return }
+        provider.provider_session_id = .Some(session.id.clone())
+        provider.status = "active"
+        provider.last_run_ordinal = .Some(live.run.ordinal)
+        provider.updated_at = at.clone()
+        put_provider_thread(mut chat, provider, now)
+        row.provider = .Some(move provider)
+    }
+    row.session = .Some(move session)
+
+    live.run.status = "running"
+    live.run.started_at = .Some(at.clone())
+    put_run(mut chat, live.run, "run.updated", now)
+    set_latest(mut row, live.run)
+
+    live.attempt.status = "running"
+    live.attempt.started_at = .Some(at.clone())
+    if native.len() != 0 { live.attempt.native_thread_id = .Some(native) }
+    live.attempt.started_modes = "{\"runtimeMode\":${quote(row.thread.runtime_mode)},\"interactionMode\":${quote(row.thread.interaction_mode)}}"
+    put_attempt(mut chat, thread, live.attempt, "run-attempt.updated", now)
+
+    live.node.status = "running"
+    live.node.started_at = .Some(at.clone())
+    put_node(mut chat, live.node, now)
+
+    let turn = ProviderTurn {
+        id: "provider-turn:${live.attempt.id}",
+        provider_thread_id: live.run.provider_thread_id.clone() ?? "",
+        node_id: live.node.id.clone(),
+        run_attempt_id: live.attempt.id.clone(),
+        native_turn_ref: .Some(provider_ref(driver, "turn:${live.attempt.id}", "weak")),
+        ordinal: live.run.ordinal,
+        status: "running",
+        started_at: .Some(at),
+        completed_at: .None,
+        model: .Some(model_name(live.run.model_selection)),
+    }
+    put_turn(mut chat, thread, live.run.id, turn, now)
+    live.turn = .Some(move turn)
+    touch(mut chat, mut row, now)
+}
+
+/// Remember the id that resumes this conversation. It may carry `@` and where the turn is in it: the
+/// id of the last message for Claude, of the turn for Codex. A later rewind or fork cuts there.
+priv fn keep_session(mut chat: Chat, mut row: Row, report: str, now: i64) -> str {
+    if report.len() == 0 { return "" }
+    let .Some(provider) = std.mem.replace(mut row.provider, .None) else { return "" }
+    let native = report.clone()
+    let cursor = ""
+    if provider.driver == "claudeAgent" || provider.driver == "codex" {
+        if (try std.text.find(report, "@")).ok() is .Some(at) {
+            native = report[0..at].clone()
+            cursor = report[at + 1..report.len()].clone()
+        }
+    }
+    let same = false
+    if provider.native_thread_ref is .Some(old) { same = old.native_id == native }
+    if !same {
+        provider.native_thread_ref = .Some(provider_ref(provider.driver, native, "strong"))
+        provider.updated_at = iso(now)
+        put_provider_thread(mut chat, provider, now)
+        let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    }
+    let pending_cursor = ""
+    if cursor.len() != 0 {
+        let saved_turn = false
+        if std.mem.replace(mut row.live, .None) is .Some(live) {
+            if std.mem.replace(mut live.turn, .None) is .Some(turn) {
+                turn.native_turn_ref = .Some(provider_ref(provider.driver, cursor, "strong"))
+                live.turn = .Some(move turn)
+                saved_turn = true
+            }
+            row.live = .Some(move live)
+        }
+        if !saved_turn { pending_cursor = cursor }
+    }
+    // From here on it has its own copy of the conversation.
+    if row.fork_of.len() != 0 {
+        row.fork_of = ""
+        let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    }
+    // The conversation has been cut where the rewind asked.
+    if row.resume_at.len() != 0 {
+        row.resume_at = ""
+        let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    }
+    row.provider = .Some(move provider)
+    pending_cursor
+}
+
+/// A new child node of the turn's root.
+priv fn child_node(live: Live, id: str, kind: str, status: str, native: str, at: str) -> Node {
+    let item_ref: Option<Ref> = .None
+    if native.len() != 0 { item_ref = .Some(provider_ref(live.run.provider_instance_id, native, "strong")) }
+    let turn: Option<str> = .None
+    if live.turn is .Some(t) { turn = .Some(t.id.clone()) }
+    Node {
+        id: id.clone(),
+        thread_id: live.run.thread_id.clone(),
+        run_id: .Some(live.run.id.clone()),
+        parent_node_id: .Some(live.node.id.clone()),
+        root_node_id: live.node.id.clone(),
+        kind: kind.clone(),
+        status: status.clone(),
+        counts_for_run: false,
+        provider_thread_id: live.run.provider_thread_id.clone(),
+        provider_turn_id: turn,
+        native_item_ref: item_ref,
+        runtime_request_id: .None,
+        checkpoint_scope_id: .None,
+        started_at: .Some(at.clone()),
+        completed_at: .None,
+    }
+}
+
+/// The next item of the turn, sharing `node`'s ids.
+priv fn new_item(mut row: Row, mut live: Live, node: Node, kind: str, status: str, at: str) -> Item {
+    live.items += 1
+    row.items += 1
+    Item {
+        id: "turn-item:${live.attempt.id}:${live.items}",
+        thread_id: row.thread.id.clone(),
+        run_id: .Some(live.run.id.clone()),
+        node_id: .Some(node.id.clone()),
+        provider_thread_id: live.run.provider_thread_id.clone(),
+        provider_turn_id: node.provider_turn_id.clone(),
+        native_item_ref: node.native_item_ref.clone(),
+        parent_item_id: .None,
+        ordinal: live.run.ordinal * 1_000_000 + live.items,
+        status: status.clone(),
+        title: .None,
+        started_at: .Some(at.clone()),
+        completed_at: .None,
+        updated_at: at.clone(),
+        kind: kind.clone(),
+    }
+}
+
+priv fn open_text(mut chat: Chat, mut row: Row, mut live: Live, agent_item: str, reasoning: bool, text: str, done: bool, now: i64) -> OpenText {
+    let at = iso(now)
+    let status = if done { "completed" } else { "running" }
+    let kind = if reasoning { "reasoning" } else { "assistant_message" }
+    let node_id = "node:${live.attempt.id}:${live.items + 1}"
+    let node = child_node(live, node_id, kind, status, agent_item, at)
+    if done { node.completed_at = .Some(at.clone()) }
+    put_node(mut chat, node, now)
+    let item = new_item(mut row, mut live, node, kind, status, at)
+    item.streaming = .Some(!done)
+    if done { item.completed_at = .Some(at.clone()) }
+    let message: Option<Message> = .None
+    if !reasoning {
+        let id = "message:${live.attempt.id}:${live.items}"
+        item.message_id = .Some(id.clone())
+        let reply = Message {
+            created_by: "agent",
+            creation_source: "provider",
+            id,
+            thread_id: row.thread.id.clone(),
+            run_id: .Some(live.run.id.clone()),
+            node_id: .Some(node.id.clone()),
+            role: "assistant",
+            text: text.clone(),
+            streaming: !done,
+            created_at: at.clone(),
+            updated_at: at,
+        }
+        put_message(mut chat, reply, now)
+        reply.text = ""
+        message = .Some(move reply)
+    }
+    item.text = .Some(text.clone())
+    put_item(mut chat, item, now)
+    item.text = .None
+    touch(mut chat, mut row, now)
+    OpenText { agent_item: agent_item.clone(), node, message, item, units: utf16_units(text), text: text.clone(), dirty: false }
+}
+
+priv fn close_text(mut chat: Chat, mut row: Row, move open: OpenText, move final_text: Option<str>, now: i64) {
+    let at = iso(now)
+    let OpenText { node, message, item, text, .. } = move open
+    let whole = (move final_text).unwrap_or(move text)
+    node.status = "completed"
+    node.completed_at = .Some(at.clone())
+    put_node(mut chat, node, now)
+    if message is .Some(m) {
+        let done = m.clone()
+        done.text = whole.clone()
+        done.streaming = false
+        done.updated_at = at.clone()
+        put_message(mut chat, done, now)
+    }
+    item.status = "completed"
+    item.streaming = .Some(false)
+    item.completed_at = .Some(at.clone())
+    item.updated_at = at
+    item.text = .Some(move whole)
+    put_item(mut chat, item, now)
+    touch(mut chat, mut row, now)
+}
+
+priv fn find_text(live: Live, agent_item: str, reasoning: bool) -> Option<u64> {
+    for i in 0..live.texts.len() {
+        if live.texts[i].agent_item == agent_item && live.texts[i].message.is_none() == reasoning { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_text(mut live: Live, at: u64) -> OpenText {
+    let taken = live.texts[at].clone()
+    let rest: Vec<OpenText> = []
+    for i in 0..live.texts.len() {
+        if i != at { rest.push(live.texts[i].clone()) }
+    }
+    live.texts = move rest
+    taken
+}
+
+/// Reasoning has no end of its own: whatever comes next ends it.
+priv fn close_reasoning(mut chat: Chat, mut row: Row, mut live: Live, now: i64) {
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..live.texts.len() {
+            if live.texts[i].message.is_none() { found = .Some(i) }
+        }
+        let .Some(i) = found else { break }
+        let open = take_text(mut live, i)
+        close_text(mut chat, mut row, move open, .None, now)
+    }
+}
+
+/// Grow a reply or a thought. Only the new piece is sent, and saving waits a moment.
+priv fn grow(mut chat: Chat, mut row: Row, mut live: Live, agent_item: str, reasoning: bool, delta: str, now: i64) {
+    let .Some(i) = find_text(live, agent_item, reasoning) else {
+        if !reasoning { close_reasoning(mut chat, mut row, mut live, now) }
+        let open = open_text(mut chat, mut row, mut live, agent_item, reasoning, delta, false, now)
+        live.texts.push(move open)
+        return
+    }
+    let offset = live.texts[i].units
+    let mirror = ""
+    let target = "turn-item"
+    let id = live.texts[i].item.id.clone()
+    if live.texts[i].message is .Some(m) {
+        target = "message"
+        mirror = ",\"mirrorItemId\":${quote(id)}"
+        id = m.id.clone()
+    }
+    let sequence = next_seq(mut chat)
+    let json = "{\"kind\":\"text-delta\",\"sequence\":${sequence},\"target\":\"${target}\",\"id\":${quote(id)}${mirror},\"offset\":${offset},\"chunk\":${quote(delta)},\"occurredAt\":\"${iso(now)}\"}"
+    chat.changes.push(Change { thread_id: row.thread.id.clone(), thread: move json, shell: "" })
+    live.texts[i].units += utf16_units(delta)
+    live.texts[i].text.push(delta)
+    live.texts[i].dirty = true
+    let _ = chat.streaming.insert(row.thread.id.clone())
+}
+
+/// Stage the text that is ahead of the database.
+fn stage_texts(mut chat: Chat) {
+    let threads: Vec<str> = []
+    for id in chat.streaming.items_view() {
+        threads.push(id.clone())
+    }
+    chat.streaming = Set.new()
+    for thread in threads {
+        let .Some(row) = chat.rows.remove(thread) else { continue }
+        if std.mem.replace(mut row.live, .None) is .Some(live) {
+            for i in 0..live.texts.len() {
+                if !live.texts[i].dirty { continue }
+                live.texts[i].dirty = false
+                if live.texts[i].message is .Some(m) {
+                    let saved = m.clone()
+                    saved.text = live.texts[i].text.clone()
+                    stage(mut chat, thread, "message", saved.id, std.json.encode(saved))
+                }
+                let item = live.texts[i].item.clone()
+                item.text = .Some(live.texts[i].text.clone())
+                stage(mut chat, thread, "item", item.id, std.json.encode(item))
+            }
+            row.live = .Some(move live)
+        }
+        chat.rows.insert(thread.clone(), move row)
+    }
+}
+
+priv fn text_done(mut chat: Chat, mut row: Row, mut live: Live, agent_item: str, text: str, now: i64) {
+    close_reasoning(mut chat, mut row, mut live, now)
+    if find_text(live, agent_item, false) is .Some(i) {
+        let open = take_text(mut live, i)
+        // An agent that only sends pieces has no whole text at the end: keep what came.
+        close_text(mut chat, mut row, move open, if text.is_empty() { .None } else { .Some(text.clone()) }, now)
+        return
+    }
+    let _ = open_text(mut chat, mut row, mut live, agent_item, false, text, true, now)
+}
+
+priv fn tool_started(mut chat: Chat, mut row: Row, mut live: Live, agent_item: str, name: str, input: str, now: i64) {
+    close_reasoning(mut chat, mut row, mut live, now)
+    let at = iso(now)
+    let kind = tool_kind(name)
+    let node_id = "node:${live.attempt.id}:${live.items + 1}"
+    let node = child_node(live, node_id, "tool_call", "running", agent_item, at)
+    put_node(mut chat, node, now)
+    let item = new_item(mut row, mut live, node, kind.item, "running", at)
+    describe_tool(mut item, name, input)
+    put_item(mut chat, item, now)
+    live.tools.push(OpenTool { agent_item: agent_item.clone(), node, item })
+    touch(mut chat, mut row, now)
+}
+
+priv fn take_tool(mut live: Live, agent_item: str) -> Option<OpenTool> {
+    let found: Option<OpenTool> = .None
+    let rest: Vec<OpenTool> = []
+    for i in 0..live.tools.len() {
+        if found.is_none() && live.tools[i].agent_item == agent_item {
+            found = .Some(live.tools[i].clone())
+        } else {
+            rest.push(live.tools[i].clone())
+        }
+    }
+    live.tools = move rest
+    found
+}
+
+priv fn keep_output(mut item: Item, output: str) {
+    if output.len() == 0 { return }
+    if item.kind == "web_search" {
+        item.results = "[{\"snippet\":${quote(clip(output, 500))}}]"
+        return
+    }
+    item.output = .Some(output.clone())
+}
+
+priv fn close_tool(mut chat: Chat, move tool: OpenTool, status: str, output: str, now: i64) {
+    let at = iso(now)
+    let OpenTool { node, item, .. } = move tool
+    node.status = status.clone()
+    node.completed_at = .Some(at.clone())
+    put_node(mut chat, node, now)
+    item.status = status.clone()
+    item.completed_at = .Some(at.clone())
+    item.updated_at = at
+    keep_output(mut item, output)
+    put_item(mut chat, item, now)
+}
+
+/// The agent waits on the user: an approval, or for `AskUserQuestion` a set of questions.
+priv fn asked(mut chat: Chat, mut row: Row, mut live: Live, agent_request: str, agent_item: str, name: str, input: str, now: i64) -> Vec<Effect> {
+    let question = name == "AskUserQuestion"
+    let questions = if question { questions_of(input) } else { "" }
+    if question && questions.len() == 0 {
+        return [Effect.Answer {
+            thread: row.thread.id.clone(),
+            request: agent_request.clone(),
+            allow: false,
+            message: "The question had nothing to ask.",
+            for_session: false,
+        }]
+    }
+    close_reasoning(mut chat, mut row, mut live, now)
+    let at = iso(now)
+    let kind = if question { "user_input" } else { tool_kind(name).request }
+    let node_kind = if question { "user_input_request" } else { "approval_request" }
+    let request_id = "runtime-request:${live.attempt.id}:${agent_request}"
+    let node = child_node(live, "node:${request_id}", node_kind, "waiting", agent_request, at)
+    node.runtime_request_id = .Some(request_id.clone())
+    for tool in live.tools {
+        if tool.agent_item == agent_item { node.parent_node_id = .Some(tool.node.id.clone()) }
+    }
+    put_node(mut chat, node, now)
+    let session = ""
+    if row.session is .Some(s) { session = s.id.clone() }
+    let feedback = if question { "" } else { ",\"supportsFeedback\":true" }
+    let request = RuntimeRequest {
+        id: request_id.clone(),
+        node_id: node.id.clone(),
+        provider_turn_id: node.provider_turn_id.clone(),
+        native_request_ref: node.native_item_ref.clone(),
+        kind: kind.clone(),
+        status: "pending",
+        response_capability: "{\"type\":\"live\",\"providerSessionId\":${quote(session)}${feedback}}",
+        created_at: at.clone(),
+        resolved_at: .None,
+        decision: .None,
+    }
+    put_request(mut chat, row.thread.id, live.run.id, request, now)
+    let item = new_item(mut row, mut live, node, node_kind, "waiting", at)
+    item.request_id = .Some(request_id.clone())
+    if question {
+        item.questions = questions
+    } else {
+        item.request_kind = .Some(kind.clone())
+        item.prompt = .Some(tool_prompt(name, input))
+    }
+    put_item(mut chat, item, now)
+    if row.pending.is_none() {
+        row.pending = .Some(PendingRequest { id: request_id, kind, created_at: at })
+    }
+    live.asks.push(Ask { agent_request: agent_request.clone(), request, node, item })
+    touch(mut chat, mut row, now)
+    []
+}
+
+priv fn next_pending(mut row: Row, live: Live) {
+    row.pending = .None
+    if live.asks.len() != 0 {
+        let first = live.asks[0].request.clone()
+        row.pending = .Some(PendingRequest { id: first.id.clone(), kind: first.kind.clone(), created_at: first.created_at.clone() })
+    }
+}
+
+/// Close an approval or a question. An accepted or answered one completes; a refused one leaves
+/// its card as it was, which is what T3 Code records, and the screen goes by the request's status.
+priv fn close_ask(mut chat: Chat, run: str, move ask: Ask, status: str, decision: str, answers: str, now: i64) {
+    let at = iso(now)
+    let Ask { request, node, item, .. } = move ask
+    let allowed = answers.len() != 0 || allows(decision)
+    request.status = status.clone()
+    request.resolved_at = .Some(at.clone())
+    if decision.len() != 0 { request.decision = .Some(decision.clone()) }
+    if answers.len() != 0 {
+        request.answers = answers.clone()
+        item.question_answer = question_answer(request.id, answers, item.questions)
+    }
+    put_request(mut chat, item.thread_id, run, request, now)
+    node.status = if allowed { "completed" } else { "cancelled" }
+    node.completed_at = .Some(at.clone())
+    put_node(mut chat, node, now)
+    if allowed || status == "cancelled" || item.kind == "user_input_request" {
+        item.status = node.status.clone()
+        item.completed_at = .Some(at.clone())
+        item.updated_at = at
+        put_item(mut chat, item, now)
+    }
+}
+
+priv fn allows(decision: str) -> bool {
+    decision == "accept" || decision == "acceptForSession" || decision == "acceptAlways"
+}
+
+/// Take the open approval or question `request_id` off the turn.
+priv fn take_ask(mut live: Live, request_id: str) -> Option<Ask> {
+    let found: Option<Ask> = .None
+    let rest: Vec<Ask> = []
+    for i in 0..live.asks.len() {
+        if live.asks[i].request.id == request_id {
+            found = .Some(live.asks[i].clone())
+        } else {
+            rest.push(live.asks[i].clone())
+        }
+    }
+    live.asks = move rest
+    found
+}
+
+/// The kind of the open request `request_id`, or empty when none waits under that id.
+fn asked_kind(row: Row, request_id: str) -> str {
+    if row.live is .Some(live) {
+        for ask in live.asks {
+            if ask.request.id == request_id { return ask.request.kind.clone() }
+        }
+    }
+    ""
+}
+
+/// Settle the open request `request_id` with a decision or, for a question, the answers.
+fn respond(mut chat: Chat, mut row: Row, request_id: str, decision: str, answers: str, now: i64) -> Option<Effect> {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return .None }
+    let .Some(ask) = take_ask(mut live, request_id) else {
+        row.live = .Some(move live)
+        return .None
+    }
+    if decision == "decline" || decision == "cancel" {
+        for i in 0..live.tools.len() {
+            if ask.node.parent_node_id == .Some(live.tools[i].node.id.clone()) {
+                live.tools[i].item.tool_non_execution_kind = .Some("permission-rule")
+            }
+        }
+    }
+    let agent_request = ask.agent_request.clone()
+    let question = ask.request.kind == "user_input"
+    let allow = answers.len() != 0 || allows(decision)
+    let message = if answers.len() != 0 {
+        answers.clone()
+    } else if allow {
+        ""
+    } else if question {
+        "The user dismissed the question without answering."
+    } else if decision == "cancel" {
+        "User cancelled tool execution."
+    } else {
+        "User declined tool execution."
+    }
+    close_ask(mut chat, live.run.id, move ask, "resolved", decision, answers, now)
+    next_pending(mut row, live)
+    row.live = .Some(move live)
+    touch(mut chat, mut row, now)
+    .Some(Effect.Answer {
+        thread: row.thread.id.clone(),
+        request: agent_request,
+        allow,
+        message,
+        for_session: decision == "acceptForSession" || decision == "acceptAlways",
+    })
+}
+
+priv fn interrupt_item(mut row: Row, mut live: Live, suffix: str, kind: str, status: str, title: str, now: i64) -> Item {
+    let at = iso(now)
+    live.items += 1
+    row.items += 1
+    let turn: Option<str> = .None
+    if kind == "run_interrupt_request" {
+        if live.turn is .Some(t) { turn = .Some(t.id.clone()) }
+    }
+    Item {
+        id: "turn-item:${live.run.id}:signal:${suffix}",
+        thread_id: row.thread.id.clone(),
+        run_id: .Some(live.run.id.clone()),
+        node_id: .Some(live.node.id.clone()),
+        provider_thread_id: live.run.provider_thread_id.clone(),
+        provider_turn_id: turn,
+        native_item_ref: .None,
+        parent_item_id: .None,
+        ordinal: live.run.ordinal * 1_000_000 + live.items,
+        status: status.clone(),
+        title: .Some(title.clone()),
+        started_at: .Some(at.clone()),
+        completed_at: .Some(at.clone()),
+        updated_at: at,
+        kind: kind.clone(),
+        message: .Some("Stopped by user"),
+    }
+}
+
+/// Ask the running turn to stop. None when `run` is not the running one. `hold` keeps the queued
+/// messages waiting until the user resumes them; a restart leaves it off.
+fn interrupt(mut chat: Chat, mut row: Row, run: str, hold: bool, now: i64) -> Option<Vec<Effect>> {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return .None }
+    if live.run.id != run {
+        row.live = .Some(move live)
+        return .None
+    }
+    if hold { hold_queue(mut chat, mut row, now) }
+    if !live.stop_requested {
+        live.stop_requested = true
+        row.stop_requested = true
+        let item = interrupt_item(mut row, mut live, "interrupt-request", "run_interrupt_request", "completed", "Interrupt requested", now)
+        put_item(mut chat, item, now)
+        touch(mut chat, mut row, now)
+    }
+    let unsent = live.preparing.is_some()
+    row.live = .Some(move live)
+    if unsent {
+        // No agent has the turn yet, so it ends here.
+        return .Some(finish(mut chat, mut row, .Interrupted, "", 0, 0, now))
+    }
+    .Some([Effect.Stop { thread: row.thread.id.clone() }])
+}
+
+priv fn failure_item(mut chat: Chat, mut row: Row, mut live: Live, error: str, now: i64) {
+    let at = iso(now)
+    let node_id = "node:${live.attempt.id}:${live.items + 1}"
+    let node = child_node(live, node_id, "system", "failed", "", at)
+    node.completed_at = .Some(at.clone())
+    put_node(mut chat, node, now)
+    let item = new_item(mut row, mut live, node, "error", "failed", at)
+    item.completed_at = .Some(at)
+    let message = clip(error.trim(), 4000)
+    let (class, code) = if live.preparing.is_some() {
+        ("validation_error", "\"workspace_preparation_failed\"")
+    } else {
+        ("provider_error", "null")
+    }
+    item.failure = "{\"class\":\"${class}\",\"message\":${quote(message)},\"code\":${code},\"retryable\":null}"
+    put_item(mut chat, item, now)
+}
+
+/// End the running turn, closing whatever it left open, and ask for its snapshot.
+fn finish(mut chat: Chat, mut row: Row, outcome: shape.Outcome, error: str, input_tokens: u64, output_tokens: u64, now: i64) -> Vec<Effect> {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return [] }
+    let at = iso(now)
+    let thread = row.thread.id.clone()
+    let status = if live.stop_requested {
+        "interrupted"
+    } else if outcome is .Completed {
+        "completed"
+    } else if outcome is .Interrupted {
+        "interrupted"
+    } else {
+        "failed"
+    }
+    // The copy couldn't be made. The next message tells the agent what was said instead.
+    if status == "failed" && row.fork_of.len() != 0 { forget_conversation(mut row) }
+    loop {
+        if live.texts.is_empty() { break }
+        let open = take_text(mut live, 0)
+        close_text(mut chat, mut row, move open, .None, now)
+    }
+    for i in 0..live.tools.len() {
+        close_tool(mut chat, live.tools[i].clone(), if status == "completed" { "completed" } else { "interrupted" }, "", now)
+    }
+    live.tools.clear()
+    for i in 0..live.asks.len() {
+        close_ask(mut chat, live.run.id, live.asks[i].clone(), "cancelled", "", "", now)
+    }
+    live.asks.clear()
+    row.pending = .None
+    // Steered messages the agent never spoke for. Newest first, so they keep their order.
+    loop {
+        if live.steers.is_empty() { break }
+        let steer = take_steer(mut live, live.steers.len() - 1)
+        if status == "completed" {
+            confirm_steer(mut chat, move steer, now)
+        } else {
+            requeue_steer(mut chat, mut row, move steer, live.stop_requested, now)
+        }
+    }
+    clear_steer_marks(mut chat, mut row, live.run.id, now)
+    // What a stop or a failure leaves in the queue waits for the user. An explicit stop has
+    // already held it, and a restart must not.
+    if status != "completed" && !live.stop_requested { hold_queue(mut chat, mut row, now) }
+    if status == "failed" {
+        let reason = if error.trim().len() == 0 { "The agent failed." } else { error.clone() }
+        failure_item(mut chat, mut row, mut live, reason, now)
+        row.last_error = .Some(clip(reason, 4000))
+    }
+
+    if std.mem.replace(mut live.turn, .None) is .Some(turn) {
+        turn.status = status.clone()
+        turn.completed_at = .Some(at.clone())
+        if input_tokens != 0 || output_tokens != 0 {
+            turn.token_usage = "{\"usedTokens\":${input_tokens + output_tokens},\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens},\"updatedAt\":\"${at}\"}"
+            turn.turn_token_usage = "{\"usageScope\":\"main_agent\",\"hasSubagents\":false,\"usageStatus\":\"complete\",\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens}}"
+        }
+        put_turn(mut chat, thread, live.run.id, turn, now)
+    }
+    live.attempt.status = status.clone()
+    live.attempt.completed_at = .Some(at.clone())
+    put_attempt(mut chat, thread, live.attempt, "run-attempt.updated", now)
+    if live.stop_requested {
+        let item = interrupt_item(mut row, mut live, "interrupt-result", "run_interrupt_result", "interrupted", "Interrupted", now)
+        item.parent_item_id = .Some("turn-item:${live.run.id}:signal:interrupt-request")
+        put_item(mut chat, item, now)
+    }
+    live.run.status = status.clone()
+    live.run.completed_at = .Some(at.clone())
+    put_run(mut chat, live.run, "run.updated", now)
+    set_latest(mut row, live.run)
+    row.completed_ms = now
+    live.node.status = status.clone()
+    live.node.completed_at = .Some(at.clone())
+    put_node(mut chat, live.node, now)
+    if std.mem.replace(mut row.provider, .None) is .Some(provider) {
+        provider.status = "idle"
+        provider.updated_at = at
+        put_provider_thread(mut chat, provider, now)
+        // Like T3 Code, the screen hears of this with the next turn's first update.
+        if input_tokens != 0 || output_tokens != 0 { provider.context_usage = "{\"usedTokens\":${input_tokens + output_tokens}}" }
+        row.provider = .Some(move provider)
+    }
+    // A turn that never reached an agent changed no files.
+    if live.preparing.is_some() {
+        touch(mut chat, mut row, now)
+        return []
+    }
+    let cwd = cwd_of(chat, row)
+    let ordinal = live.run.ordinal
+    let item_ordinal = ordinal * 1_000_000 + live.items + 1
+    let Live { run, .. } = move live
+    row.capturing = .Some(Capturing { run, item_ordinal })
+    row.snapped = .Some(ordinal)
+    touch(mut chat, mut row, now)
+    [Effect.Capture { thread, cwd, ordinal }]
+}
+
+/// Record snapshot `ordinal`. The turn's own snapshot also lets the next queued message start.
+fn record_capture(mut chat: Chat, mut row: Row, ordinal: u64, commit_id: str, files: str, now: i64) -> Vec<Effect> {
+    let at = iso(now)
+    let thread = row.thread.id.clone()
+    let list = if commit_id.len() == 0 || !is_json(files) { "[]" } else { files.clone() }
+    let scope = scope_id(thread)
+    let checkpoint = Checkpoint {
+        id: "checkpoint:${scope}:name:${ordinal}",
+        thread_id: thread.clone(),
+        scope_id: scope.clone(),
+        run_id: .None,
+        node_id: "node:thread:${thread}",
+        parent_checkpoint_id: if ordinal == 0 { .None } else { .Some("checkpoint:${scope}:name:${ordinal - 1}") },
+        ordinal_within_scope: ordinal,
+        app_run_ordinal: .None,
+        git_ref: if commit_id.len() == 0 { "missing:${thread}:${ordinal}" } else { commit_id.clone() },
+        status: if commit_id.len() == 0 { "error" } else { "ready" },
+        files: list.clone(),
+        captured_at: at.clone(),
+    }
+    if ordinal == 0 {
+        if row.live is .Some(live) { checkpoint.node_id = live.node.id.clone() }
+        if row.capturing is .Some(waiting) { checkpoint.node_id = waiting.run.root_node_id.clone() }
+        put_checkpoint(mut chat, checkpoint, now)
+        return []
+    }
+    let .Some(waiting) = std.mem.replace(mut row.capturing, .None) else { return [] }
+    if waiting.run.ordinal != ordinal {
+        row.capturing = .Some(move waiting)
+        return []
+    }
+    let Capturing { run, item_ordinal } = move waiting
+    checkpoint.run_id = .Some(run.id.clone())
+    checkpoint.node_id = run.root_node_id.clone()
+    checkpoint.app_run_ordinal = .Some(ordinal)
+    put_checkpoint(mut chat, checkpoint, now)
+    row.items += 1
+    let item = Item {
+        id: "turn-item:checkpoint:${checkpoint.id}",
+        thread_id: thread,
+        run_id: .Some(run.id.clone()),
+        node_id: .Some(run.root_node_id.clone()),
+        provider_thread_id: run.provider_thread_id.clone(),
+        provider_turn_id: .None,
+        native_item_ref: .None,
+        parent_item_id: .None,
+        ordinal: item_ordinal,
+        status: "completed",
+        title: .None,
+        started_at: .Some(at.clone()),
+        completed_at: .Some(at.clone()),
+        updated_at: at,
+        kind: "checkpoint",
+        checkpoint_id: .Some(checkpoint.id.clone()),
+        scope_id: .Some(scope),
+        files: list,
+    }
+    put_item(mut chat, item, now)
+    run.checkpoint_id = .Some(checkpoint.id.clone())
+    put_run(mut chat, run, "run.updated", now)
+    touch(mut chat, mut row, now)
+    start_queued(mut chat, mut row, now)
+}
+
+/// Apply one report from the agent to the running turn.
+fn apply(mut chat: Chat, mut row: Row, event: shape.AgentEvent, now: i64) -> Vec<Effect> {
+    let pending_cursor = ""
+    if event is .Started { session } {
+        pending_cursor = keep_session(mut chat, mut row, session, now)
+    }
+    // How the agent says what became of a steered message.
+    if event is .ToolDone { item, failed, .. } {
+        if item.starts_with("steer:") {
+            steer_outcome(mut chat, mut row, item[6..item.len()].clone(), failed, now)
+            return []
+        }
+    }
+    if event is .Finished { outcome, error, input_tokens, output_tokens } {
+        let again = start_over(mut chat, mut row, error, now)
+        if again.len() != 0 { return again }
+        start_if_waiting(mut chat, mut row, now)
+        return finish(mut chat, mut row, outcome, error, input_tokens, output_tokens, now)
+    }
+    if event is .Exited { message } {
+        start_if_waiting(mut chat, mut row, now)
+        return finish(mut chat, mut row, .Failed, message, 0, 0, now)
+    }
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return [] }
+    // Nothing was sent for a run that still waits for its worktree.
+    if live.preparing.is_some() {
+        row.live = .Some(move live)
+        return []
+    }
+    let was_starting = live.run.status == "starting"
+    start_running(mut chat, mut row, mut live, now)
+    if live.said.is_some() {
+        live.said = .None
+        if live.telling {
+            live.telling = false
+            row.untold = false
+            row.aside = false
+        }
+        if !row.untold { row.knows = live.run.ordinal }
+        let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    }
+    if pending_cursor.len() != 0 {
+        if std.mem.replace(mut live.turn, .None) is .Some(turn) {
+            turn.native_turn_ref = .Some(provider_ref(live.run.provider_instance_id, pending_cursor, "strong"))
+            live.turn = .Some(move turn)
+        }
+    }
+    let effects: Vec<Effect> = []
+    if was_starting && !live.stop_requested { effects = steer_ready(mut chat, mut row, mut live, now) }
+    match event {
+        .Text { item, delta } => grow(mut chat, mut row, mut live, item, false, delta, now),
+        .Thinking { item, delta } => grow(mut chat, mut row, mut live, item, true, delta, now),
+        .TextDone { item, text } => text_done(mut chat, mut row, mut live, item, text, now),
+        .ToolStarted { item, name, input } => tool_started(mut chat, mut row, mut live, item, name, input, now),
+        .ToolDone { item, output, failed } => {
+            if take_tool(mut live, item) is .Some(tool) {
+                close_tool(mut chat, move tool, if failed { "failed" } else { "completed" }, output, now)
+                touch(mut chat, mut row, now)
+            }
+        }
+        .Asked { request, item, name, input } => {
+            for e in asked(mut chat, mut row, mut live, request, item, name, input, now) {
+                effects.push(e.clone())
+            }
+        }
+        _ => {}
+    }
+    row.live = .Some(move live)
+    effects
+}
+
+/// A turn that ends before anything else still ran.
+priv fn start_if_waiting(mut chat: Chat, mut row: Row, now: i64) {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return }
+    if !live.stop_requested && live.preparing.is_none() { start_running(mut chat, mut row, mut live, now) }
+    row.live = .Some(move live)
+}

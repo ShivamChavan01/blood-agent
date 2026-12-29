@@ -1,0 +1,858 @@
+/// Repository status, local-only remote status, branch state, refresh, and ref listing.
+namespace work
+
+const MAX_STATUS_FILES: u64 = 200u64
+
+struct FileStat {
+    path: str,
+    insertions: u64,
+    deletions: u64,
+}
+
+struct ParsedStatus {
+    head_sha: Option<str>,
+    ref_name: Option<str>,
+    has_upstream: bool,
+    ahead: u64,
+    behind: u64,
+    has_tracked_changes: bool,
+    file_paths: Vec<str>,
+}
+
+/// Everything the screen shows about a project's Git state, from one look:
+/// `{"local":…,"remote":…,"branch":…}`.
+pub fn look(cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let snapshot: str = status(cwd)?
+    let local: str = snapshot["{\"_tag\":\"snapshot\",".len()..(snapshot.len() - ",\"remote\":null}".len())].clone()
+    let remote: str = remote_status(cwd)?
+    let remote_field: str = remote["{\"_tag\":\"remoteUpdated\",".len()..(remote.len() - 1u64)].clone()
+    "{$local,$remote_field,\"branch\":${branch(cwd)?}}"
+}
+
+/// Returns the first `subscribeVcsStatus` snapshot value (`_tag: "snapshot"`).
+/// Clean default branch: 1 git process (`status --porcelain=v2 --branch -z`).
+/// Dirty tracked tree: +1 git process (`diff --numstat -z`).
+/// Non-default branch with known base ref: +1 git process (`diff --numstat -z base...HEAD`).
+pub fn status(cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let .Some(repo) = repo_opt else {
+        return non_repo_snapshot_json()
+    }
+    let st: ParsedStatus = read_porcelain_status(repo.root.clone())?
+    let (files, ins, del) = read_working_tree_stats(repo.root.clone(), st)?
+    let (branch_base, branch_ins, branch_del) = read_branch_changes(repo, st.ref_name.clone(), st.head_oid_check())?
+    let is_default: bool = is_default_ref(st.ref_name.clone(), repo.default_branch.clone())
+
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"_tag\":\"snapshot\",\"local\":")
+    write_local_status(mut j, repo, st, is_default, files, ins, del, branch_base, branch_ins, branch_del)
+    j.raw(",\"remote\":null}")
+    j.into_str()
+}
+
+priv fn ParsedStatus.head_oid_check(st: ParsedStatus) -> bool {
+    st.head_sha.is_some()
+}
+
+/// Returns `remoteUpdated` from local refs only (no network).
+/// Default branch / no default ref: 1 git process (`for-each-ref`).
+/// Feature branch with known default ref: +1 git process (`rev-list --count`).
+pub fn remote_status(cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let .Some(repo) = repo_opt else {
+        return "{\"_tag\":\"remoteUpdated\",\"remote\":null}"
+    }
+    let (has_up, ahead, behind, ahead_def, rev, _digest) = read_refs_summary(repo)?
+    let j: JsonBuf = JsonBuf.new(192u64)
+    j.raw("{\"_tag\":\"remoteUpdated\",\"remote\":")
+    write_remote_status(mut j, has_up, ahead, behind, ahead_def, rev)
+    j.byte('}')
+    j.into_str()
+}
+
+/// Returns `subscribeVcsBranch` value directly from `.git/HEAD` (0 subprocesses).
+pub fn branch(cwd: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let repo_opt: Option<RepoInfo> = find_repo(cwd)?
+    let j: JsonBuf = JsonBuf.new(96u64)
+    j.byte('{')
+    j.key(false, "refName")
+    match repo_opt {
+        .Some(repo) => {
+            j.opt_str(repo.branch)
+            j.key(true, "isRepo")
+            j.bool_val(true)
+        },
+        .None => {
+            j.null_val()
+            j.key(true, "isRepo")
+            j.bool_val(false)
+        },
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+/// Implements `vcs.refreshStatus`. Supports `omitResult: true` (1 git process).
+pub fn refresh_status(cwd: str, payload_json: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let effective_cwd: str = match opt_str_field(c, "cwd")? {
+        .Some(p) if !p.is_empty() => p,
+        _ => cwd.clone(),
+    }
+    let omit_result: bool = bool_field(c, "omitResult", false)?
+    let repo_opt: Option<RepoInfo> = find_repo(effective_cwd)?
+    let .Some(repo) = repo_opt else {
+        if omit_result { return "{\"omitted\":true}" }
+        return non_repo_refresh_json()
+    }
+    let (has_up, ahead, behind, ahead_def, rev, digest) = read_refs_summary(repo.clone())?
+    if omit_result {
+        let j: JsonBuf = JsonBuf.new(96u64)
+        j.raw("{\"omitted\":true,\"refsDigest\":")
+        j.str_val(digest)
+        j.byte('}')
+        return j.into_str()
+    }
+    let st: ParsedStatus = read_porcelain_status(repo.root.clone())?
+    let (files, ins, del) = read_working_tree_stats(repo.root.clone(), st)?
+    let (branch_base, branch_ins, branch_del) = read_branch_changes(repo.clone(), st.ref_name.clone(), st.head_sha.is_some())?
+    let is_default: bool = is_default_ref(st.ref_name.clone(), repo.default_branch.clone())
+
+    let j: JsonBuf = JsonBuf.new(640u64)
+    j.byte('{')
+    write_local_fields(mut j, false, repo, st, is_default, files, ins, del, branch_base, branch_ins, branch_del)
+    j.key(true, "hasUpstream")
+    j.bool_val(has_up)
+    j.key(true, "aheadCount")
+    j.u64_val(ahead)
+    j.key(true, "behindCount")
+    j.u64_val(behind)
+    j.key(true, "aheadOfDefaultCount")
+    j.u64_val(ahead_def)
+    j.key(true, "pr")
+    j.null_val()
+    j.key(true, "refsRevision")
+    j.u64_val(rev)
+    j.key(true, "refsDigest")
+    j.str_val(digest)
+    j.byte('}')
+    j.into_str()
+}
+
+struct RefItem {
+    name: str,
+    is_remote: bool,
+    remote_name: Option<str>,
+    upstream_ref: Option<str>,
+    current: bool,
+    is_default: bool,
+    worktree_path: Option<str>,
+    last_commit: i64,
+}
+
+/// Implements `vcs.listRefs`. Uses 1 git process (`for-each-ref`) plus direct `.git` reads.
+pub fn list_refs(cwd: str, payload_json: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let effective_cwd: str = match opt_str_field(c, "cwd")? {
+        .Some(p) if !p.is_empty() => p,
+        _ => cwd.clone(),
+    }
+    let query_lower: str = match opt_str_field(c, "query")? {
+        .Some(q) => to_ascii_lower(q.trim()),
+        .None => "",
+    }
+    let ref_kind: str = match opt_str_field(c, "refKind")? {
+        .Some(k) => k,
+        .None => "all",
+    }
+    let cursor: u64 = u64_field(c, "cursor", 0u64)?
+    let raw_limit: u64 = u64_field(c, "limit", 50u64)?
+    let limit: u64 = if raw_limit == 0u64 { 50u64 } else if raw_limit > 200u64 { 200u64 } else { raw_limit }
+
+    let repo_opt: Option<RepoInfo> = find_repo(effective_cwd)?
+    let .Some(repo) = repo_opt else {
+        return "{\"refs\":[],\"isRepo\":false,\"hasPrimaryRemote\":false,\"nextCursor\":null,\"totalCount\":0}"
+    }
+
+    let (raw, _trunc) = run_git_read_bytes(
+        repo.root.clone(),
+        ["for-each-ref", "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream)%00", "refs/heads", "refs/remotes"],
+        16_777_216u64,
+        "list refs",
+    )?
+    let worktree_map: Map<str, str> = read_worktree_branches(repo.clone())
+    let default_remote: str = match repo.primary_remote.clone() {
+        .Some(r) => r,
+        .None => "origin",
+    }
+    let items: Vec<RefItem> = []
+    let cur_branch_opt: Option<str> = repo.branch.clone()
+    let def_branch_opt: Option<str> = repo.default_branch.clone()
+    let records: Vec<Vec<u8>> = split_nul(raw.view_of())
+    for i in 0u64..records.len() {
+        let rec_bytes: [u8] = records[i].view_of()
+        if rec_bytes.len == 0u64 { continue }
+        let rec: str = std.text.from_utf8_lossy(rec_bytes)
+        let rec_trim: str = rec.trim()
+        if rec_trim.is_empty() { continue }
+        let fields: Vec<str> = rec_trim.split("\t")
+        if fields.len() == 0u64 { continue }
+        let full_ref: str = fields[0].clone()
+        let commit_ts: i64 = if fields.len() > 1u64 {
+            try { std.num.parse_i64(fields[1])? } catch { std.Malformed { .. } => 0i64, std.Overflow {} => 0i64 }
+        } else { 0i64 }
+        let symref: str = if fields.len() > 2u64 { fields[2].clone() } else { "" }
+        let upstream: str = if fields.len() > 3u64 { fields[3].clone() } else { "" }
+        if !symref.is_empty() { continue }
+
+        if full_ref.starts_with("refs/heads/") {
+            if ref_kind == "remote" { continue }
+            let name: str = full_ref[11u64..full_ref.len()].clone()
+            if !query_lower.is_empty() && !to_ascii_lower(name).contains(query_lower) { continue }
+            let is_cur: bool = match cur_branch_opt {
+                .Some(b) => b == name,
+                .None => false,
+            }
+            let wt: Option<str> = worktree_map.lookup(name)
+            items.push(RefItem {
+                name: name.clone(),
+                is_remote: false,
+                remote_name: .None,
+                upstream_ref: if upstream.is_empty() { .None } else { .Some(upstream) },
+                current: is_cur,
+                is_default: match def_branch_opt { .Some(db) => db == name, .None => false },
+                worktree_path: wt,
+                last_commit: commit_ts,
+            })
+        } else if full_ref.starts_with("refs/remotes/") {
+            if ref_kind == "local" { continue }
+            let name: str = full_ref[13u64..full_ref.len()].clone()
+            if !query_lower.is_empty() && !to_ascii_lower(name).contains(query_lower) { continue }
+            let (rname, bname) = split_remote_ref(name)
+            let is_def: bool = match (def_branch_opt, rname) {
+                (.Some(db), .Some(rn)) => rn == default_remote && bname == db,
+                _ => false,
+            }
+            items.push(RefItem {
+                name,
+                is_remote: true,
+                remote_name: rname,
+                upstream_ref: .None,
+                current: false,
+                is_default: is_def,
+                worktree_path: .None,
+                last_commit: commit_ts,
+            })
+        }
+    }
+
+    items.sort_by { a, b =>
+        if a.last_commit != b.last_commit {
+            if a.last_commit > b.last_commit { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_str(a.name, b.name)
+        }
+    }
+
+    let total: u64 = items.len()
+    let start: u64 = if cursor > total { total } else { cursor }
+    let end: u64 = if start + limit > total { total } else { start + limit }
+    let next_cursor: Option<u64> = if end < total { .Some(end) } else { .None }
+
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"isAtRepositoryRoot\":")
+    j.bool_val(repo.is_repo_at_root)
+    j.key(true, "refs")
+    j.byte('[')
+    for idx in start..end {
+        if idx > start { j.byte(',') }
+        let it: RefItem = items[idx]
+        j.byte('{')
+        j.key(false, "name")
+        j.str_val(it.name)
+        if it.is_remote {
+            j.key(true, "isRemote")
+            j.bool_val(true)
+        }
+        match it.remote_name {
+            .Some(rn) => {
+                j.key(true, "remoteName")
+                j.str_val(rn)
+            },
+            .None => (),
+        }
+        match it.upstream_ref {
+            .Some(up) => {
+                j.key(true, "upstreamRef")
+                j.str_val(up)
+            },
+            .None => (),
+        }
+        j.key(true, "current")
+        j.bool_val(it.current)
+        j.key(true, "isDefault")
+        j.bool_val(it.is_default)
+        j.key(true, "worktreePath")
+        j.opt_str(it.worktree_path)
+        j.byte('}')
+    }
+    j.byte(']')
+    j.key(true, "isRepo")
+    j.bool_val(true)
+    j.key(true, "hasPrimaryRemote")
+    j.bool_val(repo.has_primary_remote)
+    j.key(true, "nextCursor")
+    match next_cursor {
+        .Some(nc) => j.u64_val(nc),
+        .None => j.null_val(),
+    }
+    j.key(true, "totalCount")
+    j.u64_val(total)
+    j.byte('}')
+    j.into_str()
+}
+
+/// Runs `git status --porcelain=v2 --branch -z` once and parses branch + changed paths.
+priv fn read_porcelain_status(root: str) -> ParsedStatus needs { std.sys.Process } fails { WorkError } {
+    let (raw, _trunc) = run_git_read_bytes(
+        root,
+        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
+        16_777_216u64,
+        "read status",
+    )?
+    let head_sha: Option<str> = .None
+    let ref_name: Option<str> = .None
+    let has_upstream: bool = false
+    let ahead: u64 = 0u64
+    let behind: u64 = 0u64
+    let has_tracked_changes: bool = false
+    let file_paths: Vec<str> = []
+
+    let parts: Vec<Vec<u8>> = split_nul(raw.view_of())
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: [u8] = parts[i].view_of()
+        if p.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        let b0: u8 = p[0]
+        if b0 == '#' {
+            let line: str = std.text.from_utf8_lossy(p)
+            if line.starts_with("# branch.oid ") {
+                let oid: str = line[13u64..line.len()].clone()
+                if oid != "(initial)" && !oid.is_empty() {
+                    head_sha = .Some(oid)
+                }
+            } else if line.starts_with("# branch.head ") {
+                let h: str = line[14u64..line.len()].clone()
+                if h != "(detached)" && !h.is_empty() {
+                    ref_name = .Some(h)
+                }
+            } else if line.starts_with("# branch.upstream ") {
+                has_upstream = true
+            } else if line.starts_with("# branch.ab ") {
+                let ab: str = line[12u64..line.len()].clone()
+                let toks: Vec<str> = ab.split(" ")
+                for k in 0u64..toks.len() {
+                    let tok: str = toks[k]
+                    if tok.starts_with("+") {
+                        ahead = try { std.num.parse_u64(tok[1u64..tok.len()].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+                    } else if tok.starts_with("-") {
+                        behind = try { std.num.parse_u64(tok[1u64..tok.len()].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+                    }
+                }
+            }
+            i += 1u64
+        } else if b0 == '1' || b0 == 'u' {
+            has_tracked_changes = true
+            let path: str = extract_after_n_spaces(p, if b0 == '1' { 8u64 } else { 10u64 })
+            if !path.is_empty() { file_paths.push(path) }
+            i += 1u64
+        } else if b0 == '2' {
+            has_tracked_changes = true
+            let path: str = extract_after_n_spaces(p, 9u64)
+            if !path.is_empty() { file_paths.push(path) }
+            // Rename/copy entries have an extra NUL-terminated original path record.
+            i += 2u64
+        } else if b0 == '?' {
+            if p.len > 2u64 {
+                file_paths.push(std.text.from_utf8_lossy(p[2u64..p.len]))
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    ParsedStatus { head_sha, ref_name, has_upstream, ahead, behind, has_tracked_changes, file_paths }
+}
+
+priv fn extract_after_n_spaces(bytes: [u8], spaces: u64) -> str {
+    let seen: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if bytes[i] == ' ' {
+            seen += 1u64
+            if seen == spaces {
+                return std.text.from_utf8_lossy(bytes[(i + 1u64)..bytes.len])
+            }
+        }
+    }
+    ""
+}
+
+priv fn read_working_tree_stats(root: str, st: ParsedStatus) -> (Vec<FileStat>, u64, u64) needs { std.sys.Process } fails { WorkError } {
+    if st.file_paths.len() == 0u64 {
+        return ([], 0u64, 0u64)
+    }
+    let stats_by_path: Map<str, (u64, u64)> = Map.new()
+    let total_ins: u64 = 0u64
+    let total_del: u64 = 0u64
+    if st.has_tracked_changes {
+        let base: str = if st.head_sha.is_some() { "HEAD" } else { EMPTY_TREE_OID }
+        let (raw, _trunc) = run_git_read_bytes(
+            root,
+            ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--numstat", "-z", base, "--"],
+            16_777_216u64,
+            "diff numstat",
+        )?
+        let numstats: Vec<NumstatEntry> = parse_numstat_z(raw.view_of())
+        for i in 0u64..numstats.len() {
+            let e: NumstatEntry = numstats[i]
+            total_ins += e.additions
+            total_del += e.deletions
+            stats_by_path.insert(e.path, (e.additions, e.deletions))
+        }
+    }
+    let files: Vec<FileStat> = []
+    let cap: u64 = if st.file_paths.len() > MAX_STATUS_FILES { MAX_STATUS_FILES } else { st.file_paths.len() }
+    for i in 0u64..cap {
+        let p: str = st.file_paths[i].clone()
+        let (ins, del) = match stats_by_path.lookup(p.clone()) {
+            .Some(pair) => pair,
+            .None => (0u64, 0u64),
+        }
+        files.push(FileStat { path: p, insertions: ins, deletions: del })
+    }
+    (files, total_ins, total_del)
+}
+
+priv fn read_branch_changes(repo: RepoInfo, ref_name: Option<str>, has_head: bool) -> (Option<str>, u64, u64) needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    if !has_head { return (.None, 0u64, 0u64) }
+    if is_default_ref(ref_name.clone(), repo.default_branch.clone()) {
+        return (.None, 0u64, 0u64)
+    }
+    let base_opt: Option<str> = match repo.default_base_ref.clone() {
+        .Some(b) => .Some(b),
+        .None => match repo.default_branch.clone() {
+            .Some(b) => if ref_exists_fast(repo.common_dir.clone(), "refs/heads/$b") { .Some(b) } else { .None },
+            .None => .None,
+        },
+    }
+    let .Some(base_ref) = base_opt else { return (.None, 0u64, 0u64) }
+    let out: std.sys.BytesOutput = run_git_raw(
+        repo.root,
+        "",
+        true,
+        [],
+        ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "$base_ref...HEAD", "--"],
+        16_777_216u64,
+    )?
+    if !(out.status is .Code(0)) {
+        return (.Some(base_ref), 0u64, 0u64)
+    }
+    let entries: Vec<NumstatEntry> = parse_numstat_z(out.stdout.view_of())
+    let ins: u64 = 0u64
+    let del: u64 = 0u64
+    for i in 0u64..entries.len() {
+        ins += entries[i].additions
+        del += entries[i].deletions
+    }
+    (.Some(base_ref), ins, del)
+}
+
+/// Reads local refs once via `for-each-ref` and computes upstream ahead/behind, aheadOfDefault,
+/// refsRevision, and MD5 refsDigest (matching T3 Code's 32-hex digest shape).
+priv fn read_refs_summary(repo: RepoInfo) -> (bool, u64, u64, u64, u64, str) needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let (raw, _trunc) = run_git_read_bytes(
+        repo.root.clone(),
+        ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(upstream)%09%(upstream:track)", "refs/heads", "refs/remotes"],
+        16_777_216u64,
+        "read refs",
+    )?
+    let has_up: bool = false
+    let ahead: u64 = 0u64
+    let behind: u64 = 0u64
+    let cur_full: str = match repo.branch.clone() {
+        .Some(b) => "refs/heads/$b",
+        .None => "",
+    }
+    let text: str = std.sys.decode_utf8_lossy(raw)
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        if cur_full.is_empty() { break }
+        let line: str = lines[i]
+        if !line.starts_with(cur_full) { continue }
+        let fields: Vec<str> = line.split("\t")
+        if fields.len() >= 1u64 && fields[0] == cur_full {
+            if fields.len() >= 3u64 && !fields[2].is_empty() {
+                has_up = true
+            }
+            if fields.len() >= 4u64 && !fields[3].is_empty() {
+                let (a, b) = parse_track(fields[3])
+                ahead = a
+                behind = b
+            }
+            break
+        }
+    }
+    let ahead_def: u64 = 0u64
+    let is_def: bool = is_default_ref(repo.branch.clone(), repo.default_branch.clone())
+    if !is_def && repo.branch.is_some() {
+        let base_opt: Option<str> = match repo.default_base_ref.clone() {
+            .Some(b) => .Some(b),
+            .None => match repo.default_branch.clone() {
+                .Some(b) => if ref_exists_fast(repo.common_dir.clone(), "refs/heads/$b") { .Some(b) } else { .None },
+                .None => .None,
+            },
+        }
+        match base_opt {
+            .Some(base_ref) => {
+                let out: std.sys.BytesOutput = run_git_raw(
+                    repo.root,
+                    "",
+                    true,
+                    [],
+                    ["rev-list", "--count", "$base_ref..HEAD"],
+                    65_536u64,
+                )?
+                if out.status is .Code(0) {
+                    let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+                    ahead_def = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+                }
+            },
+            .None => (),
+        }
+    }
+    let seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    match repo.branch {
+        .Some(b) => { seed.push_str(b); seed.push_byte('\n') },
+        .None => match repo.head_oid {
+            .Some(oid) => { seed.push_str(oid); seed.push_byte('\n') },
+            .None => (),
+        },
+    }
+    seed.push_str(text)
+    let sum: [u8; 16] = std.crypto.md5(seed.view_of())
+    let digest: str = std.enc.hex_str(sum)
+    // Deterministic positive revision that changes whenever any ref moves.
+    let rev_raw: u64 = (sum[0].to_u64() << 24) | (sum[1].to_u64() << 16) | (sum[2].to_u64() << 8) | sum[3].to_u64()
+    let rev: u64 = if rev_raw == 0u64 { 1u64 } else { rev_raw & 0x7FFF_FFFFu64 }
+    (has_up, ahead, behind, ahead_def, rev, digest)
+}
+
+priv fn parse_track(track: str) -> (u64, u64) {
+    let ahead: u64 = 0u64
+    let behind: u64 = 0u64
+    let inner: str = track.trim()
+    if inner.starts_with("[") && inner.ends_with("]") && inner.len() >= 2u64 {
+        inner = inner[1u64..(inner.len() - 1u64)].clone()
+    }
+    let parts: Vec<str> = inner.split(",")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        if p.starts_with("ahead ") {
+            ahead = try { std.num.parse_u64(p[6u64..p.len()].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+        } else if p.starts_with("behind ") {
+            behind = try { std.num.parse_u64(p[7u64..p.len()].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+        }
+    }
+    (ahead, behind)
+}
+
+/// Reads linked worktree branch occupancy directly from `.git/worktrees/*/HEAD` (0 subprocesses).
+priv fn read_worktree_branches(repo: RepoInfo) -> Map<str, str> needs { std.sys.Fs } {
+    let map: Map<str, str> = Map.new()
+    // Main worktree path: if common_dir ends with `/.git`, its parent is the main checkout.
+    if repo.common_dir.ends_with("/.git") {
+        let main_root: str = repo.common_dir[0u64..(repo.common_dir.len() - 5u64)].clone()
+        let (main_br, _oid) = read_head_direct(repo.common_dir.clone())
+        match main_br {
+            .Some(b) => map.insert(b, main_root),
+            .None => (),
+        }
+    } else if repo.is_repo_at_root {
+        match repo.branch.clone() {
+            .Some(b) => map.insert(b, repo.root.clone()),
+            .None => (),
+        }
+    }
+    let wt_dir: str = std.path.join(repo.common_dir, "worktrees")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(wt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return map,
+    }
+    for i in 0u64..entries.len() {
+        let e: std.sys.DirEntry = entries[i]
+        if !(e.kind is std.sys.FileKind.Dir) { continue }
+        let entry_dir: str = std.path.join(wt_dir, e.name)
+        let gd_text: str = try {
+            std.sys.Fs.read_text(std.path.join(entry_dir, "gitdir"))?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let gd: str = gd_text.trim()
+        if !gd.ends_with("/.git") { continue }
+        let wt_root: str = gd[0u64..(gd.len() - 5u64)].clone()
+        let (br, _oid) = read_head_direct(entry_dir)
+        match br {
+            .Some(b) => map.insert(b, wt_root),
+            .None => (),
+        }
+    }
+    map
+}
+
+priv fn read_head_direct(dir: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(std.path.join(dir, "HEAD"))?
+    } catch {
+        std.sys.IoError { .. } => return (.None, .None),
+        std.Malformed { .. } => return (.None, .None),
+    }
+    let line: str = text.trim()
+    if line.starts_with("ref: refs/heads/") {
+        return (.Some(line[16u64..line.len()].clone()), .None)
+    }
+    (.None, .None)
+}
+
+priv fn is_default_ref(ref_name: Option<str>, default_branch: Option<str>) -> bool {
+    match (ref_name, default_branch) {
+        (.Some(r), .Some(d)) => r == d,
+        _ => false,
+    }
+}
+
+priv fn split_remote_ref(name: str) -> (Option<str>, str) {
+    let pos: u64 = try {
+        name.find("/")?
+    } catch {
+        NotFound {} => return (.None, name.clone()),
+    }
+    (.Some(name[0u64..pos].clone()), name[(pos + 1u64)..name.len()].clone())
+}
+
+priv fn write_local_status(
+    mut j: JsonBuf,
+    repo: RepoInfo,
+    st: ParsedStatus,
+    is_default: bool,
+    files: Vec<FileStat>,
+    ins: u64,
+    del: u64,
+    branch_base: Option<str>,
+    branch_ins: u64,
+    branch_del: u64,
+) {
+    j.byte('{')
+    write_local_fields(mut j, false, repo, st, is_default, files, ins, del, branch_base, branch_ins, branch_del)
+    j.byte('}')
+}
+
+priv fn write_local_fields(
+    mut j: JsonBuf,
+    comma: bool,
+    repo: RepoInfo,
+    st: ParsedStatus,
+    is_default: bool,
+    files: Vec<FileStat>,
+    ins: u64,
+    del: u64,
+    branch_base: Option<str>,
+    branch_ins: u64,
+    branch_del: u64,
+) {
+    j.key(comma, "isRepo")
+    j.bool_val(true)
+    j.key(true, "hasPrimaryRemote")
+    j.bool_val(repo.has_primary_remote)
+    j.key(true, "isDefaultRef")
+    j.bool_val(is_default)
+    j.key(true, "refName")
+    j.opt_str(st.ref_name)
+    match st.head_sha {
+        .Some(sha) => {
+            j.key(true, "headSha")
+            j.str_val(sha)
+        },
+        .None => (),
+    }
+    j.key(true, "hasWorkingTreeChanges")
+    j.bool_val(st.file_paths.len() > 0u64)
+    j.key(true, "workingTree")
+    j.byte('{')
+    j.key(false, "rootPath")
+    j.str_val(repo.root)
+    j.key(true, "files")
+    j.byte('[')
+    for i in 0u64..files.len() {
+        if i > 0u64 { j.byte(',') }
+        let f: FileStat = files[i]
+        j.byte('{')
+        j.key(false, "path")
+        j.str_val(f.path)
+        j.key(true, "insertions")
+        j.u64_val(f.insertions)
+        j.key(true, "deletions")
+        j.u64_val(f.deletions)
+        j.byte('}')
+    }
+    j.byte(']')
+    j.key(true, "filesOmitted")
+    j.bool_val(st.file_paths.len() > files.len())
+    j.key(true, "fileCount")
+    j.u64_val(st.file_paths.len())
+    j.key(true, "insertions")
+    j.u64_val(ins)
+    j.key(true, "deletions")
+    j.u64_val(del)
+    j.byte('}')
+    j.key(true, "branchChanges")
+    j.byte('{')
+    j.key(false, "baseRef")
+    j.opt_str(branch_base)
+    j.key(true, "insertions")
+    j.u64_val(branch_ins)
+    j.key(true, "deletions")
+    j.u64_val(branch_del)
+    j.byte('}')
+}
+
+priv fn write_remote_status(mut j: JsonBuf, has_up: bool, ahead: u64, behind: u64, ahead_def: u64, rev: u64) {
+    j.raw("{\"hasUpstream\":")
+    j.bool_val(has_up)
+    j.raw(",\"aheadCount\":")
+    j.u64_val(ahead)
+    j.raw(",\"behindCount\":")
+    j.u64_val(behind)
+    j.raw(",\"aheadOfDefaultCount\":")
+    j.u64_val(ahead_def)
+    j.raw(",\"pr\":null,\"refsRevision\":")
+    j.u64_val(rev)
+    j.byte('}')
+}
+
+priv fn non_repo_snapshot_json() -> str {
+    "{\"_tag\":\"snapshot\",\"local\":{\"isRepo\":false,\"hasPrimaryRemote\":false,\"isDefaultRef\":false,\"refName\":null,\"hasWorkingTreeChanges\":false,\"workingTree\":{\"files\":[],\"insertions\":0,\"deletions\":0}},\"remote\":null}"
+}
+
+priv fn non_repo_refresh_json() -> str {
+    "{\"isRepo\":false,\"hasPrimaryRemote\":false,\"isDefaultRef\":false,\"refName\":null,\"hasWorkingTreeChanges\":false,\"workingTree\":{\"files\":[],\"insertions\":0,\"deletions\":0},\"hasUpstream\":false,\"aheadCount\":0,\"behindCount\":0,\"aheadOfDefaultCount\":0,\"pr\":null,\"refsRevision\":0}"
+}
+
+/// Shared `--numstat -z` record, also used by `checkpoint.blood` and `diff.blood`.
+pub struct NumstatEntry {
+    pub path: str,
+    pub previous_path: Option<str>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub is_binary: bool,
+}
+
+/// Parses `git diff --numstat -z` output, including renames and filenames with spaces/newlines/non-ASCII.
+pub fn parse_numstat_z(data: [u8]) -> Vec<NumstatEntry> {
+    let out: Vec<NumstatEntry> = []
+    let parts: Vec<Vec<u8>> = split_nul(data)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let rec: [u8] = parts[i].view_of()
+        if rec.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        let tab1: u64 = find_byte_at(rec, 0u64, '\t')
+        if tab1 >= rec.len {
+            i += 1u64
+            continue
+        }
+        let tab2: u64 = find_byte_at(rec, tab1 + 1u64, '\t')
+        if tab2 >= rec.len {
+            i += 1u64
+            continue
+        }
+        let add_opt: Option<u64> = parse_u64_ascii(rec[0u64..tab1])
+        let del_opt: Option<u64> = parse_u64_ascii(rec[(tab1 + 1u64)..tab2])
+        let is_bin: bool = add_opt.is_none() || del_opt.is_none()
+        let add: u64 = add_opt.unwrap_or(0u64)
+        let del: u64 = del_opt.unwrap_or(0u64)
+        let tail: [u8] = rec[(tab2 + 1u64)..rec.len]
+        if tail.len == 0u64 {
+            // Rename format in `--numstat -z`: `<add>\t<del>\t\0<old>\0<new>\0`.
+            if i + 2u64 < parts.len() {
+                let prev: str = std.text.from_utf8_lossy(parts[i + 1u64].view_of())
+                let cur: str = std.text.from_utf8_lossy(parts[i + 2u64].view_of())
+                if !cur.is_empty() {
+                    out.push(NumstatEntry {
+                        path: cur,
+                        previous_path: .Some(prev),
+                        additions: add,
+                        deletions: del,
+                        is_binary: is_bin,
+                    })
+                }
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        let cur: str = std.text.from_utf8_lossy(tail)
+        out.push(NumstatEntry {
+            path: cur,
+            previous_path: .None,
+            additions: add,
+            deletions: del,
+            is_binary: is_bin,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_byte_at(bytes: [u8], from: u64, needle: u8) -> u64 {
+    for i in from..bytes.len {
+        if bytes[i] == needle { return i }
+    }
+    bytes.len
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch: u8 = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn cmp_str(a: str, b: str) -> Ordering {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    let n: u64 = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ac: u8 = a.byte(i)
+        let bc: u8 = b.byte(i)
+        if ac < bc { return Ordering.Less }
+        if ac > bc { return Ordering.Greater }
+    }
+    if al < bl { Ordering.Less } else if al > bl { Ordering.Greater } else { Ordering.Equal }
+}

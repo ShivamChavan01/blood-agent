@@ -1,0 +1,211 @@
+/// The JSON-RPC lines written to an ACP agent's stdin.
+namespace acp
+
+priv fn text_of(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    text_of(move out)
+}
+
+priv fn request_line(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
+}
+
+priv fn notify_line(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}\n"
+}
+
+priv fn result_line(rpc: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"result\":$result}\n"
+}
+
+priv fn error_line(rpc: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"error\":{\"code\":$code,\"message\":${json_string(message)}}}\n"
+}
+
+priv fn refusal_line(rpc: str, message: str) -> str {
+    error_line(rpc, -32601, message)
+}
+
+priv fn initialize_line(id: u64, profile: Profile, file_reads: bool) -> str {
+    let caps = match profile {
+        .Antigravity => antigravity_client_caps(file_reads),
+        .Generic => {
+            let read = if file_reads { "true" } else { "false" }
+            "{\"fs\":{\"readTextFile\":$read,\"writeTextFile\":false},\"terminal\":false}"
+        },
+    }
+    request_line(id, "initialize", "{\"protocolVersion\":2,\"clientCapabilities\":$caps,\"clientInfo\":{\"name\":\"blood\",\"title\":\"Blood\",\"version\":\"0.0.1\"}}")
+}
+
+priv fn authenticate_line(id: u64, method_id: str) -> str {
+    request_line(id, "authenticate", "{\"methodId\":${json_string(method_id)}}")
+}
+
+priv fn new_session_line(id: u64, cwd: str) -> str {
+    request_line(id, "session/new", "{\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+}
+
+priv fn resume_session_line(id: u64, session_id: str, cwd: str) -> str {
+    request_line(id, "session/resume", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+}
+
+priv fn load_session_line(id: u64, session_id: str, cwd: str) -> str {
+    request_line(id, "session/load", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+}
+
+priv fn set_mode_line(id: u64, session_id: str, mode_id: str) -> str {
+    request_line(id, "session/set_mode", "{\"sessionId\":${json_string(session_id)},\"modeId\":${json_string(mode_id)}}")
+}
+
+priv fn set_config_line(id: u64, session_id: str, config_id: str, value: str) -> str {
+    request_line(id, "session/set_config_option", "{\"sessionId\":${json_string(session_id)},\"configId\":${json_string(config_id)},\"value\":${json_string(value)}}")
+}
+
+priv fn cancel_line(session_id: str) -> str {
+    notify_line("session/cancel", "{\"sessionId\":${json_string(session_id)}}")
+}
+
+priv const MAX_INLINE_MEDIA_BYTES: u64 = 30 * 1024 * 1024
+priv const MAX_AUDIO_BYTES: u64 = 20 * 1024 * 1024
+priv const MAX_TEXT_ATTACHMENT_BYTES: u64 = 1024 * 1024
+
+/// Builds an ACP `session/prompt` request matching `buildAntigravityPrompt`:
+/// text block first (with saved-path annotations for attachments), followed by `image`, `audio`,
+/// `resource_link` (PDF), or embedded `resource` (text files) depending on agent capabilities.
+priv fn prompt_line(
+    id: u64,
+    session_id: str,
+    prompt: str,
+    attachments: str,
+    attachments_dir: str,
+    can_image: bool,
+    can_audio: bool,
+    can_embedded: bool,
+) -> str needs { std.sys.Fs } {
+    let blocks = acp_prompt_blocks(prompt, attachments, attachments_dir, can_image, can_audio, can_embedded)
+    request_line(id, "session/prompt", "{\"sessionId\":${json_string(session_id)},\"prompt\":$blocks}")
+}
+
+priv fn acp_prompt_blocks(
+    prompt: str,
+    attachments: str,
+    attachments_dir: str,
+    can_image: bool,
+    can_audio: bool,
+    can_embedded: bool,
+) -> str needs { std.sys.Fs } {
+    if attachments.is_empty() || attachments == "[]" || attachments == "null" {
+        let out = std.bytes.Bytes.with_capacity(prompt.len() + 32)
+        out.push_str(r#"[{"type":"text","text":"#)
+        std.json.push_str(mut out, prompt)
+        out.push_str(r#"}]"#)
+        return text_of(move out)
+    }
+    let text = prompt.clone()
+    let media = std.bytes.Bytes.new()
+    let inline_media_bytes: u64 = 0
+    let cur = std.json.Cursor.new(attachments)
+    let is_arr = (try cur.kind()).ok() == .Some(.Array)
+    if is_arr {
+        loop {
+            let next = (try cur.next_elem()).ok() ?? .None
+            let .Some(item) = next else { break }
+            let att_type = (try item.str_or("type", "")).ok() ?? ""
+            let att_id = (try item.str_or("id", "")).ok() ?? ""
+            let name = (try item.str_or("name", "")).ok() ?? ""
+            let mime = attach.base_mime_type((try item.str_or("mimeType", "")).ok() ?? "")
+            let path_opt: Option<str> = if attachments_dir.is_empty() {
+                .None
+            } else {
+                attach.resolve_by_id(attachments_dir, att_id)
+            }
+            let context = match path_opt {
+                .Some(ref_path) => "[Attached $att_type \"$name\" is saved at: $ref_path]",
+                .None => "[Attached $att_type \"$name\" is unavailable: could not resolve a saved path for attachment '$att_id'.]",
+            }
+            if !text.is_empty() { text.push("\n\n") }
+            text.push(context)
+            let .Some(path) = path_opt else { continue }
+            if att_type == "image" && can_image && attach.is_supported_image_mime(mime) {
+                let raw_opt = (try std.sys.Fs.read_regular_bounded(path, attach.MAX_IMAGE_BYTES)).ok()
+                if raw_opt is .Some(raw) {
+                    let bytes = raw.view_of()
+                    if inline_media_bytes + bytes.len() <= MAX_INLINE_MEDIA_BYTES {
+                        inline_media_bytes += bytes.len()
+                        let media_type = attach.image_mime_from_bytes(bytes) ?? mime
+                        let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+                        media.push_str(r#",{"type":"image","data":"#)
+                        std.json.push_str(mut media, b64)
+                        media.push_str(r#","mimeType":"#)
+                        std.json.push_str(mut media, media_type)
+                        media.push_byte('}')
+                    }
+                }
+            } else if att_type == "file" && can_audio && mime.starts_with("audio/") {
+                let raw_opt = (try std.sys.Fs.read_regular_bounded(path, MAX_AUDIO_BYTES)).ok()
+                if raw_opt is .Some(raw) {
+                    let bytes = raw.view_of()
+                    if inline_media_bytes + bytes.len() <= MAX_INLINE_MEDIA_BYTES {
+                        inline_media_bytes += bytes.len()
+                        let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+                        media.push_str(r#",{"type":"audio","data":"#)
+                        std.json.push_str(mut media, b64)
+                        media.push_str(r#","mimeType":"#)
+                        std.json.push_str(mut media, mime)
+                        media.push_byte('}')
+                    }
+                }
+            } else if att_type == "file" && mime == "application/pdf" {
+                let st_opt = (try std.sys.Fs.stat(path)).ok()
+                if st_opt is .Some(st) {
+                    if st.kind is std.sys.FileKind.File && st.len <= attach.MAX_FILE_BYTES {
+                        media.push_str(r#",{"type":"resource_link","uri":"#)
+                        std.json.push_str(mut media, "file://$path")
+                        media.push_str(r#","name":"#)
+                        std.json.push_str(mut media, name)
+                        media.push_str(r#","mimeType":"application/pdf","size":"#)
+                        media.push_u64(st.len)
+                        media.push_byte('}')
+                    }
+                }
+            } else if att_type == "file" && can_embedded && is_text_attachment(mime, name) {
+                let raw_opt = (try std.sys.Fs.read_regular_bounded(path, MAX_TEXT_ATTACHMENT_BYTES)).ok()
+                if raw_opt is .Some(raw) {
+                    let text_opt = (try std.text.from_utf8_slice(raw.view_of())).ok()
+                    if text_opt is .Some(content) {
+                        if !has_nul_byte(content) {
+                            media.push_str(r#",{"type":"resource","resource":{"uri":"#)
+                            std.json.push_str(mut media, "file://$path")
+                            media.push_str(r#","mimeType":"#)
+                            std.json.push_str(mut media, if mime.is_empty() { "text/plain" } else { mime })
+                            media.push_str(r#","text":"#)
+                            std.json.push_str(mut media, content)
+                            media.push_str("}}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + media.len() + 32)
+    out.push_str(r#"[{"type":"text","text":"#)
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+    out.push_bytes(media.view_of())
+    out.push_byte(']')
+    text_of(move out)
+}
+
+priv fn is_text_attachment(mime: str, name: str) -> bool {
+    if mime.starts_with("text/") { return true }
+    if mime == "application/json" || mime == "application/xml" || mime == "application/yaml" || mime == "application/javascript" || mime == "application/typescript" {
+        return true
+    }
+    let ext = attach.file_ext_lower(name)
+    ext == ".txt" || ext == ".md" || ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".xml" || ext == ".csv" || ext == ".log" || ext == ".diff" || ext == ".patch"
+}

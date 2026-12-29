@@ -1,0 +1,153 @@
+/// The threads that serve one process. A reader starts it, and reads it until it is gone. A
+/// writer lives only as long as one line takes, so a process that stops reading blocks nobody.
+namespace agent
+
+/// What the manager is sent.
+priv enum Inbox {
+    Warm { spec: Spec },
+    Say { spec: Spec, prompt: str, attachments: str },
+    Answer { thread: str, request: str, allow: bool, message: str },
+    AllowForSession { thread: str, request: str },
+    Steer { thread: str, message: str, prompt: str, attachments: str },
+    Stop { thread: str },
+    Forget { thread: str },
+    Close,
+    From { id: u64, msg: Msg },
+}
+
+/// What a caller wants a thread's agent to be.
+pub struct Spec {
+    pub thread: str,
+    /// The folder Claude Code works in.
+    pub cwd: str,
+    /// Empty for Claude Code's own default.
+    pub model: str,
+    /// T3 Code's `runtimeMode`.
+    pub mode: str,
+    /// Effort level for Claude Code's `--effort`, empty for default.
+    pub effort: str,
+    /// The session to continue, optionally `@<uuid>` to cut it there.
+    pub resume: str,
+}
+
+priv linear struct Launch {
+    id: u64,
+    words: Vec<str>,
+    cwd: str,
+    tx: std.sync.Sink<Inbox>,
+}
+
+priv linear struct Letter {
+    id: u64,
+    pid: u32,
+    line: str,
+    tx: std.sync.Sink<Inbox>,
+}
+
+priv const LINE_LIMIT: u64 = 33554432
+priv const ERROR_TAIL: u64 = 4096
+/// How long a process that closed its output gets to exit.
+priv const EXIT_WAIT_NS: u64 = 2_000_000_000
+
+priv fn tell(tx: std.sync.Sink<Inbox>, id: u64, move msg: Msg) {
+    let _ = tx.send(.From { id, msg: move msg })
+}
+
+priv fn read_process(move launch: Launch) needs { std.sys.Process } {
+    let Launch { id, words, cwd, tx } = move launch
+    try {
+        run_process(id, words, cwd, tx)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            tell(tx, id, .Closed { message: "Couldn't run $path in $cwd: $kind" })
+        },
+    }
+    std.sync.Sink.release(move tx)
+}
+
+priv fn run_process(id: u64, words: Vec<str>, cwd: str, tx: std.sync.Sink<Inbox>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    std.sys.in_dir(mut cmd, cwd)
+    let options = std.sys.SpawnOptions.piped()
+    // Its own group, in our session: if we die while it sleeps, the kernel wakes and ends it.
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    tell(tx, id, .Spawned { pid: child.pid() })
+    let errors = std.bytes.Bytes.new()
+    let message = ""
+    try {
+        relay(id, mut child, mut errors, tx)?
+        while child.read_stderr_within(mut errors, EXIT_WAIT_NS)? > 0 { keep_tail(mut errors) }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // A child of the process can hold stderr open after it is gone.
+            if !(kind is .TimedOut) { message = "Reading from Claude Code failed: $kind" }
+        },
+    }
+    let status: Option<std.sys.Exit> = try { child.wait_within(EXIT_WAIT_NS)? } catch { std.sys.IoError { .. } => .None }
+    std.sys.IoChild.abort(move child)
+    if message.len() == 0 {
+        message = std.text.from_utf8_lossy(errors.view_of()).trim()
+        if message.len() == 0 {
+            message = match status {
+                .Some(.Code { code }) => "exit code $code",
+                .Some(.Signal { .. }) => "a signal ended it",
+                _ => "it closed its output",
+            }
+        }
+    }
+    tell(tx, id, .Closed { message })
+}
+
+priv fn relay(id: u64, mut child: std.sys.IoChild, mut errors: std.bytes.Bytes, tx: std.sync.Sink<Inbox>) fails { std.sys.IoError } {
+    let lines = LineBuffer.new(LINE_LIMIT)
+    let parser = Parser.new()
+    loop {
+        lines.compact()
+        if child.read_stdout_some(mut lines.bytes)? == 0 { return }
+        while lines.next_line() is .Some(span) {
+            let out: Vec<Msg> = []
+            // One broken line must not lose the rest of the reply.
+            let _ = parsed(mut parser, lines.line(span), mut out)
+            for msg in out { tell(tx, id, msg.clone()) }
+        }
+        // Reading output also collects stderr, which must not pile up.
+        while take_errors(mut child, mut errors)? { keep_tail(mut errors) }
+    }
+}
+
+/// Takes stderr that is already waiting. False when there is none.
+priv fn take_errors(mut child: std.sys.IoChild, mut errors: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    try {
+        child.read_stderr_within(mut errors, 0)? > 0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }
+            false
+        },
+    }
+}
+
+/// False for a line that isn't the JSON we expect.
+priv fn parsed(mut parser: Parser, line: [u8], mut out: Vec<Msg>) -> bool {
+    try {
+        parser.line(line, mut out)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn keep_tail(mut errors: std.bytes.Bytes) {
+    if errors.len() > ERROR_TAIL { errors.consume(errors.len() - ERROR_TAIL) }
+}
+
+/// Writes through `/proc`, because the reader thread owns the child and is busy reading it.
+priv fn write_line(move letter: Letter) needs { std.sys.Fs } {
+    let Letter { id, pid, line, tx } = move letter
+    // A process that died before reading is reported by its reader.
+    let _ = try_write("/proc/$pid/fd/0", line)
+    tell(tx, id, .Wrote)
+    std.sync.Sink.release(move tx)
+}

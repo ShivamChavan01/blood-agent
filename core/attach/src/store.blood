@@ -1,0 +1,777 @@
+/// Shareable attachment store: streaming upload writer, asset resolver, RPC handlers,
+/// pending-upload claiming, and stale-file sweeping.
+namespace attach
+
+priv struct StoreState {
+    data_dir: str,
+    attachments_dir: str,
+    signer: Signer,
+    last_sweep_ms: i64,
+    favicons: FaviconCache,
+}
+
+/// Shareable handle to the attachment and asset store.
+pub struct Store {
+    priv inner: std.sync.Shared<std.sync.Mutex<StoreState>>,
+}
+
+/// Reply returned by RPC helper methods (`ok: true` -> `Hub.succeed`, `ok: false` -> `Hub.fail`).
+pub struct RpcReply {
+    pub ok: bool,
+    pub body: str,
+}
+
+/// Error returned while streaming an upload to disk.
+pub struct UploadError {
+    pub status: u16,
+    pub detail: str,
+}
+
+/// Resolved file ready to stream over HTTP.
+pub struct ResolvedAsset {
+    pub path: str,
+    pub download: bool,
+    pub file_name: str,
+    pub mime_type: str,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+}
+
+/// Streaming writer for one upload. Never holds the upload body whole in memory.
+pub linear struct UploadWriter {
+    priv fd: std.os.Fd,
+    priv part_path: str,
+    priv final_path: str,
+    priv expected_bytes: u64,
+    priv written_bytes: u64,
+}
+
+/// Opens the attachment store under `data_dir` (creates `data_dir/attachments` and loads or creates
+/// the HMAC signing key at mode `0600`).
+pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let attachments_dir = std.path.join(data_dir, "attachments")
+    std.sys.Fs.make_dir_all(attachments_dir)?
+    let signer = Signer.load_or_create(data_dir)?
+    let st = StoreState {
+        data_dir: data_dir.clone(),
+        attachments_dir,
+        signer,
+        last_sweep_ms: 0i64,
+        favicons: FaviconCache.new(),
+    }
+    Store { inner: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn Store.share(s: Store) -> Store {
+    Store { inner: std.sync.Shared.share(s.inner) }
+}
+
+pub fn Store.release(move s: Store) {
+    let Store { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn Store.attachments_dir(s: Store) -> str {
+    std.sync.Shared.with_mutex(s.inner) { st => st.attachments_dir.clone() }
+}
+
+pub fn Store.signer(s: Store) -> Signer {
+    std.sync.Shared.with_mutex(s.inner) { st => st.signer }
+}
+
+/// Removes stale `pending-*` (> 24 h) and `*.part` (> 1 h) files from `attachments_dir`.
+pub fn sweep_dir(attachments_dir: str, now_ms: i64) -> u64 needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(attachments_dir)).ok() ?? return 0u64
+    let deleted: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let is_part = name.ends_with(".part")
+        if !is_part {
+            let trimmed = if name.ends_with(".txt") && name.len() > 4u64 {
+                let stem: view str = name[0..(name.len() - 4u64)]
+                let stem_owned = stem.to_owned()
+                if stem_owned.contains(".") { stem_owned } else { name.clone() }
+            } else {
+                name.clone()
+            }
+            let dot = (try trimmed.find(".")).ok() ?? continue
+            let id_view: view str = trimmed[0..dot]
+            if parse_thread_segment(id_view.to_owned()) != .Some(PENDING_THREAD_SEGMENT) {
+                continue
+            }
+        }
+        let path = resolve_relative_path(attachments_dir, name) ?? continue
+        let st = (try std.sys.Fs.lstat(path)).ok() ?? continue
+        if st.kind != .File { continue }
+        let mtime_ms = st.modified.ns / 1_000_000i64
+        let max_age = if is_part { PARTIAL_MAX_AGE_MS } else { PENDING_MAX_AGE_MS }
+        if now_ms - mtime_ms > max_age {
+            if (try std.sys.Fs.remove(path)).is_ok() {
+                deleted += 1u64
+            }
+        }
+    }
+    deleted
+}
+
+pub fn Store.sweep_stale(s: Store, now_ms: i64) -> u64 needs { std.sys.Fs } {
+    let dir = s.attachments_dir()
+    sweep_dir(dir, now_ms)
+}
+
+priv fn Store.maybe_sweep(s: Store, now_ms: i64) needs { std.sys.Fs } {
+    let dir_opt: Option<str> = std.sync.Shared.with_mutex(s.inner) { mut st =>
+        if st.last_sweep_ms == 0i64 || now_ms - st.last_sweep_ms >= SWEEP_INTERVAL_MS {
+            st.last_sweep_ms = now_ms
+            .Some(st.attachments_dir.clone())
+        } else {
+            .None
+        }
+    }
+    if dir_opt is .Some(dir) {
+        let _ = sweep_dir(dir, now_ms)
+    }
+}
+
+priv fn rpc_ok(move body: str) -> RpcReply {
+    RpcReply { ok: true, body }
+}
+
+priv fn rpc_err(tag: str, message: str) -> RpcReply {
+    let out = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    out.push_str(r#"{"_tag":"#)
+    std.json.push_str(mut out, tag)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, message)
+    // Some of the screen's error types require this field.
+    if tag == "AttachmentUploadSigningKeyError" {
+        out.push_str(r#","cause":"#)
+        std.json.push_str(mut out, message)
+    }
+    out.push_byte(125u8)
+    RpcReply { ok: false, body: std.bytes.Bytes.into_str_lossy(move out) }
+}
+
+priv fn percent_encode_segment(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Handles `attachments.createUploadUrl`.
+pub fn Store.create_upload_url(s: Store, payload: str, now_ms: i64, direct: bool) -> RpcReply needs { std.sys.Fs, std.sys.Random } {
+    s.maybe_sweep(now_ms)
+    let cur = std.json.Cursor.new(payload)
+    let ok_obj = (try cur.kind()).ok() ?? return rpc_err("InvalidAttachment", "Invalid JSON payload.")
+    if ok_obj != .Object { return rpc_err("InvalidAttachment", "Expected object payload.") }
+    let att_type = (try cur.str_or("type", "image")).ok() ?? "image"
+    let raw_name = ((try cur.str_or("name", "")).ok() ?? "").trim()
+    let mime = ((try cur.str_or("mimeType", "")).ok() ?? "").trim()
+    let size_bytes = (try cur.u64_or("sizeBytes", 0u64)).ok() ?? 0u64
+    if check_upload_limits(att_type, raw_name, mime, size_bytes, direct) is .Some(msg) {
+        return rpc_err("InvalidAttachment", msg)
+    }
+    let name = if att_type == "file" && is_svg_attachment(raw_name, mime) && !lower_ascii(raw_name).ends_with(".svg") {
+        "$raw_name.svg"
+    } else {
+        raw_name.clone()
+    }
+    let id_ext = if att_type == "file" { attachment_file_ext(name) } else { "" }
+    let attachment_id = (try create_pending_id(id_ext)).ok() ?? {
+        return rpc_err("AttachmentUploadSigningKeyError", "Failed to generate attachment id.")
+    }
+    let expires_at = now_ms + UPLOAD_URL_TTL_MS
+    let claims = UploadClaims {
+        att_type,
+        attachment_id: attachment_id.clone(),
+        name,
+        mime_type: mime,
+        size_bytes,
+        expires_at,
+    }
+    let token = s.signer().encode_token(encode_upload_claims(claims))
+    let rel = "$UPLOAD_ROUTE_PREFIX/$token"
+    let out = std.bytes.Bytes.with_capacity(256u64 + rel.len())
+    out.push_str(r#"{"attachmentId":"#)
+    std.json.push_str(mut out, attachment_id)
+    out.push_str(r#","relativeUrl":"#)
+    std.json.push_str(mut out, rel)
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(expires_at)
+    out.push_byte(125u8)
+    rpc_ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Handles `attachments.delete` (only removes `pending-*` uploads, matching T3 Code).
+pub fn Store.delete_pending(s: Store, payload: str) -> RpcReply needs { std.sys.Fs } {
+    let attachment_id = ((try std.json.Cursor.new(payload).opt_str("attachmentId")).ok() ?? .None) ?? ""
+    if parse_thread_segment(attachment_id) != .Some(PENDING_THREAD_SEGMENT) {
+        return rpc_ok("null")
+    }
+    s.delete_sent([attachment_id])
+    rpc_ok("null")
+}
+
+/// Removes the files of attachments that no chat has any more.
+pub fn Store.delete_sent(s: Store, ids: Vec<str>) needs { std.sys.Fs } {
+    let dir = s.attachments_dir()
+    for id in ids {
+        if resolve_by_id(dir, id) is .Some(path) {
+            for file in attachment_storage_paths(path) { let _ = try std.sys.Fs.remove(file) }
+        }
+    }
+}
+
+/// Parses a `data:<mime>;base64,<data>` URL, returning `(lowercase_mime, base64_payload)`.
+priv fn parse_data_url(data_url: str) -> Option<(str, str)> {
+    let trimmed = data_url.trim()
+    if trimmed.len() > MAX_IMAGE_DATA_URL_CHARS || trimmed.len() < 12u64 { return .None }
+    let head5: view str = trimmed[0..5]
+    if !head5.eq_ignore_ascii_case("data:") { return .None }
+    let comma = (try trimmed.find(",")).ok() ?? return .None
+    let meta_view: view str = trimmed[5..comma]
+    let meta = meta_view.to_owned()
+    let parts = meta.split(";")
+    if parts.len() < 2u64 { return .None }
+    let last = lower_ascii(parts[parts.len() - 1u64].trim())
+    if last != "base64" { return .None }
+    let mime = lower_ascii(parts[0].trim())
+    if mime.is_empty() || mime.contains("=") { return .None }
+    let b64: view str = trimmed[(comma + 1u64)..]
+    .Some((mime, b64.to_owned()))
+}
+
+priv fn decode_b64_ignoring_ws(raw: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = raw
+    let clean = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 { continue }
+        clean.push_byte(b)
+    }
+    let view_b = clean.view_of()
+    if view_b.len() == 0u64 || (view_b.len() & 3u64) != 0u64 { return .None }
+    (try std.enc.base64_decode_vec(view_b, std.enc.Base64.Standard)).ok()
+}
+
+/// Handles `assets.persistChatAttachments`.
+pub fn Store.persist_chat_attachments(s: Store, payload: str) -> RpcReply needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(payload)
+    let thread_id = (try cur.str_or("threadId", "")).ok() ?? ""
+    let message_id = (try cur.str_or("messageId", "")).ok() ?? ""
+    if thread_id.is_empty() || message_id.is_empty() {
+        return rpc_err("PersistChatAttachmentsError", "threadId and messageId are required.")
+    }
+    let list_cur = (try cur.field("attachments")).ok() ?? {
+        return rpc_err("PersistChatAttachmentsError", "attachments array is required.")
+    }
+    let dir = s.attachments_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let total_image_bytes: u64 = 0u64
+    let count: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(r#"{"attachments":["#)
+    loop {
+        let next = (try list_cur.next_elem()).ok() ?? .None
+        let .Some(item) = next else { break }
+        if count >= MAX_ATTACHMENTS {
+            return rpc_err("PersistChatAttachmentsError", "You can attach up to 100 files per message or question response.")
+        }
+        let att_type = (try item.str_or("type", "")).ok() ?? ""
+        let name = ((try item.str_or("name", "")).ok() ?? "").trim()
+        let mime = ((try item.str_or("mimeType", "")).ok() ?? "").trim()
+        let size_bytes = (try item.u64_or("sizeBytes", 0u64)).ok() ?? 0u64
+        let data_url = (try item.str_or("dataUrl", "")).ok() ?? ""
+        if att_type != "image" {
+            return rpc_err("PersistChatAttachmentsError", "Only image attachments can be persisted inline.")
+        }
+        if name.is_empty() || name.len() > MAX_NAME_CHARS || size_bytes > MAX_IMAGE_BYTES {
+            return rpc_err("PersistChatAttachmentsError", "Attachment $name exceeds limits.")
+        }
+        let (parsed_mime, b64) = parse_data_url(data_url) ?? {
+            return rpc_err("PersistChatAttachmentsError", "Attachment $name has an invalid image payload.")
+        }
+        if parsed_mime != base_mime_type(mime) {
+            return rpc_err("PersistChatAttachmentsError", "Attachment $name has an invalid image payload.")
+        }
+        let decoded = decode_b64_ignoring_ws(b64) ?? {
+            return rpc_err("PersistChatAttachmentsError", "Attachment $name is not valid base64.")
+        }
+        if decoded.len() != size_bytes {
+            return rpc_err("PersistChatAttachmentsError", "Attachment $name size does not match its payload.")
+        }
+        total_image_bytes += size_bytes
+        if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
+            return rpc_err("PersistChatAttachmentsError", "Images can total up to 80 MiB per message or question response.")
+        }
+        let id = create_deterministic_id(thread_id, message_id, count, decoded.view_of()) ?? {
+            return rpc_err("PersistChatAttachmentsError", "Could not allocate an attachment identifier.")
+        }
+        let rel = attachment_relative_path("image", id, name, mime) ?? {
+            return rpc_err("PersistChatAttachmentsError", "Could not resolve attachment path.")
+        }
+        let path = resolve_relative_path(dir, rel) ?? {
+            return rpc_err("PersistChatAttachmentsError", "Could not resolve attachment path.")
+        }
+        if (try std.sys.Fs.write_atomic(path, decoded.view_of())).is_err() {
+            return rpc_err("PersistChatAttachmentsError", "Could not persist attachment $name.")
+        }
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str(r#"{"type":"image","id":"#)
+        std.json.push_str(mut out, id)
+        out.push_str(r#","name":"#)
+        std.json.push_str(mut out, name)
+        out.push_str(r#","mimeType":"#)
+        std.json.push_str(mut out, mime)
+        out.push_str(r#","sizeBytes":"#)
+        out.push_u64(size_bytes)
+        // Where it came from, such as a long text that was pasted. The screen shows those differently.
+        let source: Option<[u8]> = try { .Some(item.field("source")?.raw()?) } catch { _ => .None }
+        if source is .Some(raw) {
+            out.push_str(r#","source":"#)
+            out.push_bytes(raw)
+        }
+        out.push_byte(125u8)
+        count += 1u64
+    }
+    out.push_str("]}")
+    rpc_ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Handles `assets.createUrl` for `attachment` and `project-favicon` resources.
+/// Returns `None` for other resource kinds so the caller can handle or reject them.
+pub fn Store.create_asset_url(s: Store, payload: str, now_ms: i64) -> Option<RpcReply> needs { std.sys.Fs } {
+    let res = (try std.json.Cursor.new(payload).field("resource")).ok() ?? return .None
+    let tag = (try res.str_or("_tag", "")).ok() ?? ""
+    if tag == "attachment" {
+        return .Some(s.create_attachment_url(res, now_ms))
+    }
+    if tag == "project-favicon" {
+        return .Some(s.create_favicon_url(res, now_ms))
+    }
+    .None
+}
+
+priv fn Store.create_attachment_url(s: Store, res: std.json.Cursor, now_ms: i64) -> RpcReply needs { std.sys.Fs } {
+    let attachment_id = (try res.str_or("attachmentId", "")).ok() ?? ""
+    let dir = s.attachments_dir()
+    let path = resolve_by_id(dir, attachment_id) ?? {
+        let raw = std.text.from_utf8_lossy((try res.raw()).ok() ?? b"{}")
+        return RpcReply { ok: false, body: "{\"_tag\":\"AssetAttachmentNotFoundError\",\"resource\":$raw}" }
+    }
+    let ext = parse_attachment_ext(attachment_id) ?? ""
+    let is_generic = !ext.is_empty()
+    let disp = (try res.str_or("disposition", "")).ok() ?? ""
+    let req_mime = (try res.str_or("mimeType", "")).ok() ?? ""
+    let base_req_mime = base_mime_type(req_mime)
+    let is_video = base_req_mime.starts_with("video/")
+    let inline_preview_mime = if disp == "inline" && is_generic {
+        match ext {
+            "svg" => "image/svg+xml",
+            "pdf" => "application/pdf",
+            "html" | "htm" => "text/html",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            _ => "",
+        }
+    } else {
+        ""
+    }
+    let download = is_generic && !is_video && inline_preview_mime.is_empty()
+    let mime_type = if !inline_preview_mime.is_empty() {
+        inline_preview_mime
+    } else if is_video {
+        base_req_mime
+    } else if download {
+        req_mime
+    } else {
+        ""
+    }
+    let file_name_in = (try res.str_or("fileName", "")).ok() ?? ""
+    let file_name = if !file_name_in.is_empty() { file_name_in } else { std.path.file_name(path) ?? "file" }
+    let expires_at = if mime_type == "text/html" {
+        let raw_exp = now_ms + ASSET_URL_TTL_MS
+        ((raw_exp + HTML_TOKEN_BUCKET_MS - 1i64) / HTML_TOKEN_BUCKET_MS) * HTML_TOKEN_BUCKET_MS
+    } else {
+        now_ms + ASSET_URL_TTL_MS
+    }
+    let claims_json = encode_attachment_asset_claims(attachment_id, download, file_name, mime_type, expires_at)
+    let token = s.signer().encode_token(claims_json)
+    let encoded_name = percent_encode_segment(file_name)
+    let dims: Option<(u32, u32)> = if !is_generic { read_image_dimensions(path) } else { .None }
+    let out = std.bytes.Bytes.with_capacity(256u64 + token.len() + encoded_name.len())
+    out.push_str(r#"{"relativeUrl":"#)
+    std.json.push_str(mut out, "$ASSET_ROUTE_PREFIX/$token/$encoded_name")
+    out.push_str(r#","expiresAt":"#)
+    out.push_i64(expires_at)
+    if dims is .Some((w, h)) {
+        out.push_str(r#","imageDimensions":{"width":"#)
+        out.push_u64(w.to_u64())
+        out.push_str(r#","height":"#)
+        out.push_u64(h.to_u64())
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    rpc_ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn Store.create_favicon_url(s: Store, res: std.json.Cursor, now_ms: i64) -> RpcReply needs { std.sys.Fs } {
+    let cwd = (try res.str_or("cwd", "")).ok() ?? ""
+    let override_path = ((try res.opt_str("path")).ok() ?? .None) ?? ""
+    let expires_at = ((now_ms / FAVICON_TOKEN_BUCKET_MS) + 2i64) * FAVICON_TOKEN_BUCKET_MS
+    let found = std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.favicons.resolve(cwd, override_path, now_ms)
+    }
+    match found {
+        .Some((canonical_path, is_ext)) => {
+            let root_real = (try std.sys.Fs.resolve(cwd)).ok() ?? cwd.clone()
+            let root_clean = strip_trailing_slash(root_real)
+            let claims_json = if is_ext {
+                encode_favicon_external_claims(canonical_path, expires_at)
+            } else {
+                let prefix = if root_clean == "/" { "/" } else { "$root_clean/" }
+                let rel = if canonical_path.starts_with(prefix) {
+                    let v: view str = canonical_path[prefix.len()..]
+                    v.to_owned()
+                } else {
+                    canonical_path.clone()
+                }
+                encode_favicon_asset_claims(root_clean, .Some(rel), expires_at)
+            }
+            let file_name = favicon_versioned_name(canonical_path)
+            let token = s.signer().encode_token(claims_json)
+            let encoded_name = percent_encode_segment(file_name)
+            let out = std.bytes.Bytes.with_capacity(256u64 + token.len() + encoded_name.len())
+            out.push_str(r#"{"relativeUrl":"#)
+            std.json.push_str(mut out, "$ASSET_ROUTE_PREFIX/$token/$encoded_name")
+            out.push_str(r#","expiresAt":"#)
+            out.push_i64(expires_at)
+            out.push_byte(125u8)
+            rpc_ok(std.bytes.Bytes.into_str_lossy(move out))
+        },
+        .None => {
+            let root_real = (try std.sys.Fs.resolve(cwd)).ok() ?? cwd.clone()
+            let token = s.signer().encode_token(encode_favicon_asset_claims(root_real, .None, expires_at))
+            let out = std.bytes.Bytes.with_capacity(256u64 + token.len())
+            out.push_str(r#"{"relativeUrl":"#)
+            std.json.push_str(mut out, "$ASSET_ROUTE_PREFIX/$token/$FAVICON_FALLBACK_MARKER")
+            out.push_str(r#","expiresAt":"#)
+            out.push_i64(expires_at)
+            out.push_byte(125u8)
+            rpc_ok(std.bytes.Bytes.into_str_lossy(move out))
+        },
+    }
+}
+
+/// Validates an upload token signature (constant-time), expiry, and claims.
+pub fn Store.validate_upload_token(s: Store, token: str, now_ms: i64) -> Option<UploadClaims> {
+    let json = s.signer().decode_token(token) ?? return .None
+    let claims = decode_upload_claims(json) ?? return .None
+    if claims.expires_at <= now_ms { return .None }
+    .Some(claims)
+}
+
+/// Starts a streaming upload to a private `.part` file in `attachments_dir`.
+pub fn Store.begin_upload(s: Store, claims: UploadClaims) -> Result<UploadWriter, UploadError> needs { std.sys.Fs, std.sys.Random } {
+    let dir = s.attachments_dir()
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        return .Err(UploadError { status: 500u16, detail: "Failed to prepare attachments directory." })
+    }
+    let ext = if claims.att_type == "file" {
+        attachment_file_ext(claims.name)
+    } else {
+        infer_image_ext(claims.mime_type, claims.name)
+    }
+    let rel = "${claims.attachment_id}$ext"
+    let final_path = resolve_relative_path(dir, rel) ?? {
+        return .Err(UploadError { status: 400u16, detail: "Invalid attachment path." })
+    }
+    let part_uuid = (try std.Uuid.v4()).ok() ?? {
+        return .Err(UploadError { status: 500u16, detail: "Failed to allocate temp upload id." })
+    }
+    let part_path = resolve_relative_path(dir, "$rel.${part_uuid.text()}.part") ?? {
+        return .Err(UploadError { status: 500u16, detail: "Failed to resolve temp upload path." })
+    }
+    let part_os = std.path.OsPath.from_str(part_path)
+    let fd = match (try std.sys.Fs.open_mode_os(part_os, std.sys.OpenHow.CreateNew, 0o600u32)) {
+        .Ok(f) => f,
+        .Err(_) => return .Err(UploadError { status: 500u16, detail: "Failed to open upload temp file." }),
+    }
+    .Ok(UploadWriter {
+        fd,
+        part_path,
+        final_path,
+        expected_bytes: claims.size_bytes,
+        written_bytes: 0u64,
+    })
+}
+
+/// Writes one chunk of an upload straight to disk, rejecting bodies past `expected_bytes`.
+pub fn UploadWriter.write_chunk(mut w: UploadWriter, data: [u8]) -> Result<(), UploadError> needs { std.sys.Fs } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if data.len() > w.expected_bytes || w.written_bytes > w.expected_bytes - data.len() {
+        return .Err(UploadError { status: 400u16, detail: "Body exceeded declared upload size." })
+    }
+    match (try std.sys.Fs.write_all(w.fd, data)) {
+        .Ok(()) => {
+            w.written_bytes += data.len()
+            .Ok(())
+        },
+        .Err(_) => .Err(UploadError { status: 500u16, detail: "Failed to write upload chunk." }),
+    }
+}
+
+priv fn stream_sha256_hex(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let pos: u64 = 0u64
+    loop {
+        buf.clear()
+        let n = (try std.sys.Fs.read_at(fd, pos, 65_536u64, mut buf)).ok() ?? return .None
+        if n == 0u64 { break }
+        hasher.update(buf.view_of())
+        pos += n
+    }
+    .Some(hasher.finish())
+}
+
+/// Finishes the upload: verifies exact length, fsyncs, closes, and publishes atomically.
+/// Retrying with identical bytes succeeds; conflicting bytes at the same ID return `409`.
+pub fn UploadWriter.finish(move w: UploadWriter) -> Result<(), UploadError> needs { std.sys.Fs } {
+    let UploadWriter { fd, part_path, final_path, expected_bytes, written_bytes } = move w
+    if written_bytes != expected_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(part_path)
+        return .Err(UploadError {
+            status: 400u16,
+            detail: "Body was $written_bytes bytes, expected $expected_bytes.",
+        })
+    }
+    let sync_ok = (try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !sync_ok {
+        let _ = try std.sys.Fs.remove(part_path)
+        return .Err(UploadError { status: 500u16, detail: "Failed to sync upload." })
+    }
+    if is_regular_file_nofollow(final_path) {
+        let st = (try std.sys.Fs.lstat(final_path)).ok()
+        let same_size = match st {
+            .Some(info) => info.len == expected_bytes,
+            .None => false,
+        }
+        if same_size {
+            let h1 = stream_sha256_hex(part_path)
+            let h2 = stream_sha256_hex(final_path)
+            let _ = try std.sys.Fs.remove(part_path)
+            match (h1, h2) {
+                (.Some(a), .Some(b)) => {
+                    if std.crypto.ct_eq(a, b) { return .Ok(()) }
+                    return .Err(UploadError { status: 409u16, detail: "Attachment already uploaded." })
+                },
+                _ => return .Err(UploadError { status: 409u16, detail: "Attachment already uploaded." }),
+            }
+        }
+        let _ = try std.sys.Fs.remove(part_path)
+        return .Err(UploadError { status: 409u16, detail: "Attachment already uploaded." })
+    }
+    if (try std.sys.Fs.rename(part_path, final_path)).is_err() {
+        let _ = try std.sys.Fs.remove(part_path)
+        return .Err(UploadError { status: 500u16, detail: "Failed to publish upload." })
+    }
+    .Ok(())
+}
+
+/// Aborts a streaming upload and deletes its temporary `.part` file.
+pub fn UploadWriter.abort(move w: UploadWriter) needs { std.sys.Fs } {
+    let UploadWriter { fd, part_path, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(part_path)
+}
+
+/// Verifies an asset URL token in constant time and resolves the target regular file.
+pub fn Store.resolve_asset(s: Store, token: str, now_ms: i64) -> Option<ResolvedAsset> needs { std.sys.Fs } {
+    let json = s.signer().decode_token(token) ?? return .None
+    let claims = decode_asset_claims(json) ?? return .None
+    if claims.expires_at <= now_ms { return .None }
+    match claims.kind {
+        "attachment" => {
+            let dir = s.attachments_dir()
+            let path = resolve_by_id(dir, claims.attachment_id) ?? return .None
+            let st = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+            if st.kind != .File { return .None }
+            .Some(ResolvedAsset {
+                path,
+                download: claims.download,
+                file_name: claims.file_name,
+                mime_type: claims.mime_type,
+                size_bytes: st.len,
+                modified_ms: st.modified.ns / 1_000_000i64,
+            })
+        },
+        "project-favicon" => {
+            let path = resolve_canonical_in_root(claims.workspace_root, claims.relative_path) ?? return .None
+            if !is_project_favicon_path(path) { return .None }
+            let st = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+            if st.kind != .File { return .None }
+            .Some(ResolvedAsset {
+                path,
+                download: false,
+                file_name: std.path.file_name(path) ?? "favicon",
+                mime_type: "",
+                size_bytes: st.len,
+                modified_ms: st.modified.ns / 1_000_000i64,
+            })
+        },
+        "project-favicon-external" => {
+            let real = (try std.sys.Fs.resolve(claims.file_path)).ok() ?? return .None
+            if real != claims.file_path || !is_project_favicon_path(real) { return .None }
+            let st = (try std.sys.Fs.lstat(real)).ok() ?? return .None
+            if st.kind != .File { return .None }
+            .Some(ResolvedAsset {
+                path: real,
+                download: false,
+                file_name: std.path.file_name(claims.file_path) ?? "favicon",
+                mime_type: "",
+                size_bytes: st.len,
+                modified_ms: st.modified.ns / 1_000_000i64,
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// Gives any `pending-*` attachments in `attachments_json` thread-scoped IDs (preserving the
+/// pending source as T3 `AttachmentClaims.ts` does) and returns the updated JSON array.
+pub fn Store.claim_pending_attachments(
+    s: Store,
+    thread_id: str,
+    attachments_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    if attachments_json.is_empty() || attachments_json == "[]" || attachments_json == "null" {
+        return .Ok("[]")
+    }
+    let dir = s.attachments_dir()
+    let cur = std.json.Cursor.new(attachments_json)
+    let is_arr = (try cur.kind()).ok() ?? return .Err("Invalid attachments JSON.")
+    if is_arr != .Array { return .Err("Attachments must be a JSON array.") }
+    let seen: Set<str> = Set.new()
+    let copied: Vec<str> = []
+    let count: u64 = 0u64
+    let image_bytes: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(attachments_json.len() + 64u64)
+    out.push_byte(91u8)
+    loop {
+        let next = (try cur.next_elem()).ok() ?? .None
+        let .Some(item) = next else { break }
+        if count >= MAX_ATTACHMENTS {
+            remove_all(copied)
+            return .Err("You can attach up to 100 files per message or question response.")
+        }
+        let att_type = (try item.str_or("type", "")).ok() ?? ""
+        let id = (try item.str_or("id", "")).ok() ?? ""
+        let name = (try item.str_or("name", "")).ok() ?? ""
+        let mime = (try item.str_or("mimeType", "")).ok() ?? ""
+        let size_bytes = (try item.u64_or("sizeBytes", 0u64)).ok() ?? 0u64
+        if !is_safe_chat_attachment_id(id) {
+            remove_all(copied)
+            return .Err("Invalid attachment id.")
+        }
+        if seen.contains(id) {
+            remove_all(copied)
+            return .Err("Duplicate attachment ids are not allowed.")
+        }
+        let _ = seen.insert(id.clone())
+        if att_type == "image" || is_supported_image_mime(mime) {
+            image_bytes += size_bytes
+            if image_bytes > MAX_TOTAL_IMAGE_BYTES {
+                remove_all(copied)
+                return .Err("Images can total up to 80 MiB per message or question response.")
+            }
+        }
+        if count > 0u64 { out.push_byte(44u8) }
+        if parse_thread_segment(id) != .Some(PENDING_THREAD_SEGMENT) {
+            let raw = (try item.raw()).ok() ?? b"{}"
+            out.push_bytes(raw)
+            count += 1u64
+            continue
+        }
+        let current_path = resolve_by_id(dir, id) ?? {
+            remove_all(copied)
+            return .Err("Attachment '$name' cannot be sent: attachment not found (removed or expired).")
+        }
+        let st = (try std.sys.Fs.lstat(current_path)).ok() ?? {
+            remove_all(copied)
+            return .Err("Attachment '$name' cannot be sent: attachment not found.")
+        }
+        if st.len != size_bytes {
+            remove_all(copied)
+            return .Err("Attachment '$name' cannot be sent: stored size does not match.")
+        }
+        let id_ext = parse_attachment_ext(id) ?? ""
+        let final_id = match (try create_attachment_id(thread_id, id_ext)) {
+            .Ok(.Some(fid)) => fid,
+            _ => {
+                remove_all(copied)
+                return .Err("Failed to create attachment id.")
+            },
+        }
+        let final_name = if att_type == "file" && is_svg_attachment(name, mime) && !lower_ascii(name).ends_with(".svg") {
+            "$name.svg"
+        } else {
+            name.clone()
+        }
+        let final_mime = lower_ascii(mime)
+        let final_rel = attachment_relative_path(att_type, final_id, final_name, final_mime) ?? {
+            remove_all(copied)
+            return .Err("Attachment '$name' cannot be sent: invalid type.")
+        }
+        let final_path = resolve_relative_path(dir, final_rel) ?? {
+            remove_all(copied)
+            return .Err("Failed to resolve attachment path.")
+        }
+        // Uploads never change once written, so a second name is enough and takes no time.
+        let linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(current_path), std.path.OsPath.from_str(final_path))).is_ok()
+        if !linked && (try std.sys.Fs.copy_file(current_path, final_path)).is_err() {
+            remove_all(copied)
+            return .Err("Failed to claim attachment '$name' for this thread.")
+        }
+        copied.push(final_path)
+        out.push_str(r#"{"type":"#)
+        std.json.push_str(mut out, att_type)
+        out.push_str(r#","id":"#)
+        std.json.push_str(mut out, final_id)
+        out.push_str(r#","name":"#)
+        std.json.push_str(mut out, final_name)
+        out.push_str(r#","mimeType":"#)
+        std.json.push_str(mut out, final_mime)
+        out.push_str(r#","sizeBytes":"#)
+        out.push_u64(size_bytes)
+        out.push_byte(125u8)
+        count += 1u64
+    }
+    out.push_byte(93u8)
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn remove_all(paths: Vec<str>) needs { std.sys.Fs } {
+    for i in 0u64..paths.len() {
+        let _ = try std.sys.Fs.remove(paths[i])
+    }
+}

@@ -1,0 +1,134 @@
+/// Record a change: stage it for the database and describe it to the thread's subscribers.
+namespace chat
+
+/// The ids an event carries besides its payload. Empty ones are left out.
+struct Origin {
+    thread: str,
+    run: str,
+    node: str,
+}
+
+fn origin(thread: str, run: str, node: str) -> Origin {
+    Origin { thread: thread.clone(), run: run.clone(), node: node.clone() }
+}
+
+fn emit(mut chat: Chat, from: Origin, type_name: str, now: i64, payload: str) {
+    let sequence = next_seq(mut chat)
+    let head = "{\"kind\":\"event\",\"sequence\":${sequence},\"event\":{\"id\":\"event:${chat.boot}-${sequence}\",\"threadId\":${quote(from.thread)}"
+    let json = head.clone()
+    if from.run.len() != 0 {
+        json.push(",\"runId\":")
+        json.push(quote(from.run))
+    }
+    if from.node.len() != 0 {
+        json.push(",\"nodeId\":")
+        json.push(quote(from.node))
+    }
+    let driver = chat.drivers.lookup(from.thread) ?? "claudeAgent"
+    json.push(",\"driver\":${quote(driver)},\"providerInstanceId\":${quote(driver)},\"occurredAt\":\"${iso(now)}\",\"type\":\"${type_name}\",\"payload\":")
+    json.push(payload)
+    json.push("}}")
+    chat.changes.push(Change { thread_id: from.thread.clone(), thread: move json, shell: "" })
+}
+
+fn stage(mut chat: Chat, thread: str, kind: str, id: str, json: str) {
+    let key = "${thread}\n${kind}\n${id}"
+    let ord = match chat.staged.lookup(key) {
+        .Some(old) => old.ord,
+        .None => next_seq(mut chat),
+    }
+    chat.staged.insert(move key, Staged { thread: thread.clone(), kind: kind.clone(), id: id.clone(), ord, json: json.clone() })
+}
+
+priv fn record(mut chat: Chat, from: Origin, kind: str, id: str, type_name: str, now: i64, json: str) {
+    stage(mut chat, from.thread, kind, id, json)
+    emit(mut chat, from, type_name, now, json)
+}
+
+fn put_run(mut chat: Chat, run: Run, type_name: str, now: i64) {
+    record(mut chat, origin(run.thread_id, run.id, run.root_node_id), "run", run.id, type_name, now, std.json.encode(run))
+}
+
+fn put_attempt(mut chat: Chat, thread: str, attempt: Attempt, type_name: str, now: i64) {
+    record(mut chat, origin(thread, attempt.run_id, attempt.root_node_id), "attempt", attempt.id, type_name, now, std.json.encode(attempt))
+}
+
+fn put_node(mut chat: Chat, node: Node, now: i64) {
+    record(mut chat, origin(node.thread_id, node.run_id ?? "", node.id), "node", node.id, "node.updated", now, std.json.encode(node))
+}
+
+fn put_session(mut chat: Chat, thread: str, session: Session, type_name: str, now: i64) {
+    record(mut chat, origin(thread, "", ""), "session", session.id, type_name, now, std.json.encode(session))
+}
+
+fn put_provider_thread(mut chat: Chat, provider: ProviderThread, now: i64) {
+    record(mut chat, origin(provider.app_thread_id, "", ""), "providerThread", provider.id, "provider-thread.updated", now, std.json.encode(provider))
+}
+
+fn put_turn(mut chat: Chat, thread: str, run: str, turn: ProviderTurn, now: i64) {
+    record(mut chat, origin(thread, run, turn.node_id), "providerTurn", turn.id, "provider-turn.updated", now, std.json.encode(turn))
+}
+
+fn put_request(mut chat: Chat, thread: str, run: str, request: RuntimeRequest, now: i64) {
+    record(mut chat, origin(thread, run, request.node_id), "request", request.id, "runtime-request.updated", now, std.json.encode(request))
+}
+
+fn put_message(mut chat: Chat, message: Message, now: i64) {
+    for att in attachment_ids_of(message.attachments) {
+        chat.attachment_refs.push((message.thread_id.clone(), att.clone()))
+    }
+    if !message.streaming && message.text.trim().len() != 0 && (message.role == "assistant" || (message.role == "user" && message.created_by == "user")) {
+        chat.search_msgs.push(SearchMsgUpdate {
+            thread: message.thread_id.clone(),
+            message_id: message.id.clone(),
+            source: message.role.clone(),
+            created_at: message.created_at.clone(),
+            body: message.text.clone(),
+        })
+    }
+    record(mut chat, origin(message.thread_id, message.run_id ?? "", message.node_id ?? ""), "message", message.id, "message.updated", now, std.json.encode(message))
+}
+
+/// A tool's output and edited text can be large, and the screen asks for them only when a card
+/// is opened. They are set aside; everyone else gets the item without them, as T3 Code sends it.
+fn put_item(mut chat: Chat, item: Item, now: i64) {
+    let json = std.json.encode(item)
+    if item.output.is_some() || item.old_str.is_some() || item.new_str.is_some() {
+        let short = item.clone()
+        short.output = .None
+        short.old_str = .None
+        short.new_str = .None
+        if item.output is .Some(output) {
+            if output.trim().len() != 0 { short.output_omitted = .Some(true) }
+        }
+        chat.outputs.push((item.thread_id.clone(), item.id.clone(), move json))
+        json = std.json.encode(short)
+    }
+    record(mut chat, origin(item.thread_id, item.run_id ?? "", item.node_id ?? ""), "item", item.id, "turn-item.updated", now, json)
+}
+
+fn put_scope(mut chat: Chat, scope: Scope, now: i64) {
+    record(mut chat, origin(scope.thread_id, scope.run_id ?? "", scope.node_id), "scope", scope.id, "checkpoint-scope.created", now, std.json.encode(scope))
+}
+
+fn put_checkpoint(mut chat: Chat, checkpoint: Checkpoint, now: i64) {
+    record(mut chat, origin(checkpoint.thread_id, checkpoint.run_id ?? "", checkpoint.node_id), "checkpoint", checkpoint.id, "checkpoint.captured", now, std.json.encode(checkpoint))
+}
+
+/// A change to the thread itself, whose event carries the whole thread.
+fn put_thread(mut chat: Chat, row: Row, type_name: str, now: i64) {
+    let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    let _ = chat.shell_dirty.insert(row.thread.id.clone())
+    if type_name == "thread.created" || type_name == "thread.metadata-updated" {
+        let _ = chat.dirty_titles.insert(row.thread.id.clone())
+    }
+    chat.drivers.insert(row.thread.id.clone(), row.thread.provider_instance_id.clone())
+    emit(mut chat, origin(row.thread.id, "", ""), type_name, now, std.json.encode(row.thread))
+}
+
+/// The row changed in a way the sidebar shows.
+fn touch(mut chat: Chat, mut row: Row, now: i64) {
+    row.thread.updated_at = iso(now)
+    let _ = chat.dirty_rows.insert(row.thread.id.clone())
+    let _ = chat.shell_dirty.insert(row.thread.id.clone())
+}

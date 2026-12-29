@@ -1,0 +1,1132 @@
+/// One-time pairing links, session cookie auth, SHA-256 persistence (mode 0600),
+/// constant-time comparison, live `subscribeAuthAccess` notifications, and loopback
+/// Origin/Host validation.
+namespace link
+
+priv const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60
+priv const PAIRING_TTL_SECS: i64 = 5 * 60
+priv const STARTUP_TOKEN_TTL_SECS: i64 = 24 * 60 * 60
+priv const SESSIONS_FILE: str = "sessions.txt"
+priv const SESSIONS_TMP_FILE: str = "sessions.txt.tmp"
+priv const PAIRING_LINKS_FILE: str = "pairing_links.txt"
+priv const PAIRING_LINKS_TMP_FILE: str = "pairing_links.txt.tmp"
+
+/// Exact alphabet (length 32) and code length matching T3 Code's `packages/contracts/src/auth.ts`.
+priv const PAIRING_CODE_ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+priv const PAIRING_CODE_LENGTH: u64 = 12u64
+
+/// Stored session record (never holds the raw session token, only its SHA-256 hex digest).
+priv struct StoredSession {
+    priv token_sha256_hex: str,
+    priv session_id: str,
+    priv subject: str,
+    priv label: str,
+    priv device_type: str,
+    priv issued_unix_s: i64,
+    priv expires_unix_s: i64,
+    priv last_connected_unix_s: i64,
+    /// What it may do.
+    priv grants: str,
+    priv os: str,
+    priv browser: str,
+}
+
+/// Stored pairing link record (never holds the raw pairing token, only its SHA-256 hex digest).
+priv struct StoredPairingLink {
+    priv id: str,
+    priv token_sha256_hex: str,
+    priv subject: str,
+    priv label: str,
+    priv created_unix_s: i64,
+    priv expires_unix_s: i64,
+    /// What a browser that uses it may do.
+    priv grants: str,
+}
+
+/// Live `subscribeAuthAccess` stream subscriber tracked directly inside `core/link`.
+priv struct AccessSub {
+    priv conn: u64,
+    priv request_id: u64,
+    priv session_id: str,
+    priv revision: u64,
+}
+
+/// Pending outbound notification to deliver after releasing `AuthState`'s mutex.
+priv struct AccessDelivery {
+    priv conn: u64,
+    priv request_id: u64,
+    priv event_json: str,
+}
+
+/// Mutable auth state shared across HTTP handlers, the WS poller thread, and `app` (via `Hub`).
+priv struct AuthState {
+    priv data_dir: str,
+    priv port: u16,
+    priv cookie_name: str,
+    priv initial_token: str,
+    priv initial_link_id: str,
+    priv pairing_links: Vec<StoredPairingLink>,
+    priv sessions: Vec<StoredSession>,
+    priv conn_sessions: Map<u64, str>,
+    priv pending_upgrades: Map<u64, str>,
+    priv access_subs: Vec<AccessSub>,
+}
+
+/// Shareable auth metadata returned when validating a session cookie.
+pub struct SessionInfo {
+    pub session_id: str,
+    pub expires_at: str,
+    /// What it may do.
+    pub grants: str,
+}
+
+/// Issued pairing link metadata returned to the caller (raw `credential` is never stored).
+pub struct IssuedPairingLink {
+    pub id: str,
+    pub credential: str,
+    pub label: str,
+    pub expires_at: str,
+}
+
+/// Outcome of exchanging a one-time pairing token for a browser session.
+pub struct IssuedBrowserSession {
+    pub token: str,
+    pub cookie_name: str,
+    pub session_id: str,
+    pub expires_at: str,
+    pub expires_http: str,
+    pub grants: str,
+}
+
+/// Shareable handle to the auth store (structurally linear via `std.sync.Shared`).
+pub struct Auth {
+    priv inner: std.sync.Shared<std.sync.Mutex<AuthState>>,
+}
+
+priv fn compute_cookie_name(port: u16, data_dir: str) -> str {
+    let digest = std.crypto.sha256(data_dir)
+    let hex = std.enc.hex_32(digest)
+    let short_hex: view str = hex[0..12]
+    "t3_session_${port}_$short_hex"
+}
+
+priv fn random_b64url(num_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(num_bytes)?
+    let out = std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+/// Generates a 12-character pairing code from `PAIRING_CODE_ALPHABET` using CSPRNG bytes.
+/// Because alphabet length is 32 (a power of 2), masking `b & 31` is strictly uniform.
+priv fn random_pairing_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(PAIRING_CODE_LENGTH)?
+    let out = std.bytes.Bytes.with_capacity(PAIRING_CODE_LENGTH)
+    for i in 0u64..PAIRING_CODE_LENGTH {
+        let idx = (raw[i] & 31u8).to_u64()
+        out.push_byte(PAIRING_CODE_ALPHABET.byte(idx))
+    }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn random_uuid_v4() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16u64)?
+    b[6] = (b[6] & 0x0fu8) | 0x40u8
+    b[8] = (b[8] & 0x3fu8) | 0x80u8
+    let hex = std.enc.hex_str(b.view_of())
+    let p1: view str = hex[0..8]
+    let p2: view str = hex[8..12]
+    let p3: view str = hex[12..16]
+    let p4: view str = hex[16..20]
+    let p5: view str = hex[20..32]
+    "$p1-$p2-$p3-$p4-$p5"
+}
+
+priv fn random_trace_id() -> str needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(16u64)) {
+        .Ok(b) => std.enc.hex_str(b.view_of()),
+        .Err(_) => "00000000000000000000000000000000",
+    }
+}
+
+priv fn sha256_hex(input: str) -> str {
+    let digest = std.crypto.sha256(input)
+    std.enc.hex_32(digest)
+}
+
+priv fn upper_ascii(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn format_expires_rfc3339(unix_s: i64) -> str {
+    let ts = std.time.Timestamp { ns: unix_s * 1_000_000_000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+priv fn format_expires_http_date(unix_s: i64) -> str {
+    let ts = std.time.Timestamp { ns: unix_s * 1_000_000_000i64 }
+    http.format_date(ts)
+}
+
+priv fn write_file_0600(data_dir: str, tmp_name: str, final_name: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data_dir.is_empty() { return }
+    std.sys.Fs.make_dir_all(data_dir)?
+    let tmp_path = std.path.join(data_dir, tmp_name)
+    let final_path = std.path.join(data_dir, final_name)
+    // Create temp file with mode 0600 before writing so token hashes are never world-readable.
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.Truncate, 0o600u32)?
+    let write_res = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail err
+        },
+    }
+    match close_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail err
+        },
+    }
+    std.sys.Fs.rename(tmp_path, final_path)?
+}
+
+priv fn decode_json_str(raw: str) -> str {
+    (try std.json.decode<str>(raw)).ok().unwrap_or("")
+}
+
+/// Parses both the legacy 3-column space-separated format (`hash sid expires`) and the
+/// extended tab-separated format (`hash\tsid\tsubject\tissued\texpires\tlast_conn\tdevice\tlabel_json\tgrants\tos\tbrowser`).
+priv fn parse_stored_sessions(text: str, now_s: i64) -> Vec<StoredSession> {
+    let out: Vec<StoredSession> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        // Its last fields may be empty, so tabs at the end stay.
+        let line = lines[i].clone()
+        if line.trim().is_empty() { continue }
+        if line.contains("\t") {
+            let parts = line.split("\t")
+            if parts.len() != 11u64 { continue }
+            let hash = parts[0].clone()
+            let sid = parts[1].clone()
+            if hash.len() != 64u64 || sid.is_empty() { continue }
+            let issued = std.num.parse_i64(parts[3]) ?? continue
+            let exp = std.num.parse_i64(parts[4]) ?? continue
+            let last_conn = std.num.parse_i64(parts[5]) ?? 0i64
+            if exp <= now_s { continue }
+            let subj = parts[2].clone()
+            let dev = parts[6].clone()
+            out.push(StoredSession {
+                token_sha256_hex: hash,
+                session_id: sid,
+                subject: if subj.is_empty() { "browser-session" } else { subj },
+                label: decode_json_str(parts[7]),
+                device_type: if dev.is_empty() { "desktop" } else { dev },
+                issued_unix_s: issued,
+                expires_unix_s: exp,
+                last_connected_unix_s: last_conn,
+                grants: parts[8].clone(),
+                os: parts[9].clone(),
+                browser: parts[10].clone(),
+            })
+        } else {
+            let parts = line.split(" ")
+            if parts.len() != 3u64 { continue }
+            let hash = parts[0].clone()
+            let sid = parts[1].clone()
+            if hash.len() != 64u64 || sid.is_empty() { continue }
+            let exp = std.num.parse_i64(parts[2]) ?? continue
+            if exp <= now_s { continue }
+            out.push(StoredSession {
+                token_sha256_hex: hash,
+                session_id: sid,
+                subject: "browser-session",
+                label: "",
+                device_type: "desktop",
+                issued_unix_s: exp - SESSION_TTL_SECS,
+                expires_unix_s: exp,
+                last_connected_unix_s: 0i64,
+                grants: ALL_GRANTS.clone(),
+                os: "",
+                browser: "",
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_stored_pairing_links(text: str, now_s: i64) -> Vec<StoredPairingLink> {
+    let out: Vec<StoredPairingLink> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        // Its last fields may be empty, so tabs at the end stay.
+        let line = lines[i].clone()
+        if line.trim().is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 7u64 { continue }
+        let id = parts[0].clone()
+        let hash = parts[1].clone()
+        if id.is_empty() || hash.len() != 64u64 { continue }
+        let created = std.num.parse_i64(parts[3]) ?? continue
+        let exp = std.num.parse_i64(parts[4]) ?? continue
+        if exp <= now_s { continue }
+        out.push(StoredPairingLink {
+            id,
+            token_sha256_hex: hash,
+            subject: parts[2].clone(),
+            label: decode_json_str(parts[5]),
+            created_unix_s: created,
+            expires_unix_s: exp,
+            grants: parts[6].clone(),
+        })
+    }
+    out
+}
+
+priv fn load_sessions(data_dir: str, now_s: i64) -> Vec<StoredSession> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return [] }
+    let path = std.path.join(data_dir, SESSIONS_FILE)
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(t) = text else { return [] }
+    parse_stored_sessions(t, now_s)
+}
+
+priv fn load_pairing_links(data_dir: str, now_s: i64) -> Vec<StoredPairingLink> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return [] }
+    let path = std.path.join(data_dir, PAIRING_LINKS_FILE)
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(t) = text else { return [] }
+    parse_stored_pairing_links(t, now_s)
+}
+
+priv fn persist_sessions(data_dir: str, sessions: [StoredSession]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data_dir.is_empty() { return }
+    let out = std.bytes.Bytes.with_capacity(sessions.len() * 160u64)
+    for i in 0u64..sessions.len() {
+        let s = sessions[i]
+        out.push_str(s.token_sha256_hex)
+        out.push_byte(9u8)
+        out.push_str(s.session_id)
+        out.push_byte(9u8)
+        out.push_str(s.subject)
+        out.push_byte(9u8)
+        out.push_i64(s.issued_unix_s)
+        out.push_byte(9u8)
+        out.push_i64(s.expires_unix_s)
+        out.push_byte(9u8)
+        out.push_i64(s.last_connected_unix_s)
+        out.push_byte(9u8)
+        out.push_str(s.device_type)
+        out.push_byte(9u8)
+        out.push_str(std.json.encode(s.label))
+        for extra in [s.grants.clone(), s.os.clone(), s.browser.clone()] {
+            out.push_byte(9u8)
+            out.push_str(extra)
+        }
+        out.push_byte(10u8)
+    }
+    write_file_0600(data_dir, SESSIONS_TMP_FILE, SESSIONS_FILE, out.view_of())?
+}
+
+priv fn persist_pairing_links(data_dir: str, links: [StoredPairingLink]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data_dir.is_empty() { return }
+    let out = std.bytes.Bytes.with_capacity(links.len() * 160u64)
+    for i in 0u64..links.len() {
+        let l = links[i]
+        out.push_str(l.id)
+        out.push_byte(9u8)
+        out.push_str(l.token_sha256_hex)
+        out.push_byte(9u8)
+        out.push_str(l.subject)
+        out.push_byte(9u8)
+        out.push_i64(l.created_unix_s)
+        out.push_byte(9u8)
+        out.push_i64(l.expires_unix_s)
+        out.push_byte(9u8)
+        out.push_str(std.json.encode(l.label))
+        out.push_byte(9u8)
+        out.push_str(l.grants)
+        out.push_byte(10u8)
+    }
+    write_file_0600(data_dir, PAIRING_LINKS_TMP_FILE, PAIRING_LINKS_FILE, out.view_of())?
+}
+
+/// Saved while the state is locked, so an older list can never replace a newer one on disk. A browser
+/// that was signed out would be let back in after a restart otherwise.
+priv fn save_sessions(st: AuthState) needs { std.sys.Fs } {
+    let _ = try persist_sessions(st.data_dir, st.sessions.view_of())
+}
+
+/// The link printed at the start is only for this run, so it isn't saved.
+priv fn save_pairing_links(st: AuthState) needs { std.sys.Fs } {
+    let kept: Vec<StoredPairingLink> = []
+    for i in 0u64..st.pairing_links.len() {
+        let l = st.pairing_links[i]
+        if l.id == st.initial_link_id { continue }
+        kept.push(l.clone())
+    }
+    let _ = try persist_pairing_links(st.data_dir, kept.view_of())
+}
+
+priv fn session_is_connected(conn_sessions: Map<u64, str>, session_id: str) -> bool {
+    let connected = false
+    for k in conn_sessions.keys_view() {
+        if conn_sessions.lookup(k) == .Some(session_id.clone()) {
+            connected = true
+            break
+        }
+    }
+    connected
+}
+
+priv fn format_pairing_link_json(l: StoredPairingLink) -> str {
+    let lbl = if l.label.is_empty() { "" } else { ",\"label\":${std.json.encode(l.label)}" }
+    let created = format_expires_rfc3339(l.created_unix_s)
+    let expires = format_expires_rfc3339(l.expires_unix_s)
+    "{\"id\":${std.json.encode(l.id)},${grants_json(l.grants)},\"subject\":${std.json.encode(l.subject)}${lbl},\"createdAt\":${std.json.encode(created)},\"expiresAt\":${std.json.encode(expires)}}"
+}
+
+priv fn format_client_session_json(s: StoredSession, connected: bool, current: bool) -> str {
+    let lbl = ""
+    for (name, value) in [("label", s.label.clone()), ("os", s.os.clone()), ("browser", s.browser.clone())] {
+        if !value.is_empty() { lbl.push(",\"${name}\":${std.json.encode(value)}") }
+    }
+    let issued = format_expires_rfc3339(s.issued_unix_s)
+    let expires = format_expires_rfc3339(s.expires_unix_s)
+    let last_conn = if s.last_connected_unix_s <= 0i64 {
+        "null"
+    } else {
+        std.json.encode(format_expires_rfc3339(s.last_connected_unix_s))
+    }
+    let conn_str = if connected { "true" } else { "false" }
+    let cur_str = if current { "true" } else { "false" }
+    "{\"sessionId\":${std.json.encode(s.session_id)},\"subject\":${std.json.encode(s.subject)},${grants_json(s.grants)},\"method\":\"browser-session-cookie\",\"client\":{\"deviceType\":${std.json.encode(s.device_type)}${lbl}},\"issuedAt\":${std.json.encode(issued)},\"expiresAt\":${std.json.encode(expires)},\"lastConnectedAt\":${last_conn},\"connected\":${conn_str},\"current\":${cur_str}}"
+}
+
+priv fn queue_pairing_upserted(mut st: AuthState, l: StoredPairingLink) -> Vec<AccessDelivery> {
+    let body = format_pairing_link_json(l)
+    let out: Vec<AccessDelivery> = []
+    for i in 0u64..st.access_subs.len() {
+        st.access_subs[i].revision += 1u64
+        let rev = st.access_subs[i].revision
+        out.push(AccessDelivery {
+            conn: st.access_subs[i].conn,
+            request_id: st.access_subs[i].request_id,
+            event_json: "{\"version\":1,\"revision\":${rev},\"type\":\"pairingLinkUpserted\",\"payload\":${body}}",
+        })
+    }
+    out
+}
+
+priv fn queue_pairing_removed(mut st: AuthState, id: str) -> Vec<AccessDelivery> {
+    let id_q = std.json.encode(id)
+    let out: Vec<AccessDelivery> = []
+    for i in 0u64..st.access_subs.len() {
+        st.access_subs[i].revision += 1u64
+        let rev = st.access_subs[i].revision
+        out.push(AccessDelivery {
+            conn: st.access_subs[i].conn,
+            request_id: st.access_subs[i].request_id,
+            event_json: "{\"version\":1,\"revision\":${rev},\"type\":\"pairingLinkRemoved\",\"payload\":{\"id\":${id_q}}}",
+        })
+    }
+    out
+}
+
+priv fn queue_client_upserted(mut st: AuthState, s: StoredSession, connected: bool) -> Vec<AccessDelivery> {
+    let out: Vec<AccessDelivery> = []
+    for i in 0u64..st.access_subs.len() {
+        st.access_subs[i].revision += 1u64
+        let rev = st.access_subs[i].revision
+        let is_cur = st.access_subs[i].session_id == s.session_id
+        let body = format_client_session_json(s, connected, is_cur)
+        out.push(AccessDelivery {
+            conn: st.access_subs[i].conn,
+            request_id: st.access_subs[i].request_id,
+            event_json: "{\"version\":1,\"revision\":${rev},\"type\":\"clientUpserted\",\"payload\":${body}}",
+        })
+    }
+    out
+}
+
+priv fn queue_client_removed(mut st: AuthState, session_id: str) -> Vec<AccessDelivery> {
+    let sid_q = std.json.encode(session_id)
+    let out: Vec<AccessDelivery> = []
+    for i in 0u64..st.access_subs.len() {
+        st.access_subs[i].revision += 1u64
+        let rev = st.access_subs[i].revision
+        out.push(AccessDelivery {
+            conn: st.access_subs[i].conn,
+            request_id: st.access_subs[i].request_id,
+            event_json: "{\"version\":1,\"revision\":${rev},\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":${sid_q}}}",
+        })
+    }
+    out
+}
+
+priv fn send_deliveries(hub: Hub, deliveries: [AccessDelivery]) {
+    for i in 0u64..deliveries.len() {
+        hub.chunk(deliveries[i].conn, deliveries[i].request_id, "[${deliveries[i].event_json}]")
+    }
+}
+
+priv fn send_deliveries_opt(move hub_opt: Option<Hub>, deliveries: [AccessDelivery], to_close: [u64]) {
+    match move hub_opt {
+        .Some(hub) => {
+            for c in to_close {
+                hub.close(c)
+            }
+            send_deliveries(hub, deliveries)
+            hub.release()
+        },
+        .None => {},
+    }
+}
+
+priv fn auth_state_new(
+    move data_dir: str,
+    port: u16,
+    move initial_token: str,
+    move initial_link_id: str,
+    move initial_links: Vec<StoredPairingLink>,
+    move sessions: Vec<StoredSession>,
+) -> AuthState {
+    AuthState {
+        cookie_name: compute_cookie_name(port, data_dir),
+        data_dir,
+        port,
+        initial_token,
+        initial_link_id,
+        pairing_links: initial_links,
+        sessions,
+        conn_sessions: Map.new(),
+        pending_upgrades: Map.new(),
+        access_subs: [],
+    }
+}
+
+/// Initializes auth state, loading persisted hashed sessions and pairing links from `data_dir`
+/// and generating the one-time pairing token for this run.
+pub fn Auth.new(data_dir: str, port: u16) -> Auth needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let sessions = load_sessions(data_dir, now_s)
+    let links = load_pairing_links(data_dir, now_s)
+    let token = random_b64url(32u64)?
+    let link_id = random_uuid_v4()?
+    let token_hash = sha256_hex(token)
+    links.push(StoredPairingLink {
+        id: link_id.clone(),
+        token_sha256_hex: token_hash,
+        subject: "startup",
+        label: "Startup token",
+        created_unix_s: now_s,
+        expires_unix_s: now_s + STARTUP_TOKEN_TTL_SECS,
+        grants: ALL_GRANTS.clone(),
+    })
+    let state = auth_state_new(data_dir.clone(), port, move token, move link_id, move links, move sessions)
+    Auth { inner: std.sync.Shared.new_mutex(move state) }
+}
+
+/// Mints another shared handle to the same auth state.
+pub fn Auth.share(a: Auth) -> Auth {
+    Auth { inner: std.sync.Shared.share(a.inner) }
+}
+
+/// Releases this handle.
+pub fn Auth.release(move a: Auth) {
+    let Auth { inner } = move a
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns the session cookie name (`t3_session_<port>_<hash12>`).
+pub fn Auth.cookie_name(a: Auth) -> str {
+    std.sync.Shared.with_mutex(a.inner) { st => st.cookie_name.clone() }
+}
+
+/// Returns the initial one-time pairing token created when the auth store started (empty once used or revoked).
+pub fn Auth.initial_token(a: Auth) -> str {
+    std.sync.Shared.with_mutex(a.inner) { st => st.initial_token.clone() }
+}
+
+/// Returns the configured port.
+pub fn Auth.port(a: Auth) -> u16 {
+    std.sync.Shared.with_mutex(a.inner) { st => st.port }
+}
+
+/// Updates the resolved bound port (used when binding port 0).
+pub fn Auth.set_port(a: Auth, port: u16) {
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.port = port
+        st.cookie_name = compute_cookie_name(port, st.data_dir)
+    }
+}
+
+/// Creates a new single-use 12-character pairing code expiring in 5 minutes (matching T3 Code),
+/// stores only its SHA-256 hash on disk (mode 0600), and broadcasts `pairingLinkUpserted` live.
+pub fn Auth.create_pairing_link(
+    a: Auth,
+    label: str,
+    grants: str,
+    move hub_opt: Option<Hub>,
+) -> IssuedPairingLink needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let id = match (try random_uuid_v4()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            send_deliveries_opt(move hub_opt, [], [])
+            fail e
+        },
+    }
+    let code = match (try random_pairing_code()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            send_deliveries_opt(move hub_opt, [], [])
+            fail e
+        },
+    }
+    let code_hash = sha256_hex(code)
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let expires_s = now_s + PAIRING_TTL_SECS
+    let clean_label = label.trim()
+    let rec = StoredPairingLink {
+        id: id.clone(),
+        token_sha256_hex: code_hash,
+        subject: "one-time-token",
+        label: clean_label.clone(),
+        created_unix_s: now_s,
+        expires_unix_s: expires_s,
+        grants: grants.clone(),
+    }
+    let deliveries = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pairing_links.retain { l => l.expires_unix_s > now_s }
+        st.pairing_links.push(rec.clone())
+        save_pairing_links(st)
+        queue_pairing_upserted(mut st, rec)
+    }
+    send_deliveries_opt(move hub_opt, deliveries.view_of(), [])
+    IssuedPairingLink {
+        id,
+        credential: code,
+        label: clean_label,
+        expires_at: format_expires_rfc3339(expires_s),
+    }
+}
+
+/// Generates and stores a new one-time pairing token and returns it.
+pub fn Auth.new_pairing_token(a: Auth) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let link = a.create_pairing_link("", ALL_GRANTS, .None)?
+    link.credential
+}
+
+/// Revokes an active pairing link by `id`, persists, and broadcasts `pairingLinkRemoved` live.
+pub fn Auth.revoke_pairing_link(
+    a: Auth,
+    id: str,
+    move hub_opt: Option<Hub>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let clean = id.trim()
+    if clean.is_empty() {
+        send_deliveries_opt(move hub_opt, [], [])
+        return false
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (revoked, deliveries) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pairing_links.retain { l => l.expires_unix_s > now_s }
+        let before = st.pairing_links.len()
+        st.pairing_links.retain { l => l.id != clean }
+        let removed = st.pairing_links.len() != before
+        if removed && st.initial_link_id == clean {
+            st.initial_token = ""
+            st.initial_link_id = ""
+        }
+        if removed { save_pairing_links(st) }
+        let del = if removed { queue_pairing_removed(mut st, clean) } else { [] }
+        (removed, move del)
+    }
+    send_deliveries_opt(move hub_opt, deliveries.view_of(), [])
+    revoked
+}
+
+/// Validates and consumes a one-time pairing token in constant time (comparing SHA-256 digests),
+/// issuing a random 30-day session cookie whose SHA-256 hash is persisted (mode 0600).
+/// Broadcasts `pairingLinkRemoved` and `clientUpserted` live when `hub_opt` is provided.
+pub fn Auth.exchange_pairing_token_with_hub(
+    a: Auth,
+    credential: str,
+    user_agent: str,
+    move hub_opt: Option<Hub>,
+) -> Option<IssuedBrowserSession> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let cred = credential.trim()
+    if cred.is_empty() {
+        send_deliveries_opt(move hub_opt, [], [])
+        return .None
+    }
+    let cand_raw = sha256_hex(cred)
+    let cand_upper = sha256_hex(upper_ascii(cred))
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (used, link_del) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        let found: i64 = -1i64
+        // Scan all pairing links without short-circuiting so timing does not leak match position.
+        for i in 0u64..st.pairing_links.len() {
+            let l = st.pairing_links[i]
+            let eq_raw = std.crypto.ct_eq(l.token_sha256_hex, cand_raw)
+            let eq_up = std.crypto.ct_eq(l.token_sha256_hex, cand_upper)
+            if (eq_raw || eq_up) && l.expires_unix_s > now_s {
+                found = i.to_i64()
+            }
+        }
+        if found >= 0i64 {
+            let idx = found.to_u64()
+            let rid = st.pairing_links[idx].id.clone()
+            let link = st.pairing_links[idx].clone()
+            let _ = try st.pairing_links.swap_remove(idx)
+            st.pairing_links.retain { l => l.expires_unix_s > now_s }
+            if st.initial_link_id == rid {
+                st.initial_token = ""
+                st.initial_link_id = ""
+            }
+            save_pairing_links(st)
+            let del = queue_pairing_removed(mut st, rid)
+            (Option.Some(link), move del)
+        } else {
+            let no_del: Vec<AccessDelivery> = []
+            (Option.None<StoredPairingLink>, move no_del)
+        }
+    }
+    let .Some(from) = used else {
+        send_deliveries_opt(move hub_opt, [], [])
+        return .None
+    }
+    let session_token = match (try random_b64url(32u64)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            send_deliveries_opt(move hub_opt, link_del.view_of(), [])
+            return .None
+        },
+    }
+    let session_id = match (try random_uuid_v4()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            send_deliveries_opt(move hub_opt, link_del.view_of(), [])
+            return .None
+        },
+    }
+    let expires_s = now_s + SESSION_TTL_SECS
+    let hash_hex = sha256_hex(session_token)
+    let (device_type, os, browser) = device_of(user_agent)
+    let new_sess = StoredSession {
+        token_sha256_hex: hash_hex,
+        session_id: session_id.clone(),
+        subject: "browser-session",
+        label: if from.subject == "startup" { "" } else { from.label.clone() },
+        device_type,
+        issued_unix_s: now_s,
+        expires_unix_s: expires_s,
+        last_connected_unix_s: 0i64,
+        grants: from.grants.clone(),
+        os,
+        browser,
+    }
+    let (cookie_name, sess_del) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.sessions.retain { s => s.expires_unix_s > now_s }
+        st.sessions.push(new_sess.clone())
+        save_sessions(st)
+        let del = queue_client_upserted(mut st, new_sess, false)
+        (st.cookie_name.clone(), move del)
+    }
+    for d in sess_del {
+        link_del.push(d.clone())
+    }
+    send_deliveries_opt(move hub_opt, link_del.view_of(), [])
+    .Some(IssuedBrowserSession {
+        token: session_token,
+        cookie_name,
+        session_id,
+        expires_at: format_expires_rfc3339(expires_s),
+        expires_http: format_expires_http_date(expires_s),
+        grants: from.grants.clone(),
+    })
+}
+
+/// Validates and consumes a one-time pairing token without broadcasting to a `Hub`.
+pub fn Auth.exchange_pairing_token(
+    a: Auth,
+    credential: str,
+) -> Option<IssuedBrowserSession> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    a.exchange_pairing_token_with_hub(credential, "", .None)
+}
+
+/// Validates a raw session token against stored SHA-256 hashes in constant time.
+pub fn Auth.verify_session(a: Auth, raw_token: str) -> Option<SessionInfo> needs { std.sys.Clock } {
+    if raw_token.is_empty() { return .None }
+    let candidate_hex = sha256_hex(raw_token)
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    std.sync.Shared.with_mutex(a.inner) { st =>
+        let hit: Option<SessionInfo> = .None
+        // Scan every active session without short-circuiting.
+        for i in 0u64..st.sessions.len() {
+            let eq = std.crypto.ct_eq(st.sessions[i].token_sha256_hex, candidate_hex)
+            if eq && st.sessions[i].expires_unix_s > now_s {
+                hit = .Some(SessionInfo {
+                    session_id: st.sessions[i].session_id.clone(),
+                    expires_at: format_expires_rfc3339(st.sessions[i].expires_unix_s),
+                    grants: st.sessions[i].grants.clone(),
+                })
+            }
+        }
+        hit
+    }
+}
+
+/// Revokes one client session (refusing to revoke `current_session_id`), persists `sessions.txt`,
+/// closes every open WebSocket belonging to that session immediately, and broadcasts `clientRemoved`.
+/// Returns `.Err("current_session_revoke_not_allowed")` if target == current.
+pub fn Auth.revoke_client_session(
+    a: Auth,
+    current_session_id: str,
+    target_session_id: str,
+    move hub_opt: Option<Hub>,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    let target = target_session_id.trim()
+    if target.is_empty() {
+        send_deliveries_opt(move hub_opt, [], [])
+        return .Ok(false)
+    }
+    if target == current_session_id {
+        send_deliveries_opt(move hub_opt, [], [])
+        return .Err("current_session_revoke_not_allowed")
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (revoked, to_close, deliveries) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.sessions.retain { s => s.expires_unix_s > now_s }
+        let before = st.sessions.len()
+        st.sessions.retain { s => s.session_id != target }
+        let removed = st.sessions.len() != before
+        let conns: Vec<u64> = []
+        for k in st.conn_sessions.keys_view() {
+            if st.conn_sessions.lookup(k) == .Some(target.clone()) {
+                conns.push(k)
+            }
+        }
+        for c in conns {
+            let _ = st.conn_sessions.remove(c)
+        }
+        st.access_subs.retain { sub => sub.session_id != target }
+        if removed { save_sessions(st) }
+        let del = if removed { queue_client_removed(mut st, target.clone()) } else { [] }
+        (removed, move conns, move del)
+    }
+    send_deliveries_opt(move hub_opt, deliveries.view_of(), to_close.view_of())
+    .Ok(revoked)
+}
+
+/// Revokes every client session except `current_session_id`, closes all of their open WebSockets
+/// immediately, persists `sessions.txt`, and broadcasts `clientRemoved` for each.
+pub fn Auth.revoke_other_client_sessions(
+    a: Auth,
+    current_session_id: str,
+    move hub_opt: Option<Hub>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (count, to_close, deliveries) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        let removed_ids: Vec<str> = []
+        let kept: Vec<StoredSession> = []
+        for i in 0u64..st.sessions.len() {
+            let s = st.sessions[i]
+            if s.expires_unix_s <= now_s { continue }
+            if s.session_id == current_session_id {
+                kept.push(s.clone())
+            } else {
+                removed_ids.push(s.session_id.clone())
+            }
+        }
+        st.sessions = move kept
+        let conns: Vec<u64> = []
+        for k in st.conn_sessions.keys_view() {
+            if st.conn_sessions.lookup(k) != .Some(current_session_id.clone()) {
+                conns.push(k)
+            }
+        }
+        for c in conns {
+            let _ = st.conn_sessions.remove(c)
+        }
+        st.access_subs.retain { sub => sub.session_id == current_session_id }
+        let del: Vec<AccessDelivery> = []
+        for rid in removed_ids {
+            for d in queue_client_removed(mut st, rid) {
+                del.push(d.clone())
+            }
+        }
+        if removed_ids.len() > 0u64 { save_sessions(st) }
+        (removed_ids.len(), move conns, move del)
+    }
+    send_deliveries_opt(move hub_opt, deliveries.view_of(), to_close.view_of())
+    count
+}
+
+/// Remembers the authenticated `session_id` of an HTTP WS upgrade request until `on_upgrade`.
+fn auth_stash_upgrade_session(a: Auth, req_id: u64, session_id: str) {
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pending_upgrades.insert(req_id, session_id.clone())
+    }
+}
+
+fn auth_take_upgrade_session(a: Auth, req_id: u64) -> str {
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pending_upgrades.remove(req_id) ?? ""
+    }
+}
+
+/// Records an authenticated WebSocket connection open and notifies `subscribeAuthAccess` listeners.
+/// Returns what the connection may do.
+fn auth_on_ws_open(a: Auth, conn: u64, session_id: str, hub: Hub) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if session_id.is_empty() { return "" }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (grants, deliveries) = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.conn_sessions.insert(conn, session_id.clone())
+        let del: Vec<AccessDelivery> = []
+        let updated = false
+        let may: Option<str> = .None
+        for i in 0u64..st.sessions.len() {
+            if st.sessions[i].session_id == session_id {
+                st.sessions[i].last_connected_unix_s = now_s
+                updated = true
+                may = .Some(st.sessions[i].grants.clone())
+                let s = st.sessions[i].clone()
+                del = queue_client_upserted(mut st, s, true)
+                break
+            }
+        }
+        if updated { save_sessions(st) }
+        (may, move del)
+    }
+    // Signed out in the moment between the request and the connection.
+    if grants.is_none() { hub.close(conn) }
+    send_deliveries(hub, deliveries.view_of())
+    grants ?? ""
+}
+
+/// Cleans up a closed WebSocket connection and notifies `subscribeAuthAccess` listeners if the
+/// session is still valid and has no remaining open WebSocket.
+fn auth_on_ws_close(a: Auth, conn: u64, hub: Hub) {
+    let deliveries = std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.access_subs.retain { sub => sub.conn != conn }
+        let sid = st.conn_sessions.remove(conn) ?? ""
+        if sid.is_empty() { return [] }
+        if session_is_connected(st.conn_sessions, sid) { return [] }
+        for i in 0u64..st.sessions.len() {
+            if st.sessions[i].session_id == sid {
+                let s = st.sessions[i].clone()
+                return queue_client_upserted(mut st, s, false)
+            }
+        }
+        []
+    }
+    send_deliveries(hub, deliveries.view_of())
+}
+
+/// Registers a `subscribeAuthAccess` subscription and returns its initial `snapshot` event JSON.
+pub fn Auth.subscribe_access(a: Auth, conn: u64, request_id: u64, session_id: str) -> str needs { std.sys.Clock } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pairing_links.retain { l => l.expires_unix_s > now_s }
+        st.sessions.retain { s => s.expires_unix_s > now_s }
+        st.access_subs.retain { sub => sub.conn != conn || sub.request_id != request_id }
+        st.access_subs.push(AccessSub {
+            conn,
+            request_id,
+            session_id: session_id.clone(),
+            revision: 1u64,
+        })
+        let link_parts: Vec<str> = []
+        for i in 0u64..st.pairing_links.len() {
+            link_parts.push(format_pairing_link_json(st.pairing_links[i]))
+        }
+        let sess_parts: Vec<str> = []
+        for i in 0u64..st.sessions.len() {
+            let s = st.sessions[i]
+            let is_conn = session_is_connected(st.conn_sessions, s.session_id)
+            let is_cur = s.session_id == session_id
+            sess_parts.push(format_client_session_json(s, is_conn, is_cur))
+        }
+        "{\"version\":1,\"revision\":1,\"type\":\"snapshot\",\"payload\":{\"pairingLinks\":[${std.text.join(link_parts, ",")}],\"clientSessions\":[${std.text.join(sess_parts, ",")}],\"connectDevices\":[]}}"
+    }
+}
+
+/// Removes a `subscribeAuthAccess` subscription.
+pub fn Auth.unsubscribe_access(a: Auth, conn: u64, request_id: u64) {
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.access_subs.retain { sub => sub.conn != conn || sub.request_id != request_id }
+    }
+}
+
+/// Returns the JSON snapshot of active pairing links and signed-in sessions for `current_session_id`.
+pub fn Auth.access_snapshot_json(a: Auth, current_session_id: str) -> str needs { std.sys.Clock } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    std.sync.Shared.with_mutex(a.inner) { mut st =>
+        st.pairing_links.retain { l => l.expires_unix_s > now_s }
+        st.sessions.retain { s => s.expires_unix_s > now_s }
+        let link_parts: Vec<str> = []
+        for i in 0u64..st.pairing_links.len() {
+            link_parts.push(format_pairing_link_json(st.pairing_links[i]))
+        }
+        let sess_parts: Vec<str> = []
+        for i in 0u64..st.sessions.len() {
+            let s = st.sessions[i]
+            let is_conn = session_is_connected(st.conn_sessions, s.session_id)
+            let is_cur = s.session_id == current_session_id
+            sess_parts.push(format_client_session_json(s, is_conn, is_cur))
+        }
+        "{\"pairingLinks\":[${std.text.join(link_parts, ",")}],\"clientSessions\":[${std.text.join(sess_parts, ",")}],\"connectDevices\":[]}"
+    }
+}
+
+/// Checks that a `Host` header value is a loopback host matching `port`:
+/// `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>` (case-insensitive hostname).
+pub fn is_allowed_host(host: str, port: u16) -> bool {
+    let h = host.trim()
+    let p_str = "$port"
+    let h_127 = "127.0.0.1:$p_str"
+    let h_loc = "localhost:$p_str"
+    let h_v6 = "[::1]:$p_str"
+    h.eq_ignore_ascii_case(h_127)
+        || h.eq_ignore_ascii_case(h_loc)
+        || h.eq_ignore_ascii_case(h_v6)
+}
+
+/// Checks that an `Origin` header value is `http://` or `https://` for an allowed loopback host
+/// with our exact port.
+pub fn is_allowed_origin(origin: str, port: u16) -> bool {
+    let o = origin.trim()
+    if o.starts_with("http://") {
+        let rest: view str = o[7..]
+        return is_allowed_host(rest, port)
+    }
+    if o.starts_with("https://") {
+        let rest: view str = o[8..]
+        return is_allowed_host(rest, port)
+    }
+    false
+}
+
+/// Validates Host (required) and Origin (if present) for POSTs and WebSocket upgrades so another
+/// website cannot reuse the user's session cookie.
+pub fn check_same_origin(host_opt: Option<str>, origin_opt: Option<str>, port: u16) -> bool {
+    let .Some(host) = host_opt else { return false }
+    if !is_allowed_host(host, port) { return false }
+    if origin_opt is .Some(origin) {
+        if !is_allowed_origin(origin, port) { return false }
+    }
+    true
+}
+
+priv fn auth_descriptor_json(cookie_name: str) -> str {
+    let s = r#"{"policy":"loopback-browser","bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":""#
+    s.push(cookie_name)
+    s.push(r#"","serverUpdateScope":"environment:maintain"}"#)
+    s
+}
+
+/// JSON body for `GET /api/auth/session` when authenticated (matches `fixtures/screen/http.json`).
+pub fn session_authed_json(cookie_name: str, info: SessionInfo) -> str {
+    let auth_desc = auth_descriptor_json(cookie_name)
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str(r#"{"authenticated":true,"auth":"#)
+    out.push_str(auth_desc)
+    out.push_str(",")
+    out.push_str(grants_json(info.grants))
+    out.push_str(r#","sessionMethod":"browser-session-cookie","sessionId":""#)
+    out.push_str(info.session_id)
+    out.push_str(r#"","expiresAt":""#)
+    out.push_str(info.expires_at)
+    out.push_str(r#""}"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// JSON body for `GET /api/auth/session` when signed out (matches `EnvironmentAuth.ts`).
+pub fn session_unauthed_json(cookie_name: str) -> str {
+    let auth_desc = auth_descriptor_json(cookie_name)
+    let s = r#"{"authenticated":false,"auth":"#
+    s.push(auth_desc)
+    s.push("}")
+    s
+}
+
+/// JSON body for `POST /api/auth/browser-session` on success (matches `AuthBrowserSessionResult`).
+pub fn browser_session_json(expires_at: str, grants: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str(r#"{"authenticated":true,"#)
+    out.push_str(grants_json(grants))
+    out.push_str(r#","sessionMethod":"browser-session-cookie","expiresAt":""#)
+    out.push_str(expires_at)
+    out.push_str(r#""}"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// JSON body for `POST /api/auth/pairing-token` on success (`AuthPairingCredentialResult`).
+pub fn pairing_credential_json(link: IssuedPairingLink) -> str {
+    let lbl = if link.label.is_empty() { "" } else { ",\"label\":${std.json.encode(link.label)}" }
+    "{\"id\":${std.json.encode(link.id)},\"credential\":${std.json.encode(link.credential)}${lbl},\"expiresAt\":${std.json.encode(link.expires_at)}}"
+}
+
+/// `Set-Cookie` header value for a newly issued browser session cookie (HttpOnly, SameSite=Lax, 30 days).
+pub fn session_set_cookie(issued: IssuedBrowserSession) -> str {
+    "${issued.cookie_name}=${issued.token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=$SESSION_TTL_SECS; Expires=${issued.expires_http}"
+}
+
+/// JSON error body matching T3 Code's `EnvironmentAuthInvalidError`.
+pub fn auth_invalid_json(reason: str) -> str needs { std.sys.Random } {
+    let tid = random_trace_id()
+    let s = r#"{"code":"auth_invalid","reason":""#
+    s.push(reason)
+    s.push(r#"","traceId":""#)
+    s.push(tid)
+    s.push(r#""}"#)
+    s
+}
+
+/// JSON error body matching T3 Code's `EnvironmentOperationForbiddenError`.
+pub fn operation_forbidden_json(reason: str) -> str needs { std.sys.Random } {
+    let tid = random_trace_id()
+    "{\"code\":\"operation_forbidden\",\"reason\":${std.json.encode(reason)},\"traceId\":${std.json.encode(tid)}}"
+}
+
+/// JSON error body matching T3 Code's `EnvironmentScopeRequiredError`.
+pub fn insufficient_scope_json(name: str) -> str needs { std.sys.Random } {
+    "{\"code\":\"insufficient_scope\",\"requiredScope\":${std.json.encode(name)},\"traceId\":${std.json.encode(random_trace_id())}}"
+}
+
+/// JSON error body for 426 incompatible orchestration protocol version.
+pub fn protocol_incompatible_json() -> str {
+    r#"{"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}"#
+}
+
+/// Extracts an optional string field from a JSON request body.
+pub fn parse_json_str_field(body: [u8], key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(body)
+    let ok_obj = (try cur.kind()).ok() ?? return .None
+    if ok_obj != .Object { return .None }
+    (try cur.opt_str(key)).ok() ?? .None
+}
+
+/// The permissions a new link asks for. Nothing when the body names none.
+pub fn parse_scopes(body: [u8]) -> Option<Vec<str>> {
+    (try { std.json.Cursor.new(body).field("scopes")?.decode<Vec<str>>()? }).ok()
+}
+
+/// Extracts `credential` from `POST /api/auth/browser-session` JSON body.
+pub fn parse_browser_session_credential(body: [u8]) -> Option<str> {
+    parse_json_str_field(body, "credential")
+}

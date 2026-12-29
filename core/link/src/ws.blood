@@ -1,0 +1,618 @@
+/// Single-thread WebSocket I/O loop using `std.sys.Poller` + `std.sys.Waker`.
+///
+/// Concurrency choice: ONE non-blocking poll thread instead of two blocking threads per connection.
+/// Why:
+///   - Idle cost is strictly zero: `poller.wait(events, .None)` sleeps in `epoll_wait` until a socket
+///     is ready or `waker.wake()` fires.
+///   - Each `http.Duplex` (owning its `std.os.Fd`) stays uniquely owned by this single thread: no
+///     `unsafe`, no raw fd aliasing, no risk of double-close or leaking descriptors.
+///   - Slow or stuck clients never block other connections or the owner thread; hitting the 16 MiB
+///     outbound queue cap drops the queue and closes the socket immediately.
+///   - Easily handles 20 (or hundreds of) concurrent connections with minimal memory overhead.
+namespace link
+
+priv const WS_WAKE_TOKEN: u64 = 0u64
+priv const WS_READ_CHUNK: u64 = 65_536u64
+priv const WS_EVENT_BATCH: u64 = 64u64
+
+/// Newly upgraded socket handed from the HTTP exchange to the WS poller thread.
+priv linear struct PendingUpgrade {
+    priv conn: u64,
+    priv session_id: str,
+    priv detached: http.DetachedConn,
+}
+
+/// Shareable intake queue for upgraded sockets.
+priv struct WsIntake {
+    priv pending: std.sync.Sink<PendingUpgrade>,
+    priv hub: Hub,
+}
+
+priv fn ws_intake_share(w: WsIntake) -> WsIntake {
+    WsIntake {
+        pending: std.sync.Sink.share(w.pending),
+        hub: w.hub.share(),
+    }
+}
+
+priv fn ws_intake_release(move w: WsIntake) {
+    let WsIntake { pending, hub } = move w
+    std.sync.Sink.release(move pending)
+    hub.release()
+}
+
+/// Queues a freshly upgraded HTTP connection onto the WS poller thread.
+priv fn ws_submit_upgrade(intake: WsIntake, move detached: http.DetachedConn, session_id: str) needs { std.sys.Net } {
+    let conn = hub_alloc_conn(intake.hub)
+    let up = PendingUpgrade { conn, session_id: session_id.clone(), detached }
+    match intake.pending.try_send(move up) {
+        .Ok(()) => {
+            let wake_opt = std.sync.Shared.with_mutex(intake.hub.inner) { st =>
+                hub_clone_waker(st)
+            }
+            hub_wake_opt(move wake_opt)
+        },
+        .Err(err) => {
+            match move err {
+                .Full { item } => {
+                    let PendingUpgrade { conn: dropped_id, detached: d, .. } = move item
+                    hub_remove_conn(intake.hub, dropped_id)
+                    http.DetachedConn.close(move d)
+                },
+                .Closed { item } => {
+                    let PendingUpgrade { conn: dropped_id, detached: d, .. } = move item
+                    hub_remove_conn(intake.hub, dropped_id)
+                    http.DetachedConn.close(move d)
+                },
+            }
+        },
+    }
+}
+
+/// Per-connection state owned exclusively by the WS poller thread.
+priv linear struct WsConn {
+    priv id: u64,
+    priv session_id: str,
+    /// What its browser may do.
+    priv grants: str,
+    priv duplex: http.Duplex,
+    priv rx: std.bytes.Bytes,
+    priv tx: Vec<std.bytes.Bytes>,
+    priv tx_head: u64,
+    priv tx_queued_bytes: u64,
+    priv tx_offset: u64,
+    /// Streams whose receipts go to the owner.
+    priv wants_acks: Vec<u64>,
+    /// `subscribeAuthAccess` request ids served directly by `core/link`.
+    priv auth_subs: Vec<u64>,
+    priv frag_active: bool,
+    priv frag_opcode: u8,
+    priv frag_buf: std.bytes.Bytes,
+    priv closed_sent: bool,
+    priv want_close_after_flush: bool,
+    priv interest_write: bool,
+}
+
+priv fn ws_interest(want_write: bool) -> std.sys.Interest {
+    let base = std.sys.Interest.of(.Readable)
+    if want_write { base.with(.Writable) } else { base }
+}
+
+priv fn ws_send_event(sink: std.sync.Sink<shape.Event>, move ev: shape.Event) {
+    let _ = sink.try_send(move ev)
+}
+
+/// Queues a raw RFC 6455 frame on `c`, enforcing the 16 MiB outbound queue cap.
+/// Returns `false` if the connection exceeded the cap and must be dropped.
+priv fn ws_conn_queue_frame(mut c: WsConn, move frame: std.bytes.Bytes) -> bool {
+    let flen = frame.len()
+    if flen > MAX_OUTBOUND_QUEUE_BYTES || c.tx_queued_bytes > MAX_OUTBOUND_QUEUE_BYTES - flen {
+        c.tx.clear()
+        c.tx_head = 0u64
+        c.tx_queued_bytes = 0u64
+        c.tx_offset = 0u64
+        return false
+    }
+    c.tx_queued_bytes += flen
+    c.tx.push(move frame)
+    true
+}
+
+priv fn hub_get_auth(hub: Hub) -> Option<Auth> {
+    std.sync.Shared.with_mutex(hub.inner) { st =>
+        match st.auth {
+            .Some(a) => Option.Some(a.share()),
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn ws_conn_close_and_drop(
+    mut p: std.sys.Poller,
+    hub: Hub,
+    sink: std.sync.Sink<shape.Event>,
+    move c: WsConn,
+) needs { std.sys.Poll, std.sys.Net } {
+    let WsConn { id, duplex, closed_sent, .. } = move c
+    let fd = duplex.fd()
+    let _ = try std.sys.Poll.deregister(mut p, fd)
+    duplex.close()
+    hub_remove_conn(hub, id)
+    if move hub_get_auth(hub) is .Some(a) {
+        auth_on_ws_close(a, id, hub)
+        a.release()
+    }
+    if !closed_sent {
+        ws_send_event(sink, shape.Event.Closed { conn: id })
+    }
+}
+
+priv fn ws_conn_update_interest(mut p: std.sys.Poller, mut c: WsConn) needs { std.sys.Poll } {
+    let need_write = c.tx_head < c.tx.len()
+    if need_write == c.interest_write { return }
+    let fd = c.duplex.fd()
+    let _ = try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: c.id }, ws_interest(need_write))
+    c.interest_write = need_write
+}
+
+/// Flushes queued outbound frames on `c` without blocking, advancing `tx_head` in O(1).
+/// Returns `(c, alive)` where `alive == false` means the socket failed or finished closing.
+priv fn ws_conn_flush(move c: WsConn) -> (WsConn, bool) needs { std.sys.Net } {
+    loop (cur: WsConn = move c) {
+        if cur.tx_head >= cur.tx.len() {
+            if cur.tx.len() > 0u64 {
+                cur.tx.clear()
+                cur.tx_head = 0u64
+                cur.tx_queued_bytes = 0u64
+                cur.tx_offset = 0u64
+            }
+            let keep = !cur.want_close_after_flush
+            return (move cur, keep)
+        }
+        let head_idx = cur.tx_head
+        let head_len = cur.tx[head_idx].len()
+        if cur.tx_offset >= head_len {
+            cur.tx_offset = 0u64
+            cur.tx_queued_bytes = if cur.tx_queued_bytes >= head_len { cur.tx_queued_bytes - head_len } else { 0u64 }
+            cur.tx_head += 1u64
+            continue(move cur)
+        }
+        let WsConn {
+            id, session_id, grants, duplex, rx, tx, tx_head, tx_queued_bytes, tx_offset,
+            wants_acks, auth_subs, frag_active, frag_opcode, frag_buf, closed_sent, want_close_after_flush, interest_write,
+        } = move cur
+        let slice = tx[head_idx].view_range(tx_offset, head_len)
+        let (next_dup, flow) = http.Duplex.write(move duplex, slice)
+        let rebuilt = WsConn {
+            id, session_id, grants, duplex: move next_dup, rx, tx, tx_head, tx_queued_bytes, tx_offset,
+            wants_acks, auth_subs, frag_active, frag_opcode, frag_buf, closed_sent, want_close_after_flush, interest_write,
+        }
+        match flow {
+            .Moved { n } => {
+                rebuilt.tx_offset += n
+                if rebuilt.tx_offset >= head_len {
+                    rebuilt.tx_offset = 0u64
+                    rebuilt.tx_queued_bytes = if rebuilt.tx_queued_bytes >= head_len { rebuilt.tx_queued_bytes - head_len } else { 0u64 }
+                    rebuilt.tx_head += 1u64
+                }
+                continue(move rebuilt)
+            },
+            .Blocked => return (move rebuilt, true),
+            .Ended => return (move rebuilt, false),
+            .Failed { error: _ } => return (move rebuilt, false),
+        }
+    }
+}
+
+priv fn ws_send_close_frame(mut c: WsConn, code: u16) -> bool {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 0xffu16).to_u8()]
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .None)
+    c.want_close_after_flush = true
+    ws_conn_queue_frame(mut c, move frame)
+}
+
+/// Processes one complete reassembled UTF-8 JSON text message.
+priv fn ws_handle_text_message(mut c: WsConn, hub: Hub, sink: std.sync.Sink<shape.Event>, text: str) -> bool needs { std.sys.Clock } {
+    let env = match (try parse_client_envelope(text)) {
+        .Ok(e) => e,
+        .Err(_) => return true,
+    }
+    match move env {
+        .Ping => {
+            let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, pong_json(), .None)
+            ws_conn_queue_frame(mut c, move frame)
+        },
+        .Ack { request_id } => {
+            if c.wants_acks.contains(request_id) {
+                ws_send_event(sink, shape.Event.Acked { conn: c.id, id: request_id })
+            }
+            true
+        },
+        .Interrupt { request_id } => {
+            if c.auth_subs.contains(request_id) {
+                c.auth_subs.retain { id => id != request_id }
+                if move hub_get_auth(hub) is .Some(a) {
+                    a.unsubscribe_access(c.id, request_id)
+                    a.release()
+                }
+                return true
+            }
+            c.wants_acks.retain { id => id != request_id }
+            ws_send_event(sink, shape.Event.Cancelled { conn: c.id, id: request_id })
+            true
+        },
+        .Request { id, tag, payload } => {
+            let lacking = missing_grant(c.grants, tag, payload)
+            if !lacking.is_empty() {
+                return ws_conn_queue_frame(mut c, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, build_fail(id, lacking_json(lacking)), .None))
+            }
+            if tag == "subscribeAuthAccess" {
+                let auth_opt = hub_get_auth(hub)
+                if move auth_opt is .Some(a) {
+                    let snap = a.subscribe_access(c.id, id, c.session_id)
+                    a.release()
+                    c.auth_subs.push(id)
+                    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, build_chunk(id, "[${snap}]"), .None)
+                    return ws_conn_queue_frame(mut c, move frame)
+                }
+                return true
+            }
+            if tag == "terminal.attach" || tag == "terminal.observe" { c.wants_acks.push(id) }
+            ws_send_event(sink, shape.Event.Request { conn: c.id, id, tag, payload })
+            true
+        },
+        .Ignored => true,
+    }
+}
+
+/// Parses as many RFC 6455 frames as possible from `c.rx`.
+/// Returns `false` if the connection must be closed.
+priv fn ws_drain_frames(mut c: WsConn, hub: Hub, sink: std.sync.Sink<shape.Event>) -> bool needs { std.sys.Clock } {
+    loop {
+        if c.rx.len() == 0u64 { return true }
+        let dec = http.ws_decode_frame(c.rx.view_of(), MAX_INBOUND_MESSAGE_BYTES)
+        match move dec {
+            .Incomplete => return true,
+            .TooLarge { len: _, max: _ } => {
+                let _ = ws_send_close_frame(mut c, 1009u16)
+                return false
+            },
+            .Malformed => {
+                let _ = ws_send_close_frame(mut c, 1002u16)
+                return false
+            },
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                // RFC 6455 §5.1: client-to-server frames must be masked.
+                if !frame.masked {
+                    let _ = ws_send_close_frame(mut c, 1002u16)
+                    return false
+                }
+                let op = frame.opcode
+                if op == http.WS_OPCODE_PING {
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                    if !ws_conn_queue_frame(mut c, move pong) { return false }
+                } else if op == http.WS_OPCODE_PONG {
+                    // Nothing to do for unsolicited pongs.
+                } else if op == http.WS_OPCODE_CLOSE {
+                    let _ = ws_send_close_frame(mut c, 1000u16)
+                    return false
+                } else if op == http.WS_OPCODE_TEXT || op == http.WS_OPCODE_BINARY {
+                    if c.frag_active {
+                        let _ = ws_send_close_frame(mut c, 1002u16)
+                        return false
+                    }
+                    if frame.fin {
+                        if op == http.WS_OPCODE_TEXT {
+                            let text = std.text.from_utf8_slice(frame.payload.view_of()) ?? {
+                                let _ = ws_send_close_frame(mut c, 1007u16)
+                                return false
+                            }
+                            if !ws_handle_text_message(mut c, hub, sink, text) { return false }
+                        }
+                    } else {
+                        c.frag_active = true
+                        c.frag_opcode = op
+                        c.frag_buf.clear()
+                        c.frag_buf.push_bytes(frame.payload.view_of())
+                    }
+                } else if op == http.WS_OPCODE_CONTINUATION {
+                    if !c.frag_active {
+                        let _ = ws_send_close_frame(mut c, 1002u16)
+                        return false
+                    }
+                    let plen = frame.payload.len()
+                    if plen > MAX_INBOUND_MESSAGE_BYTES || c.frag_buf.len() > MAX_INBOUND_MESSAGE_BYTES - plen {
+                        c.frag_buf.clear()
+                        let _ = ws_send_close_frame(mut c, 1009u16)
+                        return false
+                    }
+                    c.frag_buf.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        let fop = c.frag_opcode
+                        c.frag_active = false
+                        if fop == http.WS_OPCODE_TEXT {
+                            let valid = std.bytes.is_valid_utf8(c.frag_buf.view_of())
+                            if !valid {
+                                c.frag_buf.clear()
+                                let _ = ws_send_close_frame(mut c, 1007u16)
+                                return false
+                            }
+                            let text = std.bytes.to_str(c.frag_buf.view_of()) ?? ""
+                            c.frag_buf.clear()
+                            if !ws_handle_text_message(mut c, hub, sink, text) { return false }
+                        } else {
+                            c.frag_buf.clear()
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Reads all currently available bytes from `c.duplex` and processes complete WS frames.
+/// Returns `(c, alive)` where `alive == false` means the connection ended or must close.
+priv fn ws_conn_read(move c: WsConn, hub: Hub, sink: std.sync.Sink<shape.Event>) -> (WsConn, bool) needs { std.sys.Net, std.sys.Clock } {
+    loop (cur: WsConn = move c) {
+        if cur.rx.len() > MAX_INBOUND_MESSAGE_BYTES + 14u64 {
+            let _ = ws_send_close_frame(mut cur, 1009u16)
+            return (move cur, false)
+        }
+        let WsConn {
+            id, session_id, grants, duplex, rx, tx, tx_head, tx_queued_bytes, tx_offset,
+            wants_acks, auth_subs, frag_active, frag_opcode, frag_buf, closed_sent, want_close_after_flush, interest_write,
+        } = move cur
+        let (next_dup, flow) = http.Duplex.read(move duplex, mut rx, WS_READ_CHUNK)
+        let rebuilt = WsConn {
+            id, session_id, grants, duplex: move next_dup, rx, tx, tx_head, tx_queued_bytes, tx_offset,
+            wants_acks, auth_subs, frag_active, frag_opcode, frag_buf, closed_sent, want_close_after_flush, interest_write,
+        }
+        match flow {
+            .Moved { n: _ } => {
+                if !ws_drain_frames(mut rebuilt, hub, sink) { return (move rebuilt, false) }
+                continue(move rebuilt)
+            },
+            .Blocked => return (move rebuilt, true),
+            .Ended => return (move rebuilt, false),
+            .Failed { error: _ } => return (move rebuilt, false),
+        }
+    }
+}
+
+priv fn ws_find_conn(conns: [WsConn], id: u64) -> i64 {
+    for i in 0u64..conns.len() {
+        if conns[i].id == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn ws_accept_upgrades(
+    mut p: std.sys.Poller,
+    pending: std.sync.Channel<PendingUpgrade>,
+    hub: Hub,
+    sink: std.sync.Sink<shape.Event>,
+    mut conns: Vec<WsConn>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let up = match pending.try_recv() {
+            .Ok(u) => u,
+            .Err(_) => return,
+        }
+        let PendingUpgrade { conn, session_id, detached } = move up
+        let dup = http.Duplex.from_detached(move detached)
+        let fd = dup.fd()
+        let reg_ok = (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: conn }, ws_interest(false))).is_ok()
+        if !reg_ok {
+            dup.close()
+            hub_remove_conn(hub, conn)
+            ws_send_event(sink, shape.Event.Opened { conn })
+            ws_send_event(sink, shape.Event.Closed { conn })
+            continue
+        }
+        let grants = ""
+        if move hub_get_auth(hub) is .Some(a) {
+            grants = auth_on_ws_open(a, conn, session_id, hub)
+            a.release()
+        }
+        let c = WsConn {
+            id: conn,
+            session_id,
+            grants,
+            duplex: move dup,
+            rx: std.bytes.Bytes.new(),
+            tx: [],
+            tx_head: 0u64,
+            tx_queued_bytes: 0u64,
+            tx_offset: 0u64,
+            wants_acks: [],
+            auth_subs: [],
+            frag_active: false,
+            frag_opcode: 0u8,
+            frag_buf: std.bytes.Bytes.new(),
+            closed_sent: false,
+            want_close_after_flush: false,
+            interest_write: false,
+        }
+        ws_send_event(sink, shape.Event.Opened { conn })
+        // Process any pipelined frame bytes that arrived alongside the HTTP Upgrade request.
+        let (c2, keep) = ws_conn_read(move c, hub, sink)
+        if keep {
+            let (c3, ok_flush) = ws_conn_flush(move c2)
+            if ok_flush {
+                ws_conn_update_interest(mut p, mut c3)
+                conns.push_linear(move c3)
+            } else {
+                ws_conn_close_and_drop(mut p, hub, sink, move c3)
+            }
+        } else {
+            // Try flushing a pending Close frame before dropping.
+            let (c3, _) = ws_conn_flush(move c2)
+            ws_conn_close_and_drop(mut p, hub, sink, move c3)
+        }
+    }
+}
+
+priv fn ws_take_conn(mut conns: Vec<WsConn>, idx: u64) -> WsConn fails { std.NotFound } {
+    let last = conns.len() - 1u64
+    let tail = conns.pop_linear()?
+    if idx < last {
+        std.mem.replace(mut conns[idx], move tail)
+    } else {
+        move tail
+    }
+}
+
+priv fn ws_process_dirty(
+    mut p: std.sys.Poller,
+    hub: Hub,
+    sink: std.sync.Sink<shape.Event>,
+    mut conns: Vec<WsConn>,
+    dirty: [u64],
+) needs { std.sys.Poll, std.sys.Net } {
+    for di in 0u64..dirty.len() {
+        let id = dirty[di]
+        let idx = ws_find_conn(conns.view_of(), id)
+        if idx < 0i64 { continue }
+        let u_idx = idx.to_u64()
+        let c = (try ws_take_conn(mut conns, u_idx)).ok() ?? continue
+        let frames: Vec<std.bytes.Bytes> = []
+        let closing = hub_drain_conn(hub, id, mut frames)
+        if closing {
+            ws_conn_close_and_drop(mut p, hub, sink, move c)
+            continue
+        }
+        let queued_ok = for fi in 0u64..frames.len() {
+            if !ws_conn_queue_frame(mut c, frames[fi].clone()) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !queued_ok {
+            ws_conn_close_and_drop(mut p, hub, sink, move c)
+            continue
+        }
+        let (c2, flush_ok) = ws_conn_flush(move c)
+        if !flush_ok {
+            ws_conn_close_and_drop(mut p, hub, sink, move c2)
+        } else {
+            ws_conn_update_interest(mut p, mut c2)
+            conns.push_linear(move c2)
+        }
+    }
+}
+
+/// Thread entry for the WebSocket poller loop.
+priv fn ws_loop_main(
+    pending: std.sync.Channel<PendingUpgrade>,
+    hub: Hub,
+    sink: std.sync.Sink<shape.Event>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let p = match (try std.sys.Poll.open()) {
+        .Ok(poller) => poller,
+        .Err(_) => return,
+    }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let waker = match (try p.waker(std.sys.Token { raw: WS_WAKE_TOKEN })) {
+        .Ok(w) => w,
+        .Err(_) => return,
+    }
+    hub_set_waker(hub, move waker)
+    defer hub_clear_waker(hub)
+
+    let conns: Vec<WsConn> = Vec.new_linear<WsConn>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(WS_EVENT_BATCH)
+
+    // Drain any upgrades that arrived before the waker was installed.
+    ws_accept_upgrades(mut p, pending, hub, sink, mut conns)
+
+    loop {
+        let _ = try std.sys.Poll.wait(mut p, mut events, .None)
+        let woke = false
+        for ei in 0u64..events.len() {
+            let ev = events[ei]
+            let tok = ev.token.raw
+            if tok == WS_WAKE_TOKEN {
+                woke = true
+                continue
+            }
+            let idx = ws_find_conn(conns.view_of(), tok)
+            if idx < 0i64 { continue }
+            let u_idx = idx.to_u64()
+            let c0 = (try ws_take_conn(mut conns, u_idx)).ok() ?? continue
+            let (c1, alive) = if ev.readable {
+                ws_conn_read(move c0, hub, sink)
+            } else {
+                (move c0, true)
+            }
+            let (c2, alive2) = if alive && (ev.writable || c1.tx_head < c1.tx.len()) {
+                ws_conn_flush(move c1)
+            } else if !alive {
+                // Best-effort flush of any Close frame queued while reading.
+                let (cf, _) = ws_conn_flush(move c1)
+                (move cf, false)
+            } else {
+                (move c1, true)
+            }
+            let final_alive = alive2 && !(ev.error || ev.hangup)
+            if !final_alive {
+                ws_conn_close_and_drop(mut p, hub, sink, move c2)
+            } else {
+                ws_conn_update_interest(mut p, mut c2)
+                conns.push_linear(move c2)
+            }
+        }
+        if woke {
+            ws_accept_upgrades(mut p, pending, hub, sink, mut conns)
+            let drain = hub_take_dirty(hub)
+            if drain.dirty.len() > 0u64 {
+                ws_process_dirty(mut p, hub, sink, mut conns, drain.dirty.view_of())
+            }
+            if drain.stopping { break }
+        }
+    }
+
+    // Teardown: close every remaining connection so each emits Closed exactly once.
+    std.Vec.drain_with(move conns) { move c =>
+        ws_conn_close_and_drop(mut p, hub, sink, move c)
+    }
+    // Drain any last pending upgrades that raced with stop.
+    loop {
+        match pending.try_recv() {
+            .Ok(up) => {
+                let PendingUpgrade { conn, detached, .. } = move up
+                hub_remove_conn(hub, conn)
+                http.DetachedConn.close(move detached)
+                ws_send_event(sink, shape.Event.Opened { conn })
+                ws_send_event(sink, shape.Event.Closed { conn })
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv linear struct WsInit {
+    priv pending: std.sync.Channel<PendingUpgrade>,
+    priv sink: std.sync.Sink<shape.Event>,
+}
+
+priv fn ws_intake_new(hub: Hub) -> (WsIntake, std.sync.Channel<PendingUpgrade>) {
+    let ch: std.sync.Channel<PendingUpgrade> = std.sync.Channel.unbounded()
+    let intake = WsIntake { pending: ch.sink(), hub: hub.share() }
+    (intake, move ch)
+}
+
+priv fn ws_run_loop(
+    move pending: std.sync.Channel<PendingUpgrade>,
+    move hub: Hub,
+    move sink: std.sync.Sink<shape.Event>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    ws_loop_main(pending, hub, sink)
+    std.sync.Channel.close_drain(move pending) { move up =>
+        let PendingUpgrade { conn: _, detached, .. } = move up
+        http.DetachedConn.close(move detached)
+    }
+    hub.release()
+    sink.release()
+}

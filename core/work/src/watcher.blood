@@ -1,0 +1,408 @@
+/// Tells the UI when a project's files or branch changed, without polling.
+///
+/// Sends `shape.Event.Changed { cwd }` once changes have been quiet for 150 ms, or after 1 s
+/// if they never stop. While nothing changes the thread sleeps in the kernel: no timer runs.
+///
+/// Git folders are watched where they really are, so linked worktrees and projects that are a
+/// subfolder of a repository also notice commits and branch switches. Inside this file they
+/// have the names `.git` (HEAD, index) and `.git/refs/...`.
+namespace work
+
+const IN_MODIFY: u32 = 0x0000_0002u32
+const IN_ATTRIB: u32 = 0x0000_0004u32
+const IN_CLOSE_WRITE: u32 = 0x0000_0008u32
+const IN_MOVED_FROM: u32 = 0x0000_0040u32
+const IN_MOVED_TO: u32 = 0x0000_0080u32
+const IN_CREATE: u32 = 0x0000_0100u32
+const IN_DELETE: u32 = 0x0000_0200u32
+const IN_DELETE_SELF: u32 = 0x0000_0400u32
+const IN_MOVE_SELF: u32 = 0x0000_0800u32
+const IN_ONLYDIR: u32 = 0x0100_0000u32
+const IN_DONT_FOLLOW: u32 = 0x0200_0000u32
+const IN_EXCL_UNLINK: u32 = 0x0400_0000u32
+const IN_ISDIR: u32 = 0x4000_0000u32
+const IN_Q_OVERFLOW: u32 = 0x0000_4000u32
+const IN_IGNORED: u32 = 0x0000_8000u32
+
+const WATCH_MASK: u32 = IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MODIFY | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO | IN_DONT_FOLLOW | IN_ONLYDIR | IN_EXCL_UNLINK
+const INOTIFY_HDR: u64 = 16u64
+const NS_PER_MS: u64 = 1_000_000u64
+const SETTLE_NS: u64 = 150_000_000u64
+const MAX_SETTLE_NS: u64 = 1_000_000_000u64
+const WAIT_FOREVER: i32 = -1i32
+
+struct StopState {
+    stopped: bool,
+    /// Set to -1 before the descriptor closes, so a late `stop` can't touch a reused number.
+    ifd: i32,
+    /// A spare watch on `/`. Removing it queues an event, which wakes the sleeping thread.
+    wake_wd: i32,
+}
+
+/// Asks a `Watcher` to stop, also one that is still opening.
+pub linear struct StopHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<StopState>>,
+}
+
+pub fn StopHandle.new() -> StopHandle {
+    StopHandle { state: std.sync.Shared.new_mutex(StopState { stopped: false, ifd: -1i32, wake_wd: -1i32 }) }
+}
+
+pub fn StopHandle.share(h: StopHandle) -> StopHandle {
+    StopHandle { state: h.state.share() }
+}
+
+/// Whether the watcher is running, so changes are being reported.
+pub fn StopHandle.is_live(h: StopHandle) -> bool {
+    std.sync.Shared.with_mutex(h.state, { mut s => s.ifd >= 0i32 })
+}
+
+pub fn StopHandle.stop(h: StopHandle) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(h.state, { mut s =>
+        if !s.stopped {
+            s.stopped = true
+            std.sys.pal_watch_linux_rm_watch(s.ifd, s.wake_wd)
+        }
+    })
+}
+
+pub fn StopHandle.release(move h: StopHandle) {
+    let StopHandle { state } = move h
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Watches one project folder. If the system's watch limit is reached, `open` still succeeds
+/// with as many folders as fit and sets `limit_hit`.
+pub linear struct Watcher {
+    pub cwd: str,
+    pub limit_hit: bool,
+    pub watched_dirs: u64,
+    priv ifd: i32,
+    priv ep: i32,
+    priv state: std.sync.Shared<std.sync.Mutex<StopState>>,
+    priv wd_to_rel: Map<i32, str>,
+    priv ignored_dirs: Set<str>,
+    priv git_dir: Option<str>,
+    priv common_dir: Option<str>,
+}
+
+/// Opens a watcher for `cwd` and registers its folders before returning.
+pub fn Watcher.open(cwd: str) -> Watcher needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let stop: StopHandle = StopHandle.new()
+    let opened: Result<Watcher, WorkError> = try { Result.Ok(Watcher.open_with(cwd, stop)?) } catch { e => Result.Err(e) }
+    stop.release()
+    match move opened {
+        .Ok(w) => w,
+        .Err(e) => fail e,
+    }
+}
+
+/// Like `open`, with a stop handle made beforehand.
+pub fn Watcher.open_with(cwd: str, stop: StopHandle) -> Watcher needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    let real_cwd: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        e => fail io_error("resolve watch directory", e),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(real_cwd.clone())?
+    } catch {
+        e => fail io_error("stat watch directory", e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail make_error(.BadInput, "watch target is not a directory")
+    }
+    let handles: std.sys.LinuxWatchHandles = try {
+        std.sys.pal_watch_linux_open()?
+    } catch {
+        e => fail io_error("open file watcher", e),
+    }
+    let wake_wd: i32 = std.sys.pal_watch_linux_add_watch(handles.ifd, b"/", IN_DELETE_SELF)
+
+    std.sync.Shared.with_mutex(stop.state, { mut s =>
+        s.ifd = handles.ifd
+        s.wake_wd = wake_wd
+    })
+    let w: Watcher = Watcher {
+        cwd: real_cwd,
+        limit_hit: false,
+        watched_dirs: 0u64,
+        ifd: handles.ifd,
+        ep: handles.ep,
+        state: stop.state.share(),
+        wd_to_rel: Map.new(),
+        ignored_dirs: Set.new(),
+        git_dir: .None,
+        common_dir: .None,
+    }
+    w.find_git()
+    w.ignored_dirs = load_ignored_dirs(w.cwd, w.git_dir.is_some())
+    w.attach_git()
+    w.attach_tree("")
+    w
+}
+
+/// Returns a handle that stops `w.run(...)` from another thread.
+pub fn Watcher.stop_handle(w: Watcher) -> StopHandle {
+    StopHandle { state: w.state.share() }
+}
+
+/// What one batch of kernel events means for the watcher.
+struct Batch {
+    relevant: bool,
+    rules_changed: bool,
+    git_appeared: bool,
+    new_dirs: Vec<str>,
+}
+
+/// Runs until `StopHandle.stop()` is called or the sink closes, then closes everything.
+pub fn Watcher.run(move w: Watcher, move sink: std.sync.Sink<shape.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ev_buf: Vec<u8> = Vec.filled(65_536u64, 0u8)
+    let pending: bool = false
+    let first_ns: u64 = 0u64
+    let last_ns: u64 = 0u64
+    let todo: Batch = Batch { relevant: false, rules_changed: false, git_appeared: false, new_dirs: [] }
+
+    loop {
+        let stopped: bool = std.sync.Shared.with_mutex(w.state, { mut s => s.stopped })
+        if stopped { break }
+
+        let wait_ms: i32 = WAIT_FOREVER
+        if pending {
+            let now_ns: u64 = std.sys.Clock.now()
+            let quiet_at: u64 = last_ns + SETTLE_NS
+            let latest_at: u64 = first_ns + MAX_SETTLE_NS
+            let due_ns: u64 = if quiet_at < latest_at { quiet_at } else { latest_at }
+            if now_ns >= due_ns {
+                pending = false
+                w.catch_up(todo)
+                todo = Batch { relevant: false, rules_changed: false, git_appeared: false, new_dirs: [] }
+                if !(sink.send(shape.Event.Changed { cwd: w.cwd.clone() }) is .Ok) { break }
+                continue
+            }
+            wait_ms = ((due_ns - now_ns + NS_PER_MS - 1u64) / NS_PER_MS).to_i32()
+        }
+
+        // A failure here (not EINTR) can't be waited out, so stop instead of spinning.
+        let readable: bool = try {
+            std.sys.pal_watch_linux_wait(w.ep, wait_ms)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if !readable { continue }
+
+        todo.relevant = false
+        loop {
+            let n: i64 = std.sys.pal_watch_linux_read(w.ifd, mut ev_buf.items.slice_mut(0u64, ev_buf.len()))
+            if n <= 0i64 { break }
+            w.read_events(ev_buf.view_of()[0u64..n.to_u64()], mut todo)
+        }
+        if todo.relevant {
+            last_ns = std.sys.Clock.now()
+            if !pending {
+                pending = true
+                first_ns = last_ns
+            }
+        }
+    }
+
+    w.close()
+    std.sync.Sink.release(move sink)
+}
+
+/// Closes a `Watcher`. `run` does this itself.
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { ifd, ep, state, .. } = move w
+    std.sync.Shared.with_mutex(state, { mut s => s.ifd = -1i32 })
+    std.sys.pal_watch_linux_close(ifd, ep)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn Watcher.read_events(mut w: Watcher, data: [u8], mut todo: Batch) {
+    let at: u64 = 0u64
+    while at + INOTIFY_HDR <= data.len {
+        let mask: u32 = std.bytes.load_u32_le(data, at + 4u64)
+        let name_start: u64 = at + INOTIFY_HDR
+        let next: u64 = name_start + std.bytes.load_u32_le(data, at + 12u64).to_u64()
+        if next > data.len { break }
+        at = next
+        if (mask & IN_Q_OVERFLOW) != 0u32 {
+            // Events were lost: look at everything again.
+            todo.relevant = true
+            todo.rules_changed = true
+            continue
+        }
+        let wd: i32 = std.bytes.load_u32_le(data, name_start - INOTIFY_HDR).to_i32()
+        if (mask & IN_IGNORED) != 0u32 {
+            if w.wd_to_rel.remove(wd).is_some() { w.watched_dirs -= 1u64 }
+            continue
+        }
+        let .Some(rel_dir) = w.wd_to_rel.lookup(wd) else { continue }
+        let name_end: u64 = name_start
+        while name_end < next && data[name_end] != 0u8 { name_end += 1u64 }
+        let name: str = std.text.from_utf8_lossy(data[name_start..name_end])
+        let rel: str = if name.is_empty() {
+            rel_dir.clone()
+        } else if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            "$rel_dir/$name"
+        }
+        if !is_relevant(rel_dir, name, rel, w.ignored_dirs) { continue }
+        todo.relevant = true
+        if name == ".gitignore" { todo.rules_changed = true }
+        if (mask & (IN_CREATE | IN_MOVED_TO)) != 0u32 {
+            if rel == ".git" {
+                todo.git_appeared = true
+            } else if (mask & IN_ISDIR) != 0u32 {
+                todo.new_dirs.push(rel)
+            }
+        }
+    }
+}
+
+/// Starts watching folders that appeared in this burst. Asks Git about ignored folders once for
+/// the whole burst, so a build that creates 500 folders costs one process.
+priv fn Watcher.catch_up(mut w: Watcher, todo: Batch) needs { std.sys.Fs, std.sys.Process } {
+    if todo.git_appeared {
+        w.find_git()
+        w.attach_git()
+    }
+    if !todo.git_appeared && !todo.rules_changed && todo.new_dirs.len() == 0u64 { return }
+    w.ignored_dirs = load_ignored_dirs(w.cwd, w.git_dir.is_some())
+    if todo.rules_changed || todo.git_appeared {
+        w.attach_tree("")
+        w.attach_git()
+        return
+    }
+    for i in 0u64..todo.new_dirs.len() {
+        let rel: str = todo.new_dirs[i]
+        if should_watch(rel, w.ignored_dirs) { w.attach_tree(rel) }
+    }
+}
+
+priv fn Watcher.find_git(mut w: Watcher) needs { std.sys.Fs } {
+    let repo: Option<RepoInfo> = try { find_repo(w.cwd)? } catch { WorkError { .. } => .None }
+    match repo {
+        .Some(r) => {
+            w.git_dir = .Some(r.git_dir)
+            w.common_dir = .Some(r.common_dir)
+        },
+        .None => {
+            w.git_dir = .None
+            w.common_dir = .None
+        },
+    }
+}
+
+priv fn Watcher.attach_git(mut w: Watcher) needs { std.sys.Fs } {
+    if w.git_dir.is_none() { return }
+    let _ = w.add_dir(".git")
+    w.attach_tree(".git/refs")
+}
+
+/// Real path of a watched name. Git folders can be outside the project.
+priv fn Watcher.path_of(w: Watcher, rel: str) -> str {
+    if rel == ".git" {
+        return match w.git_dir { .Some(d) => d.clone(), .None => std.path.join(w.cwd, rel) }
+    }
+    if rel.starts_with(".git/") {
+        return match w.common_dir {
+            .Some(d) => std.path.join(d, rel[5u64..rel.len()].clone()),
+            .None => std.path.join(w.cwd, rel),
+        }
+    }
+    if rel.is_empty() { w.cwd.clone() } else { std.path.join(w.cwd, rel) }
+}
+
+/// Watches one folder. The kernel gives an already watched folder the same number, so doing it
+/// twice is harmless and corrects the name of a folder that was moved.
+priv fn Watcher.add_dir(mut w: Watcher, rel: str) -> bool needs { std.sys.Fs } {
+    let full: str = w.path_of(rel)
+    let full_bytes: Vec<u8> = std.bytes.of_str(full)
+    let wd: i32 = std.sys.pal_watch_linux_add_watch(w.ifd, full_bytes.view_of(), WATCH_MASK)
+    if wd >= 0i32 {
+        if !w.wd_to_rel.contains(wd) { w.watched_dirs += 1u64 }
+        w.wd_to_rel.insert(wd, rel.clone())
+        return true
+    }
+    // The folder may simply be gone. If it is still there, the watch limit was reached.
+    let still_dir: bool = try {
+        std.sys.Fs.stat(full)?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if still_dir { w.limit_hit = true }
+    false
+}
+
+priv fn Watcher.attach_tree(mut w: Watcher, start_rel: str) needs { std.sys.Fs } {
+    let stack: Vec<str> = [start_rel.clone()]
+    while stack.len() > 0u64 {
+        let rel: str = try { stack.pop()? } catch { NotFound {} => break }
+        if !w.add_dir(rel) { continue }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(w.path_of(rel))?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for i in 0u64..entries.len() {
+            if !(entries[i].kind is std.sys.FileKind.Dir) { continue }
+            let name: str = entries[i].name
+            let child: str = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+            if should_watch(child, w.ignored_dirs) { stack.push(child) }
+        }
+    }
+}
+
+/// Our own snapshots live here. Reacting to them would refresh the UI after every snapshot.
+priv fn is_own_ref(rel: str) -> bool {
+    rel == ".git/refs/blood-core" || rel.starts_with(".git/refs/blood-core/")
+}
+
+/// Whether a subfolder found while walking gets its own watch. `.git` is attached separately.
+priv fn should_watch(rel: str, ignored_dirs: Set<str>) -> bool {
+    if rel.starts_with(".git/refs/") { return !is_own_ref(rel) }
+    if rel == ".git" || rel.ends_with("/.git") { return false }
+    if rel == "node_modules" || rel.ends_with("/node_modules") { return false }
+    !is_ignored(rel, ignored_dirs)
+}
+
+/// True if `rel` or any folder above it is ignored by Git.
+priv fn is_ignored(rel: str, ignored_dirs: Set<str>) -> bool {
+    if ignored_dirs.contains(rel) { return true }
+    for i in 0u64..rel.len() {
+        if rel.byte(i) == '/' && ignored_dirs.contains(rel[0u64..i].clone()) { return true }
+    }
+    false
+}
+
+priv fn is_relevant(rel_dir: str, name: str, rel: str, ignored_dirs: Set<str>) -> bool {
+    if rel_dir == ".git" {
+        return name == "HEAD" || name == "index" || name == "packed-refs"
+    }
+    if rel.starts_with(".git/") { return !is_own_ref(rel) && !name.ends_with(".lock") }
+    if name == "node_modules" { return false }
+    !is_ignored(rel, ignored_dirs)
+}
+
+priv fn load_ignored_dirs(cwd: str, in_git_repo: bool) -> Set<str> needs { std.sys.Process } {
+    let set: Set<str> = Set.new()
+    if !in_git_repo { return set }
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], 16_777_216u64)?
+    } catch {
+        WorkError { .. } => return set,
+    }
+    if !(out.status is .Code(0)) { return set }
+    let parts: Vec<Vec<u8>> = split_nul(out.stdout.view_of())
+    for i in 0u64..parts.len() {
+        let p: [u8] = parts[i].view_of()
+        if p.len == 0u64 { continue }
+        let s: str = std.text.from_utf8_lossy(p)
+        if s.ends_with("/") {
+            set.insert(s[0u64..(s.len() - 1u64)].clone())
+        }
+    }
+    set
+}

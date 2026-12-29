@@ -1,0 +1,65 @@
+/// The configuration the screen follows: fixed facts, the user's settings and keyboard shortcuts.
+namespace coreapp
+
+pub struct Config {
+    pub settings: settings.Settings,
+    /// Screens to tell when something changes.
+    priv followers: Vec<(u64, u64)>,
+}
+
+pub fn Config.new(move settings: settings.Settings) -> Config { Config { settings, followers: [] } }
+
+pub fn Config.leave(mut c: Config, conn: u64, id: u64) { c.followers.retain { f => f.0 != conn || f.1 != id } }
+
+pub fn Config.leave_all(mut c: Config, conn: u64) { c.followers.retain { f => f.0 != conn } }
+
+/// Handles a request about the configuration. False when it is about something else.
+pub fn Config.request(mut c: Config, conn: u64, id: u64, tag: str, payload: str, fixed: Fixed, now: str, hub: link.Hub) -> bool needs { std.sys.Fs } {
+    match tag {
+        "subscribeServerConfig" => {
+            hub.chunk(conn, id, "[{\"version\":1,\"type\":\"snapshot\",\"config\":${c.whole(fixed, now)}}]")
+            c.followers.push((conn, id))
+        },
+        "server.getConfig" => hub.succeed(conn, id, c.whole(fixed, now)),
+        "server.getSettings" => hub.succeed(conn, id, c.settings.json()),
+        "server.updateSettings" | "server.upsertKeybinding" | "server.removeKeybinding" => {
+            let saved: Result<str, settings.SettingsError> = try {
+                Result.Ok(match tag {
+                    "server.updateSettings" => c.settings.update(payload)?,
+                    "server.upsertKeybinding" => c.settings.upsert_keybinding(payload)?,
+                    _ => c.settings.remove_keybinding(payload)?,
+                })
+            } catch { e => Result.Err(e) }
+            match saved {
+                .Ok(body) => {
+                    hub.succeed(conn, id, body)
+                    c.tell(if tag == "server.updateSettings" {
+                        "[{\"version\":1,\"type\":\"settingsUpdated\",\"payload\":{\"settings\":$body}}]"
+                    } else {
+                        "[{\"version\":1,\"type\":\"keybindingsUpdated\",\"payload\":$body}]"
+                    }, hub)
+                },
+                .Err(e) => hub.fail(conn, id, settings_failure(tag, c.settings.data_dir, e)),
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn Config.whole(c: Config, fixed: Fixed, now: str) -> str {
+    fixed.config(now, c.settings.json(), c.settings.keybindings_json())
+}
+
+/// Antigravity listed its models, or couldn't. They are kept, so the picker has them after a restart.
+pub fn Config.antigravity_models(c: Config, mut fixed: Fixed, options: str, problem: str, now: str, hub: link.Hub) needs { std.sys.Fs } {
+    if !options.is_empty() { let _ = try std.sys.Fs.write(models_file(c.settings.data_dir), std.bytes.of_str(options)) }
+    fixed.set_antigravity(options, problem)
+    c.tell("[{\"version\":1,\"type\":\"providerStatuses\",\"payload\":{\"providers\":${fixed.available(now)}}}]", hub)
+}
+
+fn models_file(data: str) -> str { std.path.join(data, "antigravity-models.json") }
+
+priv fn Config.tell(c: Config, values: str, hub: link.Hub) {
+    for f in c.followers { hub.chunk(f.0, f.1, values) }
+}

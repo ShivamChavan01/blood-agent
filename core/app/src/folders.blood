@@ -1,0 +1,211 @@
+/// Git state of the folders the screen is looking at.
+///
+/// Each folder is read once and then kept up to date by a file watcher, so opening another chat in
+/// the same project costs no Git process at all. A folder nobody looks at is only marked as stale.
+namespace coreapp
+
+/// Folders kept ready. The one unused for longest goes first.
+const MAX_FOLDERS: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum Wants { Status, Branch }
+
+struct Viewer {
+    conn: u64,
+    id: u64,
+    wants: Wants,
+    /// Still waiting for its first value.
+    fresh: bool,
+}
+
+linear struct Folder {
+    cwd: str,
+    token: u64,
+    viewers: Vec<Viewer>,
+    /// Raw JSON, empty until the first look is back.
+    local: str,
+    remote: str,
+    branch: str,
+    looking: bool,
+    /// Something changed since the last look started.
+    stale: bool,
+    used: u64,
+    stopper: work.StopHandle,
+    watcher: Option<std.sys.Thread<()>>,
+}
+
+pub linear struct Folders {
+    priv all: Vec<Folder>,
+    priv next: u64,
+    /// Watcher threads told to stop that may not have ended yet.
+    priv ending: Vec<std.sys.Thread<()>>,
+}
+
+pub fn Folders.new() -> Folders {
+    Folders { all: Vec.new_linear<Folder>(), next: 1u64, ending: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+/// A screen starts following `cwd`. A new folder gives back the handle its watcher must be opened with.
+pub fn Folders.follow(mut f: Folders, conn: u64, id: u64, cwd: str, wants: Wants, hub: link.Hub, jobs: std.sync.Sink<Job>) -> Option<work.StopHandle> needs { std.sys.Fs } {
+    f.next += 1u64
+    let viewer: Viewer = Viewer { conn, id, wants, fresh: true }
+    for i in 0u64..f.all.len() {
+        if f.all[i].cwd == cwd {
+            f.all[i].used = f.next
+            f.all[i].viewers.push(viewer)
+            if !f.all[i].local.is_empty() { tell(mut f.all[i], hub, false, false, false) }
+            if f.all[i].stale || f.all[i].local.is_empty() { look(mut f.all[i], jobs) }
+            return .None
+        }
+    }
+    f.make_room()
+    let stopper: work.StopHandle = work.StopHandle.new()
+    let for_watcher: work.StopHandle = stopper.share()
+    let folder: Folder = Folder {
+        cwd: cwd.clone(), token: f.next, viewers: [viewer], local: "", remote: "", branch: "",
+        looking: false, stale: false, used: f.next, stopper, watcher: .None,
+    }
+    look(mut folder, jobs)
+    f.all.push_linear(move folder)
+    .Some(move for_watcher)
+}
+
+/// Keeps the watcher's thread, so it can be waited for when the folder is dropped.
+pub fn Folders.watching(mut f: Folders, cwd: str, move thread: std.sys.Thread<()>) {
+    for i in 0u64..f.all.len() {
+        if f.all[i].cwd == cwd {
+            match std.mem.replace(mut f.all[i].watcher, .Some(move thread)) {
+                .Some(old) => f.ending.push_linear(move old),
+                .None => (),
+            }
+            return
+        }
+    }
+    f.ending.push_linear(move thread)
+}
+
+/// Files changed in `cwd`, or the screen asked for a fresh look.
+pub fn Folders.changed(mut f: Folders, cwd: str, jobs: std.sync.Sink<Job>) {
+    for i in 0u64..f.all.len() {
+        if f.all[i].cwd != cwd { continue }
+        if f.all[i].viewers.len() == 0u64 { f.all[i].stale = true } else { look(mut f.all[i], jobs) }
+    }
+}
+
+/// A look is back. Only what really changed goes to the screens.
+pub fn Folders.looked(mut f: Folders, token: u64, body: str, failed: bool, hub: link.Hub, jobs: std.sync.Sink<Job>) {
+    for i in 0u64..f.all.len() {
+        if f.all[i].token != token { continue }
+        f.all[i].looking = false
+        if failed {
+            for v in 0u64..f.all[i].viewers.len() { hub.die(f.all[i].viewers[v].conn, f.all[i].viewers[v].id, body) }
+            f.all[i].viewers.clear()
+            f.all[i].stale = true
+            return
+        }
+        let local: str = raw_field(body, "local")
+        let remote: str = raw_field(body, "remote")
+        let branch: str = raw_field(body, "branch")
+        let new_local: bool = local != f.all[i].local
+        let new_remote: bool = remote != f.all[i].remote
+        let new_branch: bool = branch != f.all[i].branch
+        f.all[i].local = local
+        f.all[i].remote = remote
+        f.all[i].branch = branch
+        tell(mut f.all[i], hub, new_local, new_remote, new_branch)
+        // Without a watcher nothing tells us about later changes, so never trust the saved state.
+        let unwatched: bool = !f.all[i].stopper.is_live()
+        if f.all[i].stale && f.all[i].viewers.len() > 0u64 { look(mut f.all[i], jobs) }
+        if unwatched { f.all[i].stale = true }
+        return
+    }
+}
+
+/// Request `id` of `conn` is over.
+pub fn Folders.leave(mut f: Folders, conn: u64, id: u64) {
+    for i in 0u64..f.all.len() { f.all[i].viewers.retain { v => v.conn != conn || v.id != id } }
+}
+
+/// The whole connection is gone.
+pub fn Folders.leave_all(mut f: Folders, conn: u64) {
+    for i in 0u64..f.all.len() { f.all[i].viewers.retain { v => v.conn != conn } }
+}
+
+pub fn Folders.close(move f: Folders) needs { std.sys.Fs } {
+    let Folders { all, ending, .. } = move f
+    std.Vec.drain_with(move all) { move folder =>
+        match drop_folder(move folder) {
+            .Some(t) => std.sys.Thread.join(move t),
+            .None => (),
+        }
+    }
+    std.Vec.drain_with(move ending) { move t => std.sys.Thread.join(move t) }
+}
+
+priv fn Folders.make_room(mut f: Folders) needs { std.sys.Fs } {
+    if f.all.len() < MAX_FOLDERS { return }
+    let oldest: Option<u64> = .None
+    for i in 0u64..f.all.len() {
+        if f.all[i].viewers.len() > 0u64 { continue }
+        let older: bool = match oldest { .Some(o) => f.all[i].used < f.all[o].used, .None => true }
+        if older { oldest = .Some(i) }
+    }
+    let .Some(at) = oldest else { return }
+    let last: Folder = try { f.all.pop_linear()? } catch { _ => return }
+    let gone: Folder = if at < f.all.len() { std.mem.replace(mut f.all[at], move last) } else { move last }
+    match drop_folder(move gone) {
+        .Some(t) => f.ending.push_linear(move t),
+        .None => (),
+    }
+    f.join_ended()
+}
+
+/// Joins the threads that have ended. Joining the others would make the owner wait.
+priv fn Folders.join_ended(mut f: Folders) {
+    let waiting: Vec<std.sys.Thread<()>> = std.mem.replace(mut f.ending, Vec.new_linear<std.sys.Thread<()>>())
+    std.Vec.drain_with(move waiting) { move t =>
+        if t.is_finished() { std.sys.Thread.join(move t) } else { f.ending.push_linear(move t) }
+    }
+}
+
+/// Stops the folder's watcher and gives back its thread.
+priv fn drop_folder(move folder: Folder) -> Option<std.sys.Thread<()>> needs { std.sys.Fs } {
+    let Folder { stopper, watcher, .. } = move folder
+    stopper.stop()
+    stopper.release()
+    move watcher
+}
+
+/// At most one look runs per folder. Changes during it lead to one more, not one each.
+priv fn look(mut folder: Folder, jobs: std.sync.Sink<Job>) {
+    if folder.looking {
+        folder.stale = true
+        return
+    }
+    folder.looking = true
+    folder.stale = false
+    let _ = jobs.send(Job.Look { cwd: folder.cwd.clone(), token: folder.token })
+}
+
+priv fn tell(mut folder: Folder, hub: link.Hub, local: bool, remote: bool, branch: bool) {
+    for i in 0u64..folder.viewers.len() {
+        let v: Viewer = folder.viewers[i]
+        match v.wants {
+            .Branch => if v.fresh || branch { hub.chunk(v.conn, v.id, "[${folder.branch}]") },
+            .Status => {
+                if v.fresh {
+                    hub.chunk(v.conn, v.id, "[{\"_tag\":\"snapshot\",\"local\":${folder.local},\"remote\":${folder.remote}}]")
+                } else {
+                    if local { hub.chunk(v.conn, v.id, "[{\"_tag\":\"localUpdated\",\"local\":${folder.local}}]") }
+                    if remote { hub.chunk(v.conn, v.id, "[{\"_tag\":\"remoteUpdated\",\"remote\":${folder.remote}}]") }
+                }
+            },
+        }
+        folder.viewers[i].fresh = false
+    }
+}
+
+priv fn raw_field(body: str, name: str) -> str {
+    let raw: Option<str> = try { Option.Some(std.text.from_utf8_lossy(std.json.Cursor.new(body).field(name)?.raw()?)) } catch { _ => .None }
+    raw ?? "null"
+}

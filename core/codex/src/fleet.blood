@@ -1,0 +1,87 @@
+/// Runs Codex as one `codex app-server` process that serves every chat thread, started when first
+/// needed and closed when nothing has run for a while. Everything is reported as
+/// `shape.Event.Agent` on the sink given to `Fleet.new`. Linux only.
+namespace codex
+
+/// The conversations. Calls only queue a message, so they return at once. Ends with `close`.
+pub linear struct Fleet {
+    priv tx: std.sync.Sink<Inbox>,
+    priv manager: std.sys.Thread<()>,
+}
+
+pub fn Fleet.new(move config: Config, move sink: std.sync.Sink<shape.Event>) -> Fleet needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let inbox = std.sync.Channel.new<Inbox>(0)
+    let tx = inbox.sink()
+    let post = Post { config, events: sink, inbox }
+    match std.sys.Thread.spawn(move post, { move p => manage(move p) }) {
+        .Ok(manager) => Fleet { tx, manager },
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failure
+            let Post { config: _, events, inbox } = move arg
+            std.sync.Sink.release(move tx)
+            std.sync.Sink.release(move events)
+            std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
+            fail error.clone()
+        },
+    }
+}
+
+priv fn Fleet.post(f: Fleet, move item: Inbox) {
+    let _ = f.tx.send(move item)
+}
+
+/// Starts Codex and loads the thread's conversation, ahead of a message.
+pub fn Fleet.warm(f: Fleet, move spec: Spec) {
+    f.post(.Warm { spec })
+}
+
+/// Sends a message, starting Codex as needed. While a turn runs it waits for that one to end.
+/// Every call gets exactly one `Finished`.
+pub fn Fleet.say(f: Fleet, move spec: Spec, prompt: str) {
+    f.say_with(move spec, prompt, "[]")
+}
+
+/// Sends a message with a JSON array of T3 `ChatAttachment` objects.
+pub fn Fleet.say_with(f: Fleet, move spec: Spec, prompt: str, attachments: str) {
+    f.post(.Say { spec, prompt: prompt.clone(), attachments: attachments.clone() })
+}
+
+/// Answers an `Asked`. For `AskUserQuestion` an allowed answer carries the answers as a JSON
+/// object. Codex takes no reason for a refusal on v2 approvals; legacy approvals pass `message`.
+pub fn Fleet.answer(f: Fleet, thread: str, request: str, allow: bool, message: str) {
+    f.post(.Answer { thread: thread.clone(), request: request.clone(), allow, message: message.clone() })
+}
+
+/// Allows an `Asked` for the rest of the session.
+pub fn Fleet.allow_for_session(f: Fleet, thread: str, request: str) {
+    f.post(.AllowForSession { thread: thread.clone(), request: request.clone() })
+}
+
+/// Sends `prompt` into the running turn. If the turn has not started in Codex yet, it is sent
+/// once Codex names it. Reports the outcome as `ToolDone { item: "steer:<message>", failed }`.
+pub fn Fleet.steer(f: Fleet, thread: str, message: str, prompt: str) {
+    f.steer_with(thread, message, prompt, "[]")
+}
+
+/// Sends `prompt` and `attachments` JSON array into the running turn.
+pub fn Fleet.steer_with(f: Fleet, thread: str, message: str, prompt: str, attachments: str) {
+    f.post(.Steer { thread: thread.clone(), message: message.clone(), prompt: prompt.clone(), attachments: attachments.clone() })
+}
+
+/// Stops the running turn.
+pub fn Fleet.stop(f: Fleet, thread: str) {
+    f.post(.Stop { thread: thread.clone() })
+}
+
+/// Stops the thread's work and drops its conversation from memory.
+pub fn Fleet.forget(f: Fleet, thread: str) {
+    f.post(.Forget { thread: thread.clone() })
+}
+
+/// Ends Codex and everything it started. Returns once they are gone.
+pub fn Fleet.close(move f: Fleet) {
+    f.post(.Close)
+    let Fleet { tx, manager } = move f
+    std.sys.Thread.join(move manager)
+    std.sync.Sink.release(move tx)
+}

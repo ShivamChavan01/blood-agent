@@ -1,0 +1,140 @@
+/// Handles ACP `fs/read_text_file` requests with the same limits and workspace containment rules
+/// as T3 Code's `AntigravityClientFiles.ts`:
+/// - resolves symlinks on existing ancestors and final target
+/// - requires target inside `allowed_roots` (`cwd`, `extra_roots`, `attachments_dir`)
+/// - regular files only, max 8 MiB
+/// - strict UTF-8, rejects NUL bytes
+/// - 1-based `line` and `limit` (line count)
+namespace acp
+
+priv const CLIENT_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+pub enum ClientFileError {
+    NotFound { message: str },
+    InvalidParams { message: str },
+    Internal { message: str },
+}
+
+priv fn is_inside_root(root: str, candidate: str) -> bool {
+    let rel = std.path.relative(root, candidate)
+    rel.is_empty() || (rel != ".." && !rel.starts_with("../") && !std.path.is_abs(rel))
+}
+
+/// Resolves `request_path` against `cwd` and canonicalizes existing ancestors so symlinks
+/// cannot escape `allowed_roots`.
+priv fn resolve_client_file_path(cwd: str, allowed_roots: Vec<str>, request_path: str) -> str needs { std.sys.Fs } fails { ClientFileError } {
+    if request_path.is_empty() || has_nul_byte(request_path) {
+        fail .InvalidParams { message: "Path '$request_path' is outside the session workspace." }
+    }
+    let resolved = if std.path.is_abs(request_path) {
+        std.path.normalize(request_path)
+    } else if !cwd.is_empty() {
+        std.path.normalize(std.path.join(cwd, request_path))
+    } else {
+        fail .InvalidParams { message: "Path '$request_path' is outside the session workspace." }
+    }
+    let real = canonicalize_allowing_missing(resolved, request_path)?
+    let inside = for root in allowed_roots {
+        if root.is_empty() { continue }
+        let real_root = (try std.sys.Fs.resolve(root)).ok() ?? std.path.normalize(root)
+        if is_inside_root(real_root, real) { break true }
+    } else {
+        false
+    }
+    if !inside {
+        fail .InvalidParams { message: "Path '$request_path' is outside the session workspace." }
+    }
+    real
+}
+
+priv fn canonicalize_allowing_missing(resolved: str, raw_path: str) -> str needs { std.sys.Fs } fails { ClientFileError } {
+    let candidate = resolved.clone()
+    let missing: Vec<str> = []
+    loop {
+        if (try std.sys.Fs.resolve(candidate)).ok() is .Some(canon) {
+            let out = canon
+            let i = missing.len()
+            while i > 0 {
+                i -= 1
+                out = std.path.join(out, missing[i])
+            }
+            return out
+        }
+        // Only walk up past entries that genuinely don't exist; never past dangling/unreadable links.
+        let exists = (try std.sys.Fs.exists(candidate)).ok() ?? true
+        let link_target: Option<str> = (try std.sys.Fs.read_link(candidate)).ok()
+        let parent_opt: Option<str> = (try std.path.parent(candidate)).ok()
+        let .Some(parent) = parent_opt else {
+            fail .InvalidParams { message: "Path '$raw_path' is outside the session workspace." }
+        }
+        if exists || link_target.is_some() || parent == candidate {
+            fail .InvalidParams { message: "Path '$raw_path' is outside the session workspace." }
+        }
+        let name = (try std.path.file_name(candidate)).ok() ?? ""
+        missing.push(name)
+        candidate = parent
+    }
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// Reads a text file on behalf of the ACP agent, returning a JSON-RPC result or error line.
+pub fn handle_read_text_file(
+    rpc: str,
+    cwd: str,
+    allowed_roots: Vec<str>,
+    path: str,
+    line: Option<u64>,
+    limit: Option<u64>,
+) -> str needs { std.sys.Fs } {
+    try {
+        let content = read_client_text_file(cwd, allowed_roots, path, line, limit)?
+        "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"result\":{\"content\":${json_string(content)}}}\n"
+    } catch {
+        ClientFileError.NotFound { message } => error_line(rpc, -32002, message),
+        ClientFileError.InvalidParams { message } => error_line(rpc, -32602, message),
+        ClientFileError.Internal { message } => error_line(rpc, -32603, message),
+    }
+}
+
+pub fn read_client_text_file(
+    cwd: str,
+    allowed_roots: Vec<str>,
+    path: str,
+    line: Option<u64>,
+    limit: Option<u64>,
+) -> str needs { std.sys.Fs } fails { ClientFileError } {
+    let file_path = resolve_client_file_path(cwd, allowed_roots, path)?
+    let st = try { std.sys.Fs.stat(file_path)? } catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "File '$path' not found." },
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > CLIENT_FILE_MAX_BYTES {
+        fail .InvalidParams { message: "File '$path' is not a readable text file under $CLIENT_FILE_MAX_BYTES bytes." }
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded(file_path, CLIENT_FILE_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => fail .Internal { message: "Could not read '$path'." },
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail .InvalidParams { message: "File '$path' is not a UTF-8 text file." },
+    }
+    if has_nul_byte(text) {
+        fail .InvalidParams { message: "File '$path' contains binary data." }
+    }
+    if line.is_none() && limit.is_none() { return text }
+    let lines = text.split("\n")
+    let one_based = line ?? 1
+    let start: u64 = if one_based > 0 { one_based - 1 } else { 0 }
+    if start >= lines.len() { return "" }
+    let end = match limit {
+        .Some(n) => if start + n < lines.len() { start + n } else { lines.len() },
+        .None => lines.len(),
+    }
+    let slice: Vec<str> = []
+    for i in start..end { slice.push(lines[i].clone()) }
+    std.text.join(slice, "\n")
+}

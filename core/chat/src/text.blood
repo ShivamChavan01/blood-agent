@@ -1,0 +1,56 @@
+/// Small text helpers: times, JSON strings, lengths as the screen counts them.
+namespace chat
+
+/// `ms` since 1970 as `2026-12-28T13:08:40.231Z`.
+fn iso(ms: i64) -> str {
+    let clamped = if ms < 0 { 0 } else { ms }
+    let day = clamped / 86_400_000
+    let rest = clamped - day * 86_400_000
+    let date = std.time.civil_from_days(day)
+    let out = ""
+    std.text.push_i64(mut out, date.year.to_i64())
+    push_part(mut out, "-", date.month.to_i64(), 2)
+    push_part(mut out, "-", date.day.to_i64(), 2)
+    push_part(mut out, "T", rest / 3_600_000, 2)
+    push_part(mut out, ":", rest / 60_000 % 60, 2)
+    push_part(mut out, ":", rest / 1000 % 60, 2)
+    push_part(mut out, ".", rest % 1000, 3)
+    out.push("Z")
+    out
+}
+
+priv fn push_part(mut out: str, lead: str, value: i64, width: u64) {
+    out.push(lead)
+    let digits = "${value}"
+    for _ in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+/// `s` as a JSON string, quotes included.
+fn quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// How many UTF-16 units `s` takes, which is how JavaScript measures a string.
+fn utf16_units(s: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..s.len() {
+        let byte = s.byte(i)
+        if byte < 0x80 || byte >= 0xC0 { units += 1 }
+        if byte >= 0xF0 { units += 1 }
+    }
+    units
+}
+
+/// `s` cut to at most `max` bytes without splitting a character.
+fn clip(s: str, max: u64) -> str {
+    let out = ""
+    if s.len() <= max {
+        out.push(s)
+    } else {
+        out.push(s[0..s.floor_char_boundary(max)])
+    }
+    out
+}

@@ -1,0 +1,376 @@
+/// The threads of the app. One thread owns a `Chat`; nothing here blocks on more than its own
+/// database, and no time is read: callers pass `now` in milliseconds.
+///
+/// Memory holds the thread list and, for running turns, the text still being written. Timelines
+/// stay in the database and are read when a screen asks.
+namespace chat
+
+/// How long streamed text may wait before it is saved.
+const SAVE_EVERY_MS: i64 = 250
+
+/// Added to the saved sequence on open, past anything sent after the last save.
+const SEQUENCE_STEP: u64 = 1_000_000
+
+pub linear struct Chat {
+    priv db: bsqlite.Database,
+    rows: Map<str, Row>,
+    projects: Vec<ProjectShell>,
+    /// Names this database, so a screen never resumes against another one.
+    log_id: str,
+    /// Keeps ids made by this run apart from every earlier run's.
+    boot: str,
+    counter: u64,
+    seq: u64,
+    seq_saved: u64,
+    staged: Map<str, Staged>,
+    dirty_rows: Set<str>,
+    dirty_projects: Set<str>,
+    /// Large tool outputs waiting to be written: thread, item, text.
+    outputs: Vec<(str, str, str)>,
+    receipts: Vec<(str, bool, str)>,
+    forgotten: Vec<str>,
+    /// Threads whose open text is ahead of the database.
+    streaming: Set<str>,
+    changes: Vec<Change>,
+    shell_dirty: Set<str>,
+    last_commit: i64,
+    /// The provider of each thread, which its events carry.
+    drivers: Map<str, str>,
+    /// Deleted projects still to be removed from the database.
+    forgotten_projects: Vec<str>,
+    /// Staged `(thread, attachment_id)` references waiting to be saved.
+    attachment_refs: Vec<(str, str)>,
+    /// Next FTS5 doc id to assign on insert.
+    next_doc_id: i64,
+    /// Threads whose title needs updating in `search_fts`.
+    dirty_titles: Set<str>,
+    /// Completed user/assistant messages waiting to be indexed in `search_fts`.
+    search_msgs: Vec<SearchMsgUpdate>,
+    /// Root thread id remembered for deleted threads so `thread_family` can still resolve them.
+    deleted_roots: Map<str, str>,
+    /// Where attached files are, to name them to an agent that wasn't there.
+    pub attachments_dir: str,
+    /// Where the text goes that doesn't fit into what an agent is told.
+    pub earlier_dir: str,
+}
+
+/// Open or create the database at `path`. Turns that were running are marked interrupted.
+pub fn Chat.open(path: str, now: i64) -> Chat needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let db = bsqlite.Database.open_rw(path)?
+    let chat = Chat {
+        db: move db,
+        rows: Map.new(),
+        projects: [],
+        log_id: "",
+        boot: "${now}",
+        counter: 0,
+        seq: 0,
+        seq_saved: 0,
+        staged: Map.new(),
+        dirty_rows: Set.new(),
+        dirty_projects: Set.new(),
+        outputs: [],
+        receipts: [],
+        forgotten: [],
+        streaming: Set.new(),
+        changes: [],
+        shell_dirty: Set.new(),
+        last_commit: now,
+        drivers: Map.new(),
+        attachments_dir: "",
+        earlier_dir: "",
+        forgotten_projects: [],
+        attachment_refs: [],
+        next_doc_id: 0,
+        dirty_titles: Set.new(),
+        search_msgs: [],
+        deleted_roots: Map.new(),
+    }
+    errdefer Chat.close(move chat)
+    load(mut chat, now)?
+    chat
+}
+
+priv fn load(mut chat: Chat, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    create_schema(mut chat.db)?
+    migrate_schema(mut chat.db)?
+    chat.next_doc_id = migrate_search_v3(mut chat.db)?
+    let saved_log = column(mut chat.db, "SELECT value FROM meta WHERE key = 'log'", [])?
+    let saved_seq = column(mut chat.db, "SELECT value FROM meta WHERE key = 'seq'", [])?
+    chat.log_id = saved_log.get_cloned(0) ?? "log-${now}"
+    if saved_log.len() != 0 {
+        let last = saved_seq.get_cloned(0) ?? "0"
+        chat.seq = (try std.num.parse_u64(last)).ok().unwrap_or(0) + SEQUENCE_STEP
+    } else {
+        put_keyed(mut chat.db, "meta", "log", chat.log_id)?
+    }
+    chat.seq_saved = chat.seq
+    put_keyed(mut chat.db, "meta", "seq", "${chat.seq}")?
+    for json in column(mut chat.db, "SELECT json FROM project", [])? {
+        chat.projects.push(std.json.decode<ProjectShell>(json)?)
+    }
+    for json in column(mut chat.db, "SELECT json FROM thread", [])? {
+        let row = std.json.decode<Row>(json)?
+        chat.drivers.insert(row.thread.id.clone(), row.thread.provider_instance_id.clone())
+        chat.rows.insert(row.thread.id.clone(), move row)
+    }
+    recover(mut chat, now)?
+}
+
+/// Close what a stopped process left open. Nobody is subscribed yet, so nothing is sent.
+priv fn recover(mut chat: Chat, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let stale: Vec<str> = []
+    chat.rows.for_each { id, row =>
+        let waiting = row.thread.title_regeneration.len() != 0 && row.thread.title_regeneration != "null"
+        if row.live.is_some() || row.capturing.is_some() || row.rewind.is_some() || waiting { stale.push(id.clone()) }
+    }
+    for id in stale {
+        let .Some(row) = chat.rows.remove(id) else { continue }
+        refresh_texts(mut chat, mut row)?
+        if row.live.is_some() {
+            let _ = finish(mut chat, mut row, .Interrupted, "", 0, 0, now)
+        }
+        // The snapshot it waited for will never come, and neither will a title or a rewind.
+        row.capturing = .None
+        if row.thread.title_regeneration.len() != 0 { row.thread.title_regeneration = "null" }
+        if row.rewind.is_some() { fail_rewind(mut row, "The server restarted while rewinding. Try again.") }
+        let _ = chat.dirty_rows.insert(row.thread.id.clone())
+        chat.rows.insert(id.clone(), move row)
+    }
+    commit(mut chat, now)?
+    chat.changes.clear()
+    chat.shell_dirty = Set.new()
+}
+
+/// The saved row's copy of growing text is older than the message saved beside it.
+priv fn refresh_texts(mut chat: Chat, mut row: Row) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let .Some(live) = row.live.clone() else { return }
+    for i in 0..live.texts.len() {
+        if get_entity(mut chat.db, row.thread.id, "item", live.texts[i].item.id)? is .Some(json) {
+            let item = std.json.decode<Item>(json)?
+            live.texts[i].text = item.text ?? ""
+        }
+    }
+    row.live = .Some(move live)
+}
+
+/// Save what is waiting and close the database.
+pub fn Chat.close(move chat: Chat) needs { std.sys.Fs } {
+    let waiting = unsaved(chat)
+    if waiting {
+        let now = chat.last_commit
+        let _saved: Option<()> = try commit(mut chat, now)
+    }
+    let Chat { db, .. } = move chat
+    bsqlite.Database.close(move db)
+}
+
+pub fn Chat.projects(chat: Chat) -> Vec<Project> {
+    let out: Vec<Project> = []
+    for p in chat.projects {
+        out.push(Project { id: p.id.clone(), cwd: p.workspace_root.clone(), title: p.title.clone() })
+    }
+    out
+}
+
+/// Add the folder `cwd` as a project and return its id. A folder that is one already keeps its id.
+pub fn Chat.add_project(mut chat: Chat, cwd: str, title: str, now: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for p in chat.projects {
+        if p.workspace_root == cwd { return p.id.clone() }
+    }
+    let id = "project-${next_id(mut chat)}"
+    let at = iso(now)
+    chat.projects.push(ProjectShell {
+        id: id.clone(),
+        title: title.clone(),
+        workspace_root: cwd.clone(),
+        repository_identity: .None,
+        default_thread_env_mode: .None,
+        favicon_path: .None,
+        pinned_at: .None,
+        archived_at: .None,
+        created_at: at.clone(),
+        updated_at: at,
+    })
+    let _ = chat.dirty_projects.insert(id.clone())
+    let sequence = next_seq(mut chat)
+    let json = std.json.encode(chat.projects[chat.projects.len() - 1])
+    chat.changes.push(Change {
+        thread_id: "",
+        thread: "",
+        shell: "{\"kind\":\"project.updated\",\"sequence\":${sequence},\"project\":${json}}",
+    })
+    commit(mut chat, now)?
+    id
+}
+
+/// Everything that happened since the last call, in order, with one sidebar row for each thread
+/// that changed at the end.
+pub fn Chat.take_changes(mut chat: Chat) -> Vec<Change> {
+    let dirty: Vec<str> = []
+    for id in chat.shell_dirty.items_view() {
+        dirty.push(id.clone())
+    }
+    chat.shell_dirty = Set.new()
+    for id in dirty {
+        let sequence = next_seq(mut chat)
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        let location = if row.thread.archived_at.is_some() { "archive" } else { "active" }
+        let json = std.json.encode(shell_of(row))
+        chat.changes.push(Change {
+            thread_id: id.clone(),
+            thread: "",
+            shell: "{\"kind\":\"thread.updated\",\"sequence\":${sequence},\"location\":\"${location}\",\"thread\":${json}}",
+        })
+    }
+    std.mem.take(mut chat.changes)
+}
+
+/// Save streamed text that has waited long enough. Call it on every tick.
+pub fn Chat.tick(mut chat: Chat, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if save_due(chat, now) && unsaved(chat) {
+        commit(mut chat, now)?
+    }
+}
+
+/// The first piece of a reply is staged as a whole item, later pieces only mark it as streaming.
+fn unsaved(chat: Chat) -> bool {
+    !chat.streaming.items_view().is_empty() || chat.staged.len() != 0
+}
+
+/// Also true after the computer's clock was set back, so a reply never waits for it to catch up.
+fn save_due(chat: Chat, now: i64) -> bool {
+    now < chat.last_commit || now - chat.last_commit >= SAVE_EVERY_MS
+}
+
+fn next_id(mut chat: Chat) -> str {
+    chat.counter += 1
+    "${chat.boot}-${chat.counter}"
+}
+
+fn next_seq(mut chat: Chat) -> u64 {
+    chat.seq += 1
+    chat.seq
+}
+
+/// Put everything staged in one transaction.
+fn commit(mut chat: Chat, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    stage_texts(mut chat)
+    let _ = chat.db.exec("BEGIN")?
+    let done = false
+    defer {
+        if !done && chat.db.is_in_transaction() { rollback(mut chat) }
+    }
+    write_all(mut chat)?
+    let _ = chat.db.exec("COMMIT")?
+    done = true
+    chat.staged = Map.new()
+    chat.dirty_rows = Set.new()
+    chat.dirty_projects = Set.new()
+    chat.outputs.clear()
+    chat.receipts.clear()
+    chat.forgotten.clear()
+    chat.forgotten_projects.clear()
+    chat.attachment_refs.clear()
+    chat.dirty_titles = Set.new()
+    chat.search_msgs.clear()
+    chat.last_commit = now
+}
+
+priv fn rollback(mut chat: Chat) needs { std.sys.Fs } {
+    let _undone = try chat.db.exec("ROLLBACK")
+}
+
+priv fn write_all(mut chat: Chat) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for key in chat.staged.keys_view() {
+        let .Some(staged) = chat.staged.lookup(key) else { continue }
+        put_entity(mut chat.db, staged)?
+    }
+    for id in chat.dirty_rows.items_view() {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        put_keyed(mut chat.db, "thread", id, std.json.encode(row))?
+    }
+    for p in chat.projects {
+        if chat.dirty_projects.contains(p.id) { put_keyed(mut chat.db, "project", p.id, std.json.encode(p))? }
+    }
+    for id in chat.forgotten_projects {
+        forget_project(mut chat.db, id)?
+    }
+    for (thread, item, output) in chat.outputs {
+        put_output(mut chat.db, thread, item, output)?
+    }
+    for (command, ok, body) in chat.receipts {
+        put_receipt(mut chat.db, command, ok, body)?
+    }
+    for (thread, att) in chat.attachment_refs {
+        put_attachment_ref(mut chat.db, att, thread)?
+    }
+    let titles: Vec<str> = []
+    for tid in chat.dirty_titles.items_view() {
+        titles.push(tid.clone())
+    }
+    let next_id = chat.next_doc_id
+    for tid in titles {
+        let .Some(row) = chat.rows.get_view(tid) else { continue }
+        if row.thread.deleted_at.is_some() { continue }
+        next_id = upsert_search_doc(
+            mut chat.db,
+            next_id,
+            "t\n${tid}",
+            tid,
+            "title",
+            "",
+            "title",
+            row.thread.created_at,
+            row.thread.title,
+            "",
+        )?
+    }
+    let pending_msgs = std.mem.take(mut chat.search_msgs)
+    for m in pending_msgs {
+        next_id = upsert_search_doc(
+            mut chat.db,
+            next_id,
+            "m\n${m.thread}\n${m.message_id}",
+            m.thread,
+            "message",
+            m.message_id,
+            m.source,
+            m.created_at,
+            "",
+            m.body,
+        )?
+    }
+    chat.next_doc_id = next_id
+    for thread in chat.forgotten {
+        forget_thread(mut chat.db, thread)?
+        let file = earlier_file(chat, thread)
+        if file.len() != 0 { let _ = try std.sys.Fs.remove(file) }
+    }
+    if chat.seq != chat.seq_saved {
+        put_keyed(mut chat.db, "meta", "seq", "${chat.seq}")?
+        chat.seq_saved = chat.seq
+    }
+}
+
+fn receipt_of(mut chat: Chat, command: str) -> Option<(bool, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    get_receipt(mut chat.db, command)?
+}
+
+fn saved_entities(mut chat: Chat, thread: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    entities(mut chat.db, thread)?
+}
+
+fn saved_entity(mut chat: Chat, thread: str, kind: str, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    get_entity(mut chat.db, thread, kind, id)?
+}
+
+fn saved_output(mut chat: Chat, thread: str, item: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    get_output(mut chat.db, thread, item)?
+}
+
+/// Save before reading back.
+fn save_now(mut chat: Chat) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at = chat.last_commit
+    commit(mut chat, at)?
+}

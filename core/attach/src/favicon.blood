@@ -1,0 +1,329 @@
+/// Project favicon lookup matching T3 Code's `ProjectFaviconResolver.ts`.
+namespace attach
+
+priv const ICON_SOURCE_SCAN_BYTES: u64 = 128u64 * 1024u64
+priv const FAVICON_CACHE_MAX: u64 = 512u64
+priv const FAVICON_POS_TTL_MS: i64 = 10i64 * 60_000i64
+priv const FAVICON_NEG_TTL_MS: i64 = 60_000i64
+
+priv const FAVICON_CANDIDATES: [str; 26] = [
+    "favicon.svg",
+    "favicon.ico",
+    "favicon.png",
+    "public/favicon.svg",
+    "public/favicon.ico",
+    "public/favicon.png",
+    "web/public/favicon.svg",
+    "web/public/favicon.ico",
+    "web/public/favicon.png",
+    "app/favicon.ico",
+    "app/favicon.png",
+    "app/icon.svg",
+    "app/icon.png",
+    "app/icon.ico",
+    "src/favicon.ico",
+    "src/favicon.svg",
+    "src/app/favicon.ico",
+    "src/app/icon.svg",
+    "src/app/icon.png",
+    "assets/icon.svg",
+    "assets/icon.png",
+    "assets/logo.svg",
+    "assets/logo.png",
+    ".idea/icon.svg",
+    "Resources/AppIcon.icns",
+    "AppIcon.icns",
+]
+
+priv const FALLBACK_FAVICON_CANDIDATES: [str; 5] = [
+    "web/favicon.png",
+    "static/favicon.svg",
+    "static/favicon.ico",
+    "static/favicon.png",
+    "src/lib/assets/favicon.svg",
+]
+
+priv const ICON_SOURCE_FILES: [str; 8] = [
+    "index.html",
+    "public/index.html",
+    "app/routes/__root.tsx",
+    "src/routes/__root.tsx",
+    "app/root.tsx",
+    "src/root.tsx",
+    "src/index.html",
+    "web/index.html",
+]
+
+pub fn is_project_favicon_path(path: str) -> bool {
+    let lower = lower_ascii(path)
+    lower.ends_with(".apng")
+        || lower.ends_with(".avif")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".heif")
+        || lower.ends_with(".jfif")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".icns")
+}
+
+priv struct FaviconCacheEntry {
+    path: str,
+    expires_ms: i64,
+}
+
+pub struct FaviconCache {
+    priv entries: Map<str, FaviconCacheEntry>,
+}
+
+pub fn FaviconCache.new() -> FaviconCache {
+    FaviconCache { entries: Map.new() }
+}
+
+priv fn parent_dir(rel: str) -> str {
+    let bytes: [u8] = rel
+    let last: i64 = -1i64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 47u8 { last = i.to_i64() }
+    }
+    if last <= 0i64 { return "" }
+    let v: view str = rel[0..last.to_u64()]
+    v.to_owned()
+}
+
+priv fn strip_query_and_hash(href: str) -> str {
+    let bytes: [u8] = href
+    let end = bytes.len()
+    for i in 0u64..end {
+        if bytes[i] == 63u8 || bytes[i] == 35u8 {
+            end = i
+            break
+        }
+    }
+    let v: view str = href[0..end]
+    v.trim()
+}
+
+priv fn extract_attr_value(tag: str, attr_name: str) -> Option<str> {
+    let lower = lower_ascii(tag)
+    let needle = lower_ascii(attr_name)
+    let nlen = needle.len()
+    let pos: u64 = 0u64
+    while pos < lower.len() {
+        let hit = (try lower.find_from(needle, pos)).ok() ?? return .None
+        let before_ok = if hit == 0u64 {
+            true
+        } else {
+            let b = lower.byte(hit - 1u64)
+            b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 47u8
+        }
+        let after = hit + nlen
+        if before_ok && after < lower.len() {
+            let i = after
+            while i < tag.len() && (tag.byte(i) == 32u8 || tag.byte(i) == 9u8 || tag.byte(i) == 10u8 || tag.byte(i) == 13u8) {
+                i += 1u64
+            }
+            if i < tag.len() && tag.byte(i) == 61u8 {
+                i += 1u64
+                while i < tag.len() && (tag.byte(i) == 32u8 || tag.byte(i) == 9u8 || tag.byte(i) == 10u8 || tag.byte(i) == 13u8) {
+                    i += 1u64
+                }
+                if i < tag.len() && (tag.byte(i) == 34u8 || tag.byte(i) == 39u8) {
+                    let q = tag.byte(i)
+                    let start = i + 1u64
+                    let j = start
+                    while j < tag.len() && tag.byte(j) != q { j += 1u64 }
+                    if j < tag.len() {
+                        let v: view str = tag[start..j]
+                        return .Some(v.to_owned())
+                    }
+                    return .None
+                } else {
+                    let start = i
+                    let j = start
+                    while j < tag.len() && tag.byte(j) != 32u8 && tag.byte(j) != 9u8 && tag.byte(j) != 10u8 && tag.byte(j) != 13u8 && tag.byte(j) != 62u8 {
+                        j += 1u64
+                    }
+                    let v: view str = tag[start..j]
+                    return .Some(v.to_owned())
+                }
+            }
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn rel_has_icon(rel_val: str) -> bool {
+    let lower = lower_ascii(rel_val).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let parts = lower.split(" ")
+    for i in 0u64..parts.len() {
+        if parts[i] == "icon" { return true }
+    }
+    false
+}
+
+/// Extracts `<link ... rel="...icon..." href="...">` targets from an HTML or TSX snippet.
+pub fn extract_icon_hrefs(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = lower_ascii(source)
+    let pos: u64 = 0u64
+    while pos < lower.len() {
+        let hit = (try lower.find_from("<link", pos)).ok() ?? break
+        let next_ch = if hit + 5u64 < lower.len() { lower.byte(hit + 5u64) } else { 0u8 }
+        if next_ch != 32u8 && next_ch != 9u8 && next_ch != 10u8 && next_ch != 13u8 {
+            pos = hit + 5u64
+            continue
+        }
+        let end = (try source.find_from(">", hit + 5u64)).ok() ?? break
+        let tag: view str = source[hit..(end + 1u64)]
+        let tag_owned = tag.to_owned()
+        if extract_attr_value(tag_owned, "rel") is .Some(rel_val) {
+            if rel_has_icon(rel_val) {
+                if extract_attr_value(tag_owned, "href") is .Some(href_val) {
+                    let clean = strip_query_and_hash(href_val)
+                    if !clean.is_empty() && !clean.starts_with("data:") && !clean.starts_with("http://") && !clean.starts_with("https://") && !clean.starts_with("//") {
+                        out.push(clean)
+                    }
+                }
+            }
+        }
+        pos = end + 1u64
+    }
+    out
+}
+
+priv fn icon_href_candidates(href: str, source_file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = strip_query_and_hash(href)
+    if clean.is_empty() { return out }
+    if clean.starts_with("/") {
+        let rel: view str = clean[1..]
+        let r = rel.to_owned()
+        out.push("public/$r")
+        out.push("web/public/$r")
+        out.push(r)
+        return out
+    }
+    let dir = parent_dir(source_file)
+    if dir.is_empty() {
+        out.push(clean.clone())
+        out.push("public/$clean")
+    } else {
+        out.push("$dir/$clean")
+        out.push("$dir/public/$clean")
+    }
+    out
+}
+
+priv fn find_icon_from_source(workspace_root: str, source_file: str) -> Option<str> needs { std.sys.Fs } {
+    let path = resolve_canonical_in_root(workspace_root, source_file) ?? return .None
+    let raw = (try std.sys.Fs.read_regular_bounded(path, ICON_SOURCE_SCAN_BYTES)).ok() ?? return .None
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let hrefs = extract_icon_hrefs(text)
+    for i in 0u64..hrefs.len() {
+        let cands = icon_href_candidates(hrefs[i], source_file)
+        for j in 0u64..cands.len() {
+            if resolve_canonical_in_root(workspace_root, cands[j]) is .Some(found) {
+                if is_project_favicon_path(found) {
+                    return .Some(found)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a project favicon file path matching T3 Code's candidate order.
+/// Returns `(canonical_path, is_external_override)`.
+pub fn find_project_favicon_uncached(cwd: str, override_path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let root = (try std.sys.Fs.resolve(cwd)).ok() ?? return .None
+    let ov = override_path.trim()
+    if !ov.is_empty() {
+        if ov.starts_with("/") {
+            if is_project_favicon_path(ov) {
+                if (try std.sys.Fs.resolve(ov)).ok() is .Some(real) {
+                    if is_regular_file_nofollow(real) && is_project_favicon_path(real) {
+                        return .Some((real, true))
+                    }
+                }
+            }
+        } else if resolve_canonical_in_root(root, ov) is .Some(found) {
+            if is_project_favicon_path(found) {
+                return .Some((found, false))
+            }
+        }
+    }
+    for i in 0u64..FAVICON_CANDIDATES.len() {
+        if resolve_canonical_in_root(root, FAVICON_CANDIDATES[i]) is .Some(found) {
+            if is_project_favicon_path(found) {
+                return .Some((found, false))
+            }
+        }
+    }
+    for i in 0u64..ICON_SOURCE_FILES.len() {
+        if find_icon_from_source(root, ICON_SOURCE_FILES[i]) is .Some(found) {
+            return .Some((found, false))
+        }
+    }
+    for i in 0u64..FALLBACK_FAVICON_CANDIDATES.len() {
+        if resolve_canonical_in_root(root, FALLBACK_FAVICON_CANDIDATES[i]) is .Some(found) {
+            if is_project_favicon_path(found) {
+                return .Some((found, false))
+            }
+        }
+    }
+    .None
+}
+
+/// Cached project favicon resolver (10 min positive TTL, 1 min negative TTL, max 512 entries).
+pub fn FaviconCache.resolve(
+    mut c: FaviconCache,
+    cwd: str,
+    override_path: str,
+    now_ms: i64,
+) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let key = "$override_path\0$cwd"
+    if c.entries.get_view(key) is .Some(entry) {
+        if entry.expires_ms > now_ms {
+            if entry.path.is_empty() { return .None }
+            if is_regular_file_nofollow(entry.path) {
+                let is_ext = override_path.starts_with("/") && entry.path == ((try std.sys.Fs.resolve(override_path)).ok() ?? "")
+                return .Some((entry.path.clone(), is_ext))
+            }
+        }
+    }
+    if c.entries.len() >= FAVICON_CACHE_MAX {
+        c.entries.clear()
+    }
+    match find_project_favicon_uncached(cwd, override_path) {
+        .Some((found, is_ext)) => {
+            let _ = c.entries.put(key, FaviconCacheEntry { path: found.clone(), expires_ms: now_ms + FAVICON_POS_TTL_MS })
+            .Some((found, is_ext))
+        },
+        .None => {
+            let _ = c.entries.put(key, FaviconCacheEntry { path: "", expires_ms: now_ms + FAVICON_NEG_TTL_MS })
+            .None
+        },
+    }
+}
+
+/// Computes `v<sha256_hex>-<basename>` for cache-busted favicon URLs.
+pub fn favicon_versioned_name(path: str) -> str needs { std.sys.Fs } {
+    let base = std.path.file_name(path) ?? "favicon"
+    let raw = (try std.sys.Fs.read_regular_bounded(path, 2u64 * 1024u64 * 1024u64)).ok()
+    match raw {
+        .Some(bytes) => {
+            let rev = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+            "v$rev-$base"
+        },
+        .None => base,
+    }
+}

@@ -1,0 +1,100 @@
+/// Claude's `AskUserQuestion` in the shapes T3 Code records.
+namespace chat
+
+/// The questions of the tool's input as the screen draws them, or empty when there is nothing to
+/// ask. A question's id is its text, which is what Claude expects the answer under.
+fn questions_of(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    (try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let parts: Vec<str> = []
+        if root.get_field("questions")? is .Some(found) {
+            let list = found
+            let number: u64 = 0
+            while list.next_elem()? is .Some(entry) {
+                number += 1
+                let question = entry.str_or("question", "")?.trim()
+                if question.len() == 0 { continue }
+                let header = entry.str_or("header", "")?.trim()
+                if header.len() == 0 { header = "Question ${number}" }
+                let options: Vec<str> = []
+                if entry.get_field("options")? is .Some(offered) {
+                    let choices = offered
+                    while choices.next_elem()? is .Some(choice) {
+                        let label = choice.str_or("label", "")?.trim()
+                        if label.len() == 0 { continue }
+                        let description = choice.str_or("description", "")?.trim()
+                        if description.len() == 0 { description = label.clone() }
+                        let option = "{\"label\":${quote(label)},\"description\":${quote(description)}"
+                        let preview = choice.str_or("preview", "")?
+                        if preview.len() != 0 { option.push(",\"preview\":${quote(preview)}") }
+                        option.push("}")
+                        options.push(move option)
+                    }
+                }
+                let many = entry.bool_or("multiSelect", false)?
+                let offered_json = std.text.join(options, ",")
+                parts.push("{\"id\":${quote(question)},\"header\":${quote(header)},\"question\":${quote(question)},\"options\":[${offered_json}],\"multiSelect\":${many}}")
+            }
+        }
+        if parts.len() == 0 { "" } else { "[${std.text.join(parts, ",")}]" }
+    }).ok().unwrap_or("")
+}
+
+/// A member's name as text. The cursor hands it over still escaped.
+priv fn key_text(raw: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let quoted = "\"${std.text.from_utf8_slice(raw)?}\""
+    let bytes = std.bytes.of_str(quoted)
+    std.json.Cursor.new(bytes.view_of()).as_str()?
+}
+
+/// The screen's answers as Claude takes them: each question's text to one string, several choices
+/// joined with commas. Empty when `answers` is not an object with something in it.
+fn answers_of(answers: str) -> str {
+    let bytes = std.bytes.of_str(answers)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let parts: Vec<str> = []
+        while c.next_field()? is .Some(member) {
+            let value = member.value
+            if value.kind()? is .Object {
+                if value.get_field("answers")? is .Some(inner) { value = inner }
+            }
+            let text = ""
+            if value.kind()? is .Str {
+                text = value.as_str()?
+            } else if value.kind()? is .Array {
+                let chosen: Vec<str> = []
+                let list = value
+                while list.next_elem()? is .Some(one) {
+                    if one.kind()? is .Str {
+                        chosen.push(one.as_str()?)
+                    } else {
+                        chosen.push(std.text.from_utf8_slice(one.raw()?)?)
+                    }
+                }
+                text = std.text.join(chosen, ", ")
+            } else {
+                text = std.text.from_utf8_slice(value.raw()?)?
+            }
+            parts.push("${quote(key_text(member.key_raw)?)}:${quote(text)}")
+        }
+        if parts.len() == 0 { "" } else { "{${std.text.join(parts, ",")}}" }
+    }).ok().unwrap_or("")
+}
+
+/// What the answered card keeps: the answers and the questions they belong to.
+fn question_answer(request: str, answers: str, questions: str) -> str {
+    let bytes = std.bytes.of_str(questions)
+    let texts: Vec<str> = (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(entry) {
+            let id = entry.str_or("id", "")?
+            out.push("${quote(id)}:${quote(entry.str_or("question", "")?)}")
+        }
+        out
+    }).ok().unwrap_or([])
+    let by_id = std.text.join(texts, ",")
+    "{\"requestId\":${quote(request)},\"answers\":${answers},\"attachmentsByQuestionId\":{},\"questionTextById\":{${by_id}}}"
+}

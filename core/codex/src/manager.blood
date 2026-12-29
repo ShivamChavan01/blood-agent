@@ -1,0 +1,1070 @@
+/// The one thread that owns the Codex process and every conversation. It takes calls from `Fleet`
+/// and messages from the reader thread in turn, so nothing here needs a lock, and sleeps until the
+/// next deadline.
+namespace codex
+
+priv const MS: u64 = 1_000_000
+/// How long a process asked to end has before it is killed.
+priv const CLOSE_WAIT_NS: u64 = 2_000_000_000
+priv const SIGN_IN: str = "Codex isn't signed in. Run `codex login` in a terminal, then send the message again."
+
+priv linear struct Post {
+    config: Config,
+    events: std.sync.Sink<shape.Event>,
+    inbox: std.sync.Channel<Inbox>,
+}
+
+priv linear struct Manager {
+    config: Config,
+    events: std.sync.Sink<shape.Event>,
+    inbox: std.sync.Channel<Inbox>,
+    tx: std.sync.Sink<Inbox>,
+    slots: Vec<Slot>,
+    server: Server,
+    dying: Vec<Dying>,
+    threads: Vec<std.sys.Thread<()>>,
+    /// Processes whose reader has not said `Closed`.
+    live: Set<u64>,
+    /// When this manager began, which keeps its marks apart from another's in the same program.
+    born: u64,
+    /// Numbers processes and requests.
+    processes: u64,
+    requests: u64,
+}
+
+priv fn manage(move post: Post) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let Post { config, events, inbox } = move post
+    // Writing to a process that just died must not end this one.
+    std.sys.Process.ignore_sigpipe()
+    let tx = inbox.sink()
+    let m = Manager {
+        config, events, inbox, tx,
+        slots: [], server: Server {}, dying: [], threads: Vec.new_linear(), live: Set.new(),
+        born: std.sys.Clock.now(), processes: 0, requests: 0,
+    }
+    m.serve()
+    Manager.shut(move m)
+}
+
+priv fn Manager.serve(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    loop {
+        let next = m.next_deadline()
+        let received: Option<Inbox> = if next == 0 {
+            try { .Some(m.inbox.recv()?) } catch { std.sync.ChannelClosed => return }
+        } else {
+            let now = std.sys.Clock.now()
+            match m.inbox.recv_timeout(if next > now { next - now } else { 0 }) {
+                .Ok(item) => .Some(item),
+                .Err(_) => .None,
+            }
+        }
+        if move received is .Some(item) {
+            if item is .Close { return }
+            m.handle(move item)
+        }
+        m.expire()
+        m.settle()
+    }
+}
+
+priv fn Manager.handle(mut m: Manager, move item: Inbox) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    match move item {
+        .Warm { spec } => {
+            let p = m.take_or_new(spec)
+            // Someone is about to type, so this is no time to close.
+            m.server.idle_at = 0
+            if p.turn.is_none() {
+                apply_spec(mut p, move spec)
+                p.warm = true
+                m.advance(mut p)
+            }
+            m.slots.push(move p)
+        },
+        .Say { spec, prompt, attachments } => {
+            let p = m.take_or_new(spec)
+            if p.turn.is_some() {
+                p.queue.push(Queued { spec: move spec, prompt: move prompt, attachments: move attachments })
+            } else {
+                m.begin(mut p, move spec, move prompt, move attachments)
+            }
+            m.slots.push(move p)
+        },
+        .Answer { thread, request, allow, message } => {
+            m.answer(thread, request, allow, false, message)
+        },
+        .AllowForSession { thread, request } => {
+            m.answer(thread, request, true, true, "")
+        },
+        .Steer { thread, message, prompt, attachments } => {
+            m.steer(thread, message, prompt, attachments)
+        },
+        .Stop { thread } => {
+            if m.take(thread) is .Some(p) {
+                m.stop(mut p)
+                m.slots.push(move p)
+            }
+        },
+        .Forget { thread } => {
+            if m.take(thread) is .Some(p) { m.forget(move p) }
+        },
+        .Close => {},
+        .From { id, msg } => m.from_process(id, move msg),
+    }
+}
+
+priv fn Manager.take(mut m: Manager, thread: str) -> Option<Slot> {
+    for i in 0..m.slots.len() {
+        if m.slots[i].spec.thread == thread { return take_at(mut m.slots, i) }
+    }
+    .None
+}
+
+priv fn Manager.take_or_new(mut m: Manager, spec: Spec) -> Slot {
+    if m.take(spec.thread) is .Some(p) { return p.clone() }
+    Slot { spec: spec.clone() }
+}
+
+/// `Vec.remove` for an index that may not be there.
+priv fn take_at(mut slots: Vec<Slot>, i: u64) -> Option<Slot> {
+    try { .Some(slots.remove(i)?) } catch { std.NotFound => .None }
+}
+
+/// `Vec.remove` for an index known to be there.
+priv fn drop_at<T>(mut items: Vec<T>, i: u64) -> bool {
+    try {
+        let _ = items.remove(i)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+priv fn Manager.emit(m: Manager, thread: str, move event: shape.AgentEvent) {
+    let _ = m.events.send(.Agent { thread: thread.clone(), driver: "codex", event: move event })
+}
+
+priv fn Manager.react_deadline(m: Manager) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + m.config.react_ms * MS
+}
+
+priv fn Manager.others_busy(m: Manager) -> bool {
+    for p in m.slots {
+        if is_busy(p) { return true }
+    }
+    false
+}
+
+// The process.
+
+priv fn Manager.keep(mut m: Manager, move thread: std.sys.Thread<()>) {
+    for old in move std.mem.replace(mut m.threads, Vec.new_linear()) {
+        if old.is_finished() {
+            std.sys.Thread.join(move old)
+        } else {
+            m.threads.push_linear(move old)
+        }
+    }
+    m.threads.push_linear(move thread)
+}
+
+priv fn Manager.mark_of(m: Manager, id: u64) -> str needs { std.sys.Process } {
+    "${std.sys.Process.pid()}-${m.born}-$id"
+}
+
+priv fn Manager.start_server(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    m.processes += 1
+    let id = m.processes
+    let mark = m.mark_of(id)
+    let words: Vec<str> = ["env", "$MARK=$mark"]
+    for pair in m.config.env { words.push(pair.clone()) }
+    for word in m.config.command { words.push(word.clone()) }
+    words.push("app-server")
+    m.server = Server { id, mark }
+    let request = m.expect(.Initialize, "", "")
+    m.send(initialize_line(request))
+    let launch = Launch { id, words, tx: m.tx.share() }
+    m.live.insert(id)
+    match std.sys.Thread.spawn(move launch, { move l => read_process(move l) }) {
+        .Ok(thread) => m.keep(move thread),
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failure
+            let Launch { id: _, words: _, tx } = move arg
+            tell(tx, id, .Closed { message: "Couldn't start a thread: ${error.kind}" })
+            std.sync.Sink.release(move tx)
+        },
+    }
+}
+
+/// Notes that a request is on its way, and gives its id.
+priv fn Manager.expect(mut m: Manager, what: What, thread: str, message: str) -> u64 needs { std.sys.Clock } {
+    m.requests += 1
+    m.server.pending.push(Pending { id: m.requests, what, thread: thread.clone(), message: message.clone(), by: m.react_deadline() })
+    m.requests
+}
+
+priv fn Manager.expect_steer(mut m: Manager, thread: str, message: str) -> u64 needs { std.sys.Clock } {
+    m.requests += 1
+    m.server.pending.push(Pending { id: m.requests, what: .Steer, thread: thread.clone(), message: message.clone(), by: m.react_deadline() })
+    m.requests
+}
+
+priv fn Manager.emit_steer(m: Manager, thread: str, message: str, output: str, failed: bool) {
+    m.emit(thread, .ToolDone { item: "steer:$message", output: output.clone(), failed })
+}
+
+priv fn Manager.fail_steers(mut m: Manager, thread: str, error: str) {
+    let failed: Vec<(str, str)> = []
+    for pending in mut m.server.pending {
+        if !(pending.what is .Steer) || pending.thread.len() == 0 { continue }
+        if thread.len() > 0 && pending.thread != thread { continue }
+        failed.push((pending.thread.clone(), pending.message.clone()))
+        pending.thread = ""
+    }
+    for (who, message) in failed {
+        m.emit_steer(who, message, error, true)
+    }
+}
+
+priv fn Manager.drop_pending_steers(m: Manager, thread: str, mut turn: Turn, error: str) {
+    for steer in move std.mem.replace(mut turn.pending_steers, []) {
+        m.emit_steer(thread, steer.message, error, true)
+    }
+}
+
+priv fn Manager.answer(mut m: Manager, thread: str, request: str, allow: bool, for_session: bool, message: str) needs { std.sys.Fs, std.sys.Threads } {
+    if m.take(thread) is .Some(p) {
+        if asked_at(p, request) is .Some(i) {
+            let question = p.asked[i].clone()
+            let _ = drop_at(mut p.asked, i)
+            m.send(result_line(question.rpc, decision(question.ask, allow, for_session, message)))
+        }
+        m.slots.push(move p)
+    }
+}
+
+priv fn Manager.steer(mut m: Manager, thread: str, message: str, prompt: str, attachments: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(p) = m.take(thread) else {
+        m.emit_steer(thread, message, "No running turn to steer.", true)
+        return
+    }
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else {
+        m.emit_steer(thread, message, "No running turn to steer.", true)
+        m.slots.push(move p)
+        return
+    }
+    if turn.stopping {
+        m.emit_steer(thread, message, "Turn is stopping.", true)
+    } else if turn.phase == .Running {
+        m.send_steer(p.codex, turn.id, p.spec.thread, PendingSteer { message: message.clone(), prompt: prompt.clone(), attachments: attachments.clone() })
+    } else {
+        turn.pending_steers.push(PendingSteer { message: message.clone(), prompt: prompt.clone(), attachments: attachments.clone() })
+    }
+    p.turn = .Some(move turn)
+    m.slots.push(move p)
+}
+
+priv fn Manager.send_steer(mut m: Manager, codex_thread: str, turn_id: str, thread: str, steer: PendingSteer) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let request = m.expect_steer(thread, steer.message)
+    m.send(steer_line(request, codex_thread, turn_id, steer, m.config.attachments_dir))
+}
+
+priv fn Manager.send(mut m: Manager, line: str) needs { std.sys.Fs, std.sys.Threads } {
+    if m.server.id == 0 { return }
+    m.server.outbox.push(line)
+    m.pump()
+}
+
+/// Hands what is waiting to a writer thread.
+priv fn Manager.pump(mut m: Manager) needs { std.sys.Fs, std.sys.Threads } {
+    if m.server.writing || m.server.pid == 0 || m.server.outbox.is_empty() { return }
+    let lines = std.mem.replace(mut m.server.outbox, "")
+    let letter = Letter { id: m.server.id, pid: m.server.pid, lines, tx: m.tx.share() }
+    m.server.writing = true
+    match std.sys.Thread.spawn(move letter, { move l => write_lines(move l) }) {
+        .Ok(thread) => m.keep(move thread),
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failure
+            write_lines(move arg)
+        },
+    }
+}
+
+/// Forgets what only the old process knew.
+priv fn Manager.unload(mut m: Manager) {
+    m.server = Server {}
+    for p in mut m.slots { unload_slot(mut p) }
+}
+
+priv fn unload_slot(mut p: Slot) {
+    p.loaded = false
+    p.opening = false
+    p.stuck = .None
+    p.background.clear()
+    p.children.clear()
+}
+
+/// Asks an idle process to end.
+priv fn Manager.retire(mut m: Manager) needs { std.sys.Process, std.sys.Clock } {
+    if m.server.id == 0 { return }
+    let _ = signal(m.server.pid, SIGTERM)
+    m.dying.push(Dying { id: m.server.id, pid: m.server.pid, mark: m.server.mark.clone(), by: std.sys.Clock.now() + CLOSE_WAIT_NS })
+    m.unload()
+}
+
+/// Kills the process and everything it started. One still starting is killed when its reader
+/// reports it.
+priv fn Manager.kill_server(mut m: Manager) needs { std.sys.Process, std.sys.Fs } {
+    if m.server.id == 0 { return }
+    if m.live.contains(m.server.id) { kill_tree(m.server.pid, m.server.mark) }
+    m.unload()
+}
+
+/// Ends the process and fails every turn that waited on it.
+priv fn Manager.fail_all(mut m: Manager, error: str, exited: bool) needs { std.sys.Process, std.sys.Fs } {
+    m.fail_steers("", error)
+    m.kill_server()
+    for i in 0..m.slots.len() {
+        let had = m.slots[i].turn.is_some()
+        let p = m.slots[i].clone()
+        m.abandon(mut p, .Failed, error)
+        if had && exited { m.emit(p.spec.thread, .Exited { message: error.clone() }) }
+        m.slots[i] = p.clone()
+    }
+}
+
+// Conversations and turns.
+
+priv fn apply_spec(mut p: Slot, move spec: Spec) {
+    if spec.resume.len() > 0 && spec.resume != p.codex {
+        p.codex = spec.resume.clone()
+        p.loaded = false
+        p.model = ""
+        p.stuck = .None
+    }
+    p.spec = move spec
+}
+
+priv fn Manager.begin(mut m: Manager, mut p: Slot, move spec: Spec, move prompt: str, move attachments: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    apply_spec(mut p, move spec)
+    p.turn = .Some(Turn { prompt: move prompt, attachments: move attachments })
+    m.server.idle_at = 0
+    m.advance(mut p)
+}
+
+/// Takes the slot's next step towards running its turn: a process, then its thread, then the turn.
+priv fn Manager.advance(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.turn.is_none() && !p.warm { return }
+    if p.stuck.is_some() {
+        if m.others_busy() {
+            p.warm = false
+            m.end_turn(mut p, .Failed, "Codex hasn't stopped the last turn yet. Try again in a moment.")
+            return
+        }
+        m.kill_server()
+        unload_slot(mut p)
+    }
+    if m.server.id == 0 { m.start_server() }
+    if !m.server.ready { return }
+    if !p.loaded {
+        if p.opening { return }
+        // Warming a conversation that hasn't begun would make a thread nobody may use.
+        if p.turn.is_none() && (p.codex.len() == 0 || p.codex.starts_with(COPY)) {
+            p.warm = false
+            return
+        }
+        let request = m.expect(.Open, p.spec.thread, p.codex)
+        p.opening = true
+        m.send(open_line(request, p.spec, p.codex))
+        return
+    }
+    p.warm = false
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    if turn.phase == .Waiting {
+        turn.phase = .Starting
+        let request = m.expect(.Turn, p.spec.thread, "")
+        m.send(turn_line(request, p.codex, p.spec, p.model, turn.prompt, turn.attachments, m.config.attachments_dir))
+    }
+    p.turn = .Some(move turn)
+}
+
+/// Reports the running turn over and starts the next waiting one.
+priv fn Manager.end_turn(mut m: Manager, mut p: Slot, outcome: shape.Outcome, error: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    m.fail_steers(p.spec.thread, "Turn ended before Codex confirmed the message.")
+    m.drop_pending_steers(p.spec.thread, mut turn, if error.len() > 0 { error } else { "Turn ended before the message was sent." })
+    m.emit(p.spec.thread, .Finished {
+        outcome, error: error.clone(), input_tokens: turn.input_tokens, output_tokens: turn.output_tokens,
+    })
+    p.asked.clear()
+    p.stop_by = 0
+    if p.queue.is_empty() { return }
+    let next = p.queue[0].clone()
+    let _ = drop_at(mut p.queue, 0)
+    m.begin(mut p, next.spec.clone(), next.prompt.clone(), next.attachments.clone())
+}
+
+/// Ends the running turn and every waiting one, for a process that won't serve them.
+priv fn Manager.abandon(m: Manager, mut p: Slot, outcome: shape.Outcome, error: str) {
+    let had_turn = false
+    if std.mem.replace(mut p.turn, .None) is .Some(turn) {
+        had_turn = true
+        m.drop_pending_steers(p.spec.thread, mut turn, error)
+    }
+    let count = p.queue.len() + if had_turn { 1 } else { 0 }
+    for _ in 0..count {
+        m.emit(p.spec.thread, .Finished { outcome, error: error.clone(), input_tokens: 0, output_tokens: 0 })
+    }
+    p.queue.clear()
+    p.asked.clear()
+    p.warm = false
+    p.stop_by = 0
+}
+
+priv fn Manager.stop(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    if turn.phase == .Waiting {
+        p.turn = .Some(move turn)
+        m.end_turn(mut p, .Interrupted, "")
+        return
+    }
+    if !turn.stopping {
+        turn.stopping = true
+        p.stop_by = std.sys.Clock.now() + m.config.stop_ms * MS
+        m.drop_pending_steers(p.spec.thread, mut turn, "Turn is stopping.")
+        // One Codex hasn't named yet is interrupted as soon as it is.
+        if turn.phase == .Running { m.interrupt(p.codex, turn.id) }
+    }
+    p.asked.clear()
+    p.turn = .Some(move turn)
+}
+
+priv fn Manager.interrupt(mut m: Manager, thread: str, turn: str) needs { std.sys.Fs, std.sys.Threads } {
+    m.requests += 1
+    m.send(interrupt_line(m.requests, thread, turn))
+}
+
+priv fn Manager.unsubscribe(mut m: Manager, thread: str) needs { std.sys.Fs, std.sys.Threads } {
+    m.requests += 1
+    m.send(unsubscribe_line(m.requests, thread))
+}
+
+/// `p` has already been taken out of `slots`.
+priv fn Manager.forget(mut m: Manager, move p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Threads } {
+    let working = p.turn.is_some() || !p.background.is_empty()
+    let running = ""
+    if p.turn is .Some(turn) {
+        if turn.phase == .Running { running = turn.id.clone() }
+    }
+    m.abandon(mut p, .Interrupted, "")
+    m.fail_steers(p.spec.thread, "The thread was closed.")
+    // An answer still on its way is not for a later thread of the same name.
+    for pending in mut m.server.pending {
+        if pending.thread == p.spec.thread { pending.thread = "" }
+    }
+    // Only ending the process is sure to end the commands it left running.
+    if working && !m.others_busy() {
+        m.kill_server()
+    } else if p.loaded {
+        if running.len() > 0 { m.interrupt(p.codex, running) }
+        m.unsubscribe(p.codex)
+    }
+}
+
+// What the process says.
+
+priv fn Manager.from_process(mut m: Manager, id: u64, move msg: Msg) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if msg is .Closed { .. } { let _ = m.live.remove(id) }
+    if id != m.server.id {
+        // A process we gave up on: end it, and whatever it left behind.
+        if msg is .Spawned { pid } { kill_tree(pid, m.mark_of(id)) }
+        if msg is .Closed { .. } {
+            for i in 0..m.dying.len() {
+                if m.dying[i].id == id {
+                    kill_tree(0, m.dying[i].mark)
+                    let _ = drop_at(mut m.dying, i)
+                    break
+                }
+            }
+        }
+        return
+    }
+    match move msg {
+        .Spawned { pid } => {
+            m.server.pid = pid
+            m.pump()
+        },
+        .Wrote => {
+            m.server.writing = false
+            m.pump()
+        },
+        .Reply { id: request, reply } => m.on_reply(request, reply),
+        .Note { thread, turn, note } => m.on_note(thread, turn, move note),
+        .Ask { origin, ask } => m.on_ask(move origin, move ask),
+        .Refuse { rpc, method } => m.send(refusal_line(rpc, "Blood doesn't support $method")),
+        .Closed { message } => {
+            // Commands it was running may have outlived it.
+            kill_tree(0, m.server.mark)
+            m.fail_all("Codex exited: $message", true)
+        },
+    }
+}
+
+priv fn Manager.on_reply(mut m: Manager, id: u64, reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let at: Option<u64> = .None
+    for i in 0..m.server.pending.len() {
+        if m.server.pending[i].id == id { at = .Some(i) }
+    }
+    let .Some(i) = at else { return }
+    let pending = m.server.pending[i].clone()
+    let _ = drop_at(mut m.server.pending, i)
+    match pending.what {
+        .Initialize => {
+            if reply.error.len() > 0 {
+                m.fail_all("Codex couldn't start: ${reply.error}", false)
+                return
+            }
+            m.send(INITIALIZED_LINE)
+            let request = m.expect(.Account, "", "")
+            m.send(account_line(request))
+        },
+        .Account => {
+            // Asked here so the user is told plainly. A new process reads a new sign-in.
+            if reply.signed_out {
+                m.fail_all(SIGN_IN, false)
+                return
+            }
+            m.server.ready = true
+            for p in move std.mem.replace(mut m.slots, []) {
+                let slot = p.clone()
+                m.advance(mut slot)
+                m.slots.push(move slot)
+            }
+        },
+        .Open => m.on_opened(pending.thread, pending.message, reply),
+        .Turn => {
+            if m.take(pending.thread) is .Some(p) {
+                m.on_turn(mut p, reply)
+                m.slots.push(move p)
+            }
+        },
+        .Steer => {
+            if pending.thread.len() > 0 {
+                m.emit_steer(pending.thread, pending.message, reply.error, reply.error.len() > 0)
+            }
+        },
+    }
+}
+
+priv fn Manager.on_opened(mut m: Manager, thread: str, asked: str, reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(p) = m.take(thread) else {
+        // Forgotten while it was loading.
+        if reply.error.len() == 0 { m.unsubscribe(reply.thread) }
+        return
+    }
+    p.opening = false
+    if reply.error.len() > 0 {
+        // Codex saves a thread with its first turn, so one stopped before that can't be resumed either.
+        let lost = asked.len() > 0 && (reply.error.contains("no rollout found") || reply.error.contains("invalid session id"))
+        if lost { p.codex = "" }
+        p.warm = false
+        m.end_turn(mut p, .Failed, if lost { shape.LOST } else { "Codex couldn't open the conversation: ${reply.error}" })
+    } else if p.codex != asked {
+        // Another conversation was asked for while this one loaded.
+        m.unsubscribe(reply.thread)
+        m.advance(mut p)
+    } else {
+        p.codex = reply.thread.clone()
+        p.model = reply.model.clone()
+        p.loaded = true
+        m.advance(mut p)
+    }
+    m.slots.push(move p)
+}
+
+priv fn Manager.on_turn(mut m: Manager, mut p: Slot, reply: Reply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if reply.error.len() == 0 && reply.turn.len() > 0 {
+        m.running(mut p, reply.turn)
+        return
+    }
+    if p.stuck == .Some("") { p.stuck = .None }
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    if turn.phase != .Starting {
+        p.turn = .Some(move turn)
+        return
+    }
+    if !turn.retried && reply.error.contains("thread not found") {
+        turn.retried = true
+        turn.phase = .Waiting
+        p.turn = .Some(move turn)
+        p.loaded = false
+        m.advance(mut p)
+        return
+    }
+    p.turn = .Some(move turn)
+    m.end_turn(mut p, .Failed, if reply.error.len() > 0 { "Codex: ${reply.error}" } else { "Codex started no turn." })
+}
+
+/// Codex has named the turn, by its answer or by `turn/started`, whichever came first.
+priv fn Manager.running(mut m: Manager, mut p: Slot, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.stuck == .Some("") {
+        // The stop timed out while another chat was using the shared server.
+        p.stuck = .Some(id.clone())
+        m.interrupt(p.codex, id)
+        return
+    }
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    if turn.phase == .Starting {
+        turn.phase = .Running
+        turn.id = id.clone()
+        turn.tag = id[id.floor_char_boundary(if id.len() > 12 { id.len() - 12 } else { 0 })..id.len()].clone()
+        m.emit(p.spec.thread, .Started { session: "${p.codex}@${id}" })
+        if turn.stopping {
+            m.interrupt(p.codex, id)
+            m.drop_pending_steers(p.spec.thread, mut turn, "Turn is stopping.")
+        } else {
+            let steers = std.mem.replace(mut turn.pending_steers, [])
+            for steer in move steers {
+                m.send_steer(p.codex, id, p.spec.thread, steer)
+            }
+        }
+    }
+    p.turn = .Some(move turn)
+}
+
+priv fn Manager.slot_of(m: Manager, thread: str) -> Option<u64> {
+    if thread.len() == 0 { return .None }
+    for i in 0..m.slots.len() {
+        if m.slots[i].codex == thread { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Manager.parent_of(m: Manager, thread: str) -> Option<u64> {
+    for i in 0..m.slots.len() {
+        if m.slots[i].children.contains(thread) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Manager.on_note(mut m: Manager, thread: str, turn_id: str, move note: Note) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(i) = m.slot_of(thread) else {
+        // A subagent's own reply is not shown. It can have subagents and questions of its own.
+        if m.parent_of(thread) is .Some(parent) {
+            if note is .Child { id } { m.slots[parent].children.push(id.clone()) }
+            if note is .Resolved { rpc } { drop_question(mut m.slots[parent], rpc) }
+        }
+        return
+    }
+    let .Some(p) = take_at(mut m.slots, i) else { return }
+    if note is .ItemDone { item, .. } {
+        for at in 0..p.background.len() {
+            if p.background[at] == item {
+                let _ = drop_at(mut p.background, at)
+                break
+            }
+        }
+    }
+    if note is .TurnEnded { .. } {
+        if p.stuck is .Some(id) { if id == turn_id { p.stuck = .None } }
+    }
+    match move note {
+        .Child { id } => p.children.push(move id),
+        .Resolved { rpc } => drop_question(mut p, rpc),
+        .TurnStarted => m.running(mut p, turn_id),
+        other => m.in_turn(mut p, turn_id, move other),
+    }
+    m.slots.push(move p)
+}
+
+priv fn drop_question(mut p: Slot, rpc: str) {
+    for i in 0..p.asked.len() {
+        if p.asked[i].rpc == rpc {
+            let _ = drop_at(mut p.asked, i)
+            return
+        }
+    }
+}
+
+/// Applies what Codex says about the running turn. Anything about another turn is late, and dropped.
+priv fn Manager.in_turn(mut m: Manager, mut p: Slot, turn_id: str, move note: Note) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else { return }
+    if turn.phase != .Running || turn.id != turn_id {
+        p.turn = .Some(move turn)
+        return
+    }
+    match move note {
+        .Delta { item, delta, thinking, part } => {
+            let full = "${turn.tag}:$item"
+            mark_streamed(mut turn, full)
+            if thinking {
+                let text = delta.clone()
+                if turn.thought == full && turn.part != part { text = "\n\n$delta" }
+                turn.thought = full.clone()
+                turn.part = part
+                m.emit(p.spec.thread, .Thinking { item: full, delta: text })
+            } else {
+                m.emit(p.spec.thread, .Text { item: full, delta: delta.clone() })
+            }
+        },
+        .ItemStarted { item, body } => m.item_started(p.spec.thread, mut p.children, mut turn, item, move body),
+        .ItemDone { item, body } => m.item_done(p.spec.thread, mut p.children, mut turn, item, move body),
+        .Failure { error, unauthorized } => {
+            turn.error = error.clone()
+            turn.unauthorized = unauthorized
+        },
+        .Usage { last_input, last_output, total_input, total_output } => {
+            if !turn.counted {
+                turn.counted = true
+                turn.before_input = less(total_input, last_input)
+                turn.before_output = less(total_output, last_output)
+            }
+            turn.input_tokens = less(total_input, turn.before_input)
+            turn.output_tokens = less(total_output, turn.before_output)
+        },
+        .TurnEnded { status, error, unauthorized } => {
+            // Only a command goes on after its turn.
+            for open in turn.open {
+                if open.command { p.background.push(open.item.clone()) }
+            }
+            let outcome: shape.Outcome = if status == "failed" {
+                .Failed
+            } else if status == "interrupted" || turn.stopping {
+                .Interrupted
+            } else {
+                .Completed
+            }
+            let text = ""
+            if outcome is .Failed {
+                text = if error.len() > 0 { error.clone() } else { turn.error.clone() }
+                if text.len() == 0 { text = "Codex's turn failed." }
+                if unauthorized || turn.unauthorized { text.push(" Run `codex login` to sign in again.") }
+            }
+            p.turn = .Some(move turn)
+            m.end_turn(mut p, outcome, text)
+            return
+        },
+        .TurnStarted => {},
+        .Child { .. } => {},
+        .Resolved { .. } => {},
+    }
+    p.turn = .Some(move turn)
+}
+
+priv fn less(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn mark_streamed(mut turn: Turn, item: str) {
+    if !turn.streamed.contains(item) { turn.streamed.push(item.clone()) }
+}
+
+/// The chat's id for one call of a tool item. An item with several changes is several calls.
+priv fn call_id(turn: Turn, item: str, calls: Vec<Call>, i: u64) -> str {
+    if calls.len() > 1 { "${turn.tag}:$item:${calls[i].key}" } else { "${turn.tag}:$item" }
+}
+
+priv fn open_at(turn: Turn, item: str) -> Option<u64> {
+    for i in 0..turn.open.len() {
+        if turn.open[i].item == item { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Manager.open_tool(m: Manager, thread: str, mut turn: Turn, item: str, move calls: Vec<Call>, command: bool) {
+    for i in 0..calls.len() {
+        m.emit(thread, .ToolStarted { item: call_id(turn, item, calls, i), name: calls[i].name.clone(), input: calls[i].input.clone() })
+    }
+    turn.open.push(Open { item: item.clone(), calls: move calls, command })
+}
+
+priv fn Manager.close_tool(m: Manager, thread: str, mut turn: Turn, at: u64, output: str, failed: bool) {
+    let open = turn.open[at].clone()
+    let _ = drop_at(mut turn.open, at)
+    for i in 0..open.calls.len() {
+        m.emit(thread, .ToolDone { item: call_id(turn, open.item, open.calls, i), output: output.clone(), failed })
+    }
+}
+
+priv fn Manager.item_started(m: Manager, thread: str, mut children: Vec<str>, mut turn: Turn, item: str, move body: Body) {
+    match move body {
+        .Tool { calls, command, .. } => m.open_tool(thread, mut turn, item, move calls, command),
+        .Agents { calls, ids } => {
+            for id in ids { children.push(id.clone()) }
+            if !calls.is_empty() { m.open_tool(thread, mut turn, item, move calls, false) }
+        },
+        _ => {},
+    }
+}
+
+priv fn Manager.item_done(m: Manager, thread: str, mut children: Vec<str>, mut turn: Turn, item: str, move body: Body) {
+    let full = "${turn.tag}:$item"
+    match move body {
+        .Text { text } => {
+            if !turn.streamed.contains(full) {
+                if text.len() == 0 { return }
+                m.emit(thread, .Text { item: full.clone(), delta: text.clone() })
+            }
+            m.emit(thread, .TextDone { item: full, text: text.clone() })
+        },
+        .Thought { text } => {
+            if !turn.streamed.contains(full) && text.len() > 0 {
+                m.emit(thread, .Thinking { item: full, delta: text.clone() })
+            }
+        },
+        .Tool { calls, output, failed, command } => {
+            if open_at(turn, item).is_none() { m.open_tool(thread, mut turn, item, move calls, command) }
+            if open_at(turn, item) is .Some(at) { m.close_tool(thread, mut turn, at, output, failed) }
+        },
+        .Agents { calls, ids } => {
+            for id in ids { children.push(id.clone()) }
+            if open_at(turn, item).is_none() && !calls.is_empty() { m.open_tool(thread, mut turn, item, move calls, false) }
+            if open_at(turn, item) is .Some(at) { m.close_tool(thread, mut turn, at, "", false) }
+        },
+        .Other => {},
+    }
+}
+
+// Questions.
+
+/// The result that answers `ask`.
+priv fn decision(ask: Ask, allow: bool, for_session: bool, message: str) -> str {
+    if allow && for_session {
+        return match ask {
+            .Command { .. } | .Files => r#"{"decision":"acceptForSession"}"#,
+            .Permissions { wanted } => "{\"permissions\":$wanted,\"scope\":\"session\"}",
+            .Legacy { .. } => r#"{"decision":"approved_for_session"}"#,
+            .Elicitation { .. } => r#"{"action":"accept","content":{}}"#,
+            .Questions { .. } => r#"{"answers":{}}"#,
+        }
+    }
+    match ask {
+        .Command { .. } | .Files => if allow { r#"{"decision":"accept"}"# } else { r#"{"decision":"decline"}"# },
+        .Permissions { wanted } => {
+            let granted = if allow { wanted.clone() } else { "{}" }
+            "{\"permissions\":$granted,\"scope\":\"turn\"}"
+        },
+        .Questions { ids, .. } => if allow { answers_result(message, ids) } else { r#"{"answers":{}}"# },
+        .Elicitation { .. } => if allow { r#"{"action":"accept","content":{}}"# } else { r#"{"action":"decline"}"# },
+        .Legacy { .. } => if allow { r#"{"decision":"approved"}"# } else { "{\"decision\":{\"denied\":{\"rejection\":${json_string(message)}}}}" },
+    }
+}
+
+/// Full access asks nothing but what a person must answer, and what the user's network rules hold.
+priv fn needs_no_person(ask: Ask) -> bool {
+    match ask {
+        .Command { network, .. } => !network,
+        .Files => true,
+        .Permissions { .. } => true,
+        .Elicitation { .. } => true,
+        .Legacy { .. } => true,
+        .Questions { .. } => false,
+    }
+}
+
+priv fn path_of(input: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(input).str_or("file_path", "")?
+}
+
+/// The card for a file change: the change itself, or every path when there are several.
+priv fn change_card(open: Open) -> (str, str) {
+    if open.calls.len() == 1 { return (open.calls[0].name.clone(), open.calls[0].input.clone()) }
+    let paths: Vec<str> = []
+    for call in open.calls {
+        let bytes = std.bytes.of_str(call.input)
+        let path: Option<str> = try path_of(bytes.view_of())
+        if path is .Some(p) { paths.push(p.clone()) }
+    }
+    ("Edit", object_of([("path", std.text.join(paths, ", "))]))
+}
+
+priv fn Manager.on_ask(mut m: Manager, move origin: Origin, move ask: Ask) needs { std.sys.Fs, std.sys.Threads } {
+    let own = m.slot_of(origin.thread)
+    let at = if own is .Some(_) { own } else { m.parent_of(origin.thread) }
+    let .Some(i) = at else {
+        m.send(result_line(origin.rpc, decision(ask, false, false, "")))
+        return
+    }
+    let .Some(p) = take_at(mut m.slots, i) else { return }
+    m.ask_of(mut p, own.is_some(), move origin, move ask)
+    m.slots.push(move p)
+}
+
+/// `own` is false for a subagent's question, whose items the chat has not seen.
+priv fn Manager.ask_of(mut m: Manager, mut p: Slot, own: bool, move origin: Origin, move ask: Ask) needs { std.sys.Fs, std.sys.Threads } {
+    let rpc = origin.rpc.clone()
+    let .Some(turn) = std.mem.replace(mut p.turn, .None) else {
+        m.send(result_line(rpc, decision(ask, false, false, "")))
+        return
+    }
+    // A turn being stopped is asked nothing, and an elicitation we can't show is called off.
+    let called_off = turn.stopping || (own && origin.turn.len() > 0 && turn.id != origin.turn)
+    if ask is .Elicitation { answerable, .. } {
+        if !answerable { called_off = true }
+    }
+    if called_off {
+        let result = if ask is .Elicitation { .. } { r#"{"action":"cancel"}"# } else { decision(ask, false, false, "") }
+        m.send(result_line(rpc, result))
+        p.turn = .Some(move turn)
+        return
+    }
+    if p.spec.mode == FULL_ACCESS && needs_no_person(ask) {
+        m.send(result_line(rpc, decision(ask, true, false, "")))
+        p.turn = .Some(move turn)
+        return
+    }
+    let item = origin.item.clone()
+    let id = "${turn.tag}:$item"
+    let name = ""
+    let input = ""
+    match ask {
+        .Command { input: command, .. } => {
+            name = "Bash"
+            input = command.clone()
+        },
+        .Files => {
+            name = "Edit"
+            input = "{}"
+            if open_at(turn, item) is .Some(found) {
+                let open = turn.open[found].clone()
+                id = call_id(turn, item, open.calls, 0)
+                let (card, what) = change_card(open)
+                name = card.clone()
+                input = what.clone()
+            }
+        },
+        .Permissions { wanted } => {
+            name = "Permissions"
+            input = wanted.clone()
+        },
+        .Questions { input: questions, .. } => {
+            name = "AskUserQuestion"
+            input = questions.clone()
+        },
+        .Elicitation { input: message, name: server, .. } => {
+            name = server.clone()
+            input = message.clone()
+            // The question is about the server's running tool, so the card goes under it.
+            let prefix = "${server}__"
+            for open in turn.open {
+                if open.calls.len() > 0 && open.calls[0].name.starts_with(prefix) { id = call_id(turn, open.item, open.calls, 0) }
+            }
+        },
+        .Legacy { name: tool, input: what } => {
+            name = tool.clone()
+            input = what.clone()
+        },
+    }
+    let request = "codex-${m.server.id}-$rpc"
+    m.emit(p.spec.thread, .Asked { request: request.clone(), item: id, name, input })
+    p.asked.push(Question { request, rpc: rpc.clone(), ask: move ask })
+    p.turn = .Some(move turn)
+}
+
+// Deadlines.
+
+priv fn Manager.next_deadline(m: Manager) -> u64 {
+    let times: Vec<u64> = [m.server.idle_at]
+    for pending in m.server.pending { times.push(pending.by) }
+    for p in m.slots { times.push(p.stop_by) }
+    for dying in m.dying { times.push(dying.by) }
+    let next: u64 = 0
+    for at in times {
+        if at > 0 && (next == 0 || at < next) { next = at }
+    }
+    next
+}
+
+priv fn Manager.expire(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let now = std.sys.Clock.now()
+    for pending in m.server.pending {
+        if now >= pending.by {
+            m.fail_all("Codex didn't answer", true)
+            break
+        }
+    }
+    loop {
+        let due: Option<u64> = .None
+        for i in 0..m.slots.len() {
+            if m.slots[i].stop_by > 0 && now >= m.slots[i].stop_by { due = .Some(i) }
+        }
+        let .Some(i) = due else { break }
+        let .Some(p) = take_at(mut m.slots, i) else { break }
+        m.give_up(mut p)
+        m.slots.push(move p)
+    }
+    if m.server.idle_at > 0 && now >= m.server.idle_at { m.retire() }
+    let i: u64 = 0
+    while i < m.dying.len() {
+        if m.dying[i].by > 0 && now >= m.dying[i].by {
+            kill_tree(m.dying[i].pid, m.dying[i].mark)
+            m.dying[i].by = 0
+        }
+        i += 1
+    }
+}
+
+/// A stopped turn that did not end.
+priv fn Manager.give_up(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    p.stop_by = 0
+    if p.turn is .Some(turn) { p.stuck = .Some(turn.id.clone()) }
+    if m.others_busy() {
+        // Loaded again only once the old turn is gone, which `advance` sees to.
+        p.loaded = false
+    } else {
+        m.kill_server()
+        unload_slot(mut p)
+    }
+    m.end_turn(mut p, .Interrupted, "")
+}
+
+/// Starts the idle clock once nothing runs, and stops it while something does.
+priv fn Manager.settle(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if m.server.id == 0 { return }
+    let stuck = false
+    for p in m.slots {
+        if p.stuck.is_some() { stuck = true }
+    }
+    if !m.server.pending.is_empty() || m.others_busy() {
+        m.server.idle_at = 0
+    } else if stuck {
+        m.kill_server()
+    } else if m.server.idle_at == 0 {
+        m.server.idle_at = std.sys.Clock.now() + m.config.idle_ms * MS
+    }
+}
+
+// Closing.
+
+priv fn Manager.shut(move m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    m.fail_steers("", "Codex is closing.")
+    for i in 0..m.slots.len() {
+        let p = m.slots[i].clone()
+        m.abandon(mut p, .Interrupted, "")
+        m.slots[i] = p.clone()
+    }
+    // Asked politely first, so conversations are saved.
+    m.retire()
+    let deadline = std.sys.Clock.now() + CLOSE_WAIT_NS
+    while m.live.len() > 0 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        match m.inbox.recv_timeout(deadline - now) {
+            .Ok(item) => {
+                if item is .From { id, msg } {
+                    if msg is .Closed { .. } { let _ = m.live.remove(id) }
+                    // One that was still starting.
+                    if msg is .Spawned { pid } { let _ = signal(pid, SIGTERM) }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    for dying in m.dying {
+        kill_tree(if m.live.contains(dying.id) { dying.pid } else { 0 }, dying.mark)
+    }
+    let Manager { config: _, events, inbox, tx, slots: _, server: _, dying: _, threads, live: _, born: _, processes: _, requests: _ } = move m
+    for thread in move threads { std.sys.Thread.join(move thread) }
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
+    std.sync.Sink.release(move events)
+}

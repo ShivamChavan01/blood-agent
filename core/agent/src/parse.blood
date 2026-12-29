@@ -1,0 +1,307 @@
+/// Turns Claude Code's `stream-json` lines into messages for the manager. Pure: no process.
+/// Unknown message types are skipped, since Claude Code adds new ones between releases.
+namespace agent
+
+/// What the threads serving one process tell the manager.
+pub enum Msg {
+    Spawned { pid: u32 },
+    /// The `initialize` request was answered.
+    Ready,
+    Session { id: str },
+    /// Transcript message uuid that rewind can cut the session at.
+    Cursor { uuid: str },
+    /// Whether Claude accepted or dropped a steered user message.
+    SteerState { uuid: str, accepted: bool },
+    /// Part of a turn.
+    Report { event: shape.AgentEvent },
+    Ask { request: str, item: str, name: str, input: str, suggestions: str },
+    CancelAsk { request: str },
+    Result { failed: bool, error: str, input_tokens: u64, output_tokens: u64 },
+    /// How many background tasks are still running.
+    Background { count: u64 },
+    /// Output that means nothing to the chat but shows the process is alive.
+    Alive,
+    /// The answer to any other request of ours, which says nothing about a message.
+    Control,
+    /// The process is gone and has been reaped.
+    Closed { message: str },
+    /// The line handed to a writer thread has been written, or can't be.
+    Wrote,
+}
+
+priv const TOOL_OUTPUT_LIMIT: u64 = 1048576
+priv const CUT_NOTE: str = "\n[output cut at 1 MiB]"
+
+/// A text block that is still streaming.
+priv struct Block { index: u64, text: str }
+
+pub struct Parser {
+    /// The API message now streaming, which names its blocks.
+    priv message: str,
+    priv open: Vec<Block>,
+    /// The API message's text came in pieces, so its `assistant` line is a repeat.
+    priv streamed: str,
+    /// Something was shown since the last result.
+    priv shown: bool,
+}
+
+pub fn Parser.new() -> Parser {
+    Parser { message: "", open: [], streamed: "", shown: false }
+}
+
+/// Parses one line of output onto `out`.
+pub fn Parser.line(mut p: Parser, line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let kind = root.str_or("type", "")?
+    // A subagent's messages belong to a nested run, not to the reply.
+    if root.opt_str("parent_tool_use_id")? is .Some(_) {
+        out.push(.Alive)
+        return
+    }
+    let before = out.len()
+    parse_echoed_steers(root, mut out)?
+    if kind == "stream_event" {
+        p.stream_event(root.field("event")?, mut out)?
+    } else if kind == "assistant" {
+        let uuid = root.str_or("uuid", "")?
+        p.assistant(root.field("message")?, uuid, mut out)?
+    } else if kind == "user" {
+        let uuid = root.str_or("uuid", "")?
+        let skip_cursor = root.bool_or("isSynthetic", false)? || root.bool_or("isReplay", false)?
+        p.tool_results(root.field("message")?, uuid, skip_cursor, mut out)?
+    } else if kind == "system" {
+        parse_system(root, mut out)?
+    } else if kind == "command_lifecycle" {
+        parse_command_lifecycle(root, mut out)?
+    } else if kind == "control_request" {
+        parse_ask(root, mut out)?
+    } else if kind == "control_cancel_request" {
+        out.push(.CancelAsk { request: root.str_or("request_id", "")? })
+    } else if kind == "control_response" {
+        let response = root.field("response")?
+        out.push(if response.str_or("request_id", "")? == "init" { .Ready } else { .Control })
+    } else if kind == "result" {
+        p.result(root, mut out)?
+    }
+    if out.len() == before { out.push(.Alive) }
+}
+
+priv fn parse_system(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let subtype = root.str_or("subtype", "")?
+    if subtype == "init" {
+        out.push(.Session { id: root.str_or("session_id", "")? })
+    } else if subtype == "background_tasks_changed" {
+        let tasks = root.field("tasks")?
+        let count: u64 = 0
+        while tasks.next_elem()? is .Some(_) { count += 1 }
+        out.push(.Background { count })
+    }
+}
+
+priv fn parse_echoed_steers(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    if root.opt_field("user_message_uuids")? is .Some(uuids) {
+        if uuids.kind()? is .Array {
+            let list = uuids
+            while list.next_elem()? is .Some(one) {
+                if one.kind()? is .Str {
+                    let uuid = one.as_str()?
+                    if uuid.len() > 0 { out.push(.SteerState { uuid, accepted: true }) }
+                }
+            }
+            return
+        }
+    }
+    let uuid = root.str_or("user_message_uuid", "")?
+    if uuid.len() > 0 { out.push(.SteerState { uuid, accepted: true }) }
+}
+
+priv fn parse_command_lifecycle(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let uuid = root.str_or("command_uuid", "")?
+    let state = root.str_or("state", "")?
+    if uuid.len() == 0 { return }
+    if state == "started" {
+        out.push(.SteerState { uuid, accepted: true })
+    } else if state == "cancelled" || state == "discarded" || state == "refused" {
+        out.push(.SteerState { uuid, accepted: false })
+    }
+}
+
+priv fn parse_ask(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let request = root.field("request")?
+    if request.str_or("subtype", "")? != "can_use_tool" { return }
+    let suggestions = if request.opt_field("permission_suggestions")? is .Some(value) {
+        std.text.from_utf8_lossy(value.raw()?)
+    } else {
+        ""
+    }
+    out.push(.Ask {
+        request: root.str_or("request_id", "")?,
+        item: request.str_or("tool_use_id", "")?,
+        name: request.str_or("tool_name", "")?,
+        input: raw_json(request, "input")?,
+        suggestions,
+    })
+}
+
+priv fn raw_json(object: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if object.opt_field(key)? is .Some(value) {
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    "{}"
+}
+
+priv fn Parser.stream_event(mut p: Parser, event: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let kind = event.str_or("type", "")?
+    if kind == "message_start" {
+        p.flush(mut out)
+        p.message = event.field("message")?.str_or("id", "")?
+    } else if kind == "content_block_delta" {
+        let index = event.u64_or("index", 0)?
+        let delta = event.field("delta")?
+        let what = delta.str_or("type", "")?
+        let item = "${p.message}:$index"
+        if what == "text_delta" {
+            let text = delta.str_or("text", "")?
+            p.streamed = p.message.clone()
+            p.shown = true
+            p.append(index, text)
+            out.push(.Report { event: .Text { item, delta: text } })
+        } else if what == "thinking_delta" {
+            let text = delta.str_or("thinking", "")?
+            if text.len() > 0 { out.push(.Report { event: .Thinking { item, delta: text } }) }
+        }
+    } else if kind == "content_block_stop" {
+        let index = event.u64_or("index", 0)?
+        for i in 0..p.open.len() {
+            if p.open[i].index == index {
+                let block = p.open[i].clone()
+                let _ = drop_at(mut p.open, i)
+                out.push(.Report { event: .TextDone { item: "${p.message}:$index", text: block.text.clone() } })
+                break
+            }
+        }
+    }
+}
+
+priv fn Parser.append(mut p: Parser, index: u64, text: str) {
+    for i in 0..p.open.len() {
+        if p.open[i].index == index {
+            p.open[i].text.push(text)
+            return
+        }
+    }
+    p.open.push(Block { index, text: text.clone() })
+}
+
+/// Ends the text blocks a stopped or broken reply left open.
+priv fn Parser.flush(mut p: Parser, mut out: Vec<Msg>) {
+    for block in p.open {
+        out.push(.Report { event: .TextDone { item: "${p.message}:${block.index}", text: block.text.clone() } })
+    }
+    p.open.clear()
+}
+
+/// Tool calls, and text that did not come in pieces. Claude Code's own notes about a failure
+/// (model `<synthetic>`) are left out, because the result carries the same words.
+priv fn Parser.assistant(mut p: Parser, message: std.json.Cursor, uuid: str, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let id = message.str_or("id", "")?
+    let synthetic = message.str_or("model", "")? == "<synthetic>"
+    let content = message.field("content")?
+    if !(content.kind()? is .Array) { return }
+    let index: u64 = 0
+    while content.next_elem()? is .Some(block) {
+        let kind = block.str_or("type", "")?
+        if kind == "tool_use" {
+            p.shown = true
+            out.push(.Report { event: .ToolStarted {
+                item: block.str_or("id", "")?,
+                name: block.str_or("name", "")?,
+                input: raw_json(block, "input")?,
+            } })
+        } else if kind == "text" && !synthetic && p.streamed != id {
+            let text = block.str_or("text", "")?
+            let item = "$id:$index"
+            p.shown = true
+            out.push(.Report { event: .Text { item: item.clone(), delta: text.clone() } })
+            out.push(.Report { event: .TextDone { item, text } })
+        }
+        index += 1
+    }
+    if !synthetic && uuid.len() > 0 { out.push(.Cursor { uuid: uuid.clone() }) }
+}
+
+priv fn Parser.tool_results(mut p: Parser, message: std.json.Cursor, uuid: str, skip_cursor: bool, mut out: Vec<Msg>) fails { std.json.Bad } {
+    let content = message.field("content")?
+    if !(content.kind()? is .Array) { return }
+    while content.next_elem()? is .Some(block) {
+        if block.str_or("type", "")? != "tool_result" { continue }
+        out.push(.Report { event: .ToolDone {
+            item: block.str_or("tool_use_id", "")?,
+            output: tool_output(block)?,
+            failed: block.bool_or("is_error", false)?,
+        } })
+    }
+    if !skip_cursor && uuid.len() > 0 { out.push(.Cursor { uuid: uuid.clone() }) }
+}
+
+/// A tool's output as text, cut at 1 MiB.
+priv fn tool_output(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = ""
+    if block.opt_field("content")? is .Some(content) {
+        if content.kind()? is .Str {
+            text = content.as_str()?
+        } else if content.kind()? is .Array {
+            let parts = content
+            while parts.next_elem()? is .Some(part) {
+                if text.len() > 0 { text.push("\n") }
+                if part.str_or("type", "")? == "text" {
+                    text.push(part.str_or("text", "")?)
+                } else {
+                    text.push("[${part.str_or("type", "content")?}]")
+                }
+                if text.len() > TOOL_OUTPUT_LIMIT { break }
+            }
+        }
+    }
+    if text.len() <= TOOL_OUTPUT_LIMIT { return text }
+    let kept = text[0..text.floor_char_boundary(TOOL_OUTPUT_LIMIT)].clone()
+    kept.push(CUT_NOTE)
+    kept
+}
+
+/// `is_error` decides, not `subtype`: a failed sign-in ends with `subtype: "success"`.
+priv fn Parser.result(mut p: Parser, root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    p.flush(mut out)
+    let subtype = root.str_or("subtype", "")?
+    let failed = root.bool_or("is_error", false)? || subtype != "success"
+    let text = root.str_or("result", "")?
+    let error = ""
+    if failed {
+        error = text.clone()
+        if error.len() == 0 {
+            if root.opt_field("errors")? is .Some(errors) {
+                let list = errors
+                while list.next_elem()? is .Some(one) {
+                    if error.len() > 0 { error.push("; ") }
+                    error.push(one.as_str()?)
+                }
+            }
+        }
+        if error.len() == 0 { error = "Claude Code stopped: $subtype" }
+    } else if !p.shown && text.len() > 0 {
+        // A slash command answers only here.
+        let item = "${p.message}:result"
+        out.push(.Report { event: .Text { item: item.clone(), delta: text.clone() } })
+        out.push(.Report { event: .TextDone { item, text } })
+    }
+    p.shown = false
+    let input: u64 = 0
+    let output: u64 = 0
+    if root.opt_field("usage")? is .Some(usage) {
+        input = usage.u64_or("input_tokens", 0)?
+            + usage.u64_or("cache_creation_input_tokens", 0)?
+            + usage.u64_or("cache_read_input_tokens", 0)?
+        output = usage.u64_or("output_tokens", 0)?
+    }
+    out.push(.Result { failed, error, input_tokens: input, output_tokens: output })
+}

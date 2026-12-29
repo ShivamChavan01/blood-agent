@@ -1,0 +1,311 @@
+/// Runs the real `claude` program against `tools/fake-ai.mjs`. Not part of the package: `real.sh`
+/// copies it into a throwaway checkout. `AGENT_HOME` is an empty home folder, `AGENT_AI` the
+/// stand-in's port and `AGENT_DUMP` where it writes what it was sent.
+namespace agent
+
+priv struct Lab {
+    home: str,
+    port: str,
+    dump: str,
+    scopes: bool,
+}
+
+priv struct Reply {
+    lines: Vec<str>,
+    /// Milliseconds from the message to the first piece of text, and to the end.
+    first_ms: u64,
+    total_ms: u64,
+    session: str,
+}
+
+priv fn real_config(lab: Lab) -> Config {
+    let c = Config.new()
+    c.env = [
+        "HOME=${lab.home}",
+        "ANTHROPIC_BASE_URL=http://127.0.0.1:${lab.port}",
+        "ANTHROPIC_API_KEY=sk-lab",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    ]
+    c.scopes = lab.scopes
+    // Measure paging out here too, whatever this machine swaps to.
+    c.page_out_to_disk = lab.scopes
+    c.idle_ms = 2000
+    c
+}
+
+priv fn want(lab: Lab, thread: str, mode: str, resume: str) -> Spec {
+    Spec { thread: thread.clone(), cwd: "${lab.home}/w", model: "", mode: mode.clone(), effort: "", resume: resume.clone() }
+}
+
+/// Reads events to the end of a turn, answering a question with `allow`, and stopping at the
+/// first text when `stop` is set.
+priv fn collect(f: Fleet, events: std.sync.Channel<shape.Event>, thread: str, allow: bool, stop: bool) -> Reply needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let reply = Reply { lines: [], first_ms: 0, total_ms: 0, session: "" }
+    let stopped = false
+    loop {
+        let .Ok(event) = events.recv_timeout(60_000_000_000) else {
+            reply.lines.push("TIMEOUT")
+            break
+        }
+        let .Agent { event: e, .. } = event else { continue }
+        match e {
+            .Started { session } => reply.session = session.clone(),
+            .Text { item: _, delta } => {
+                if reply.first_ms == 0 { reply.first_ms = (std.sys.Clock.now() - from) / 1_000_000 }
+                if stop && !stopped {
+                    stopped = true
+                    f.stop(thread)
+                }
+                reply.lines.push("text $delta")
+            },
+            .TextDone { item: _, text } => reply.lines.push("done $text"),
+            .Thinking { item: _, delta } => reply.lines.push("thinking $delta"),
+            .ToolStarted { item: _, name, input } => reply.lines.push("tool $name $input"),
+            .ToolDone { item: _, output, failed } => reply.lines.push("result failed=$failed $output"),
+            .Asked { request, item: _, name, input: _ } => {
+                reply.lines.push("asked $name")
+                f.answer(thread, request, allow, "The user said no")
+            },
+            .Finished { outcome, error, input_tokens, output_tokens } => {
+                let word = match outcome {
+                    .Completed => "completed",
+                    .Interrupted => "interrupted",
+                    .Failed => "failed",
+                }
+                reply.lines.push("finished $word in=$input_tokens out=$output_tokens $error")
+                break
+            },
+            .Exited { message } => reply.lines.push("exited $message"),
+        }
+    }
+    reply.total_ms = (std.sys.Clock.now() - from) / 1_000_000
+    reply
+}
+
+priv fn summary(reply: Reply) -> str {
+    let kept: Vec<str> = []
+    let pieces: u64 = 0
+    for line in reply.lines {
+        if line.starts_with("text ") {
+            pieces += 1
+        } else {
+            kept.push(if line.len() > 90 { "${line[0..line.floor_char_boundary(90)]}…" } else { line.clone() })
+        }
+    }
+    "first text ${reply.first_ms} ms, end ${reply.total_ms} ms, $pieces text pieces\n    ${std.text.join(kept, "\n    ")}"
+}
+
+priv fn wait(ms: u64) {
+    let never = std.sync.Channel.new<u64>(0)
+    let _ = never.recv_timeout(ms * 1_000_000)
+    std.sync.Channel.release(move never)
+}
+
+/// The agent's first process, found by the mark of the `n`th process this run started.
+priv fn agent_pid(n: u64) -> u32 needs { std.sys.Fs, std.sys.Process } {
+    let mark = std.bytes.of_str("$MARK=${std.sys.Process.pid()}-$n")
+    for member in all_processes() {
+        if member.group == member.pid && marked(member.pid, mark.view_of()) { return member.pid }
+    }
+    0
+}
+
+priv fn slurp(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    found ?? false
+}
+
+priv fn kib(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let words = line[key.len()..line.len()].trim().split(" ")
+            let number: Option<u64> = try std.num.parse_u64(words[0])
+            return number ?? 0
+        }
+    }
+    0
+}
+
+/// Resident and swapped memory of one process, proportional, in MB.
+priv fn memory(pid: u32) -> str needs { std.sys.Fs } {
+    let text = slurp("/proc/$pid/smaps_rollup")
+    "RAM ${kib(text, "Pss:") / 1024} MB, swap ${kib(text, "SwapPss:") / 1024} MB"
+}
+
+priv fn state_of(pid: u32) -> str needs { std.sys.Fs } {
+    for line in slurp("/proc/$pid/status").lines() {
+        if line.starts_with("State:") { return line.clone() }
+    }
+    "gone"
+}
+
+priv fn cgroup_of(pid: u32) -> str needs { std.sys.Fs } {
+    let text = slurp("/proc/$pid/cgroup").trim()
+    let parts = text.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The last streaming request the stand-in got: how many messages, and whether earlier words are
+/// among them. It keeps only the start of each, which hides the first behind Claude's own notes.
+priv fn last_request(lab: Lab) -> str needs { std.sys.Fs } {
+    let last = ""
+    for line in slurp(lab.dump).lines() {
+        if line.contains("\"stream\":true") { last = line.clone() }
+    }
+    let count = ""
+    if last.starts_with("{\"n\":") {
+        let rest = last[5..last.len()].clone()
+        let parts = rest.split(",")
+        count = parts[0].clone()
+    }
+    "$count messages, includes second=${last.contains("beta-two")} third=${last.contains("gamma-three")}"
+}
+
+priv fn say_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn scenarios(lab: Lab) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {
+    let events = std.sync.Channel.new<shape.Event>(0)
+    defer std.sync.Channel.release(move events)
+    std.sys.Fs.make_dir_all("${lab.home}/w")?
+    let fleet = Fleet.new(real_config(lab), events.sink())?
+
+    fleet.warm(want(lab, "a", "approval-required", ""))
+    wait(1500)
+    fleet.say(want(lab, "a", "approval-required", ""), "alpha-one hello")
+    let hello = collect(fleet, events, "a", true, false)
+    let pid = agent_pid(1)
+    say_line("hello (warmed): ${summary(hello)}")
+    say_line("session ${hello.session}, claude pid $pid in ${cgroup_of(pid)}")
+
+    fleet.say(want(lab, "a", "approval-required", ""), "beta-two again")
+    let second = collect(fleet, events, "a", true, false)
+    say_line("second turn: ${summary(second)}")
+    say_line("same process: ${agent_pid(1) == pid}; AI saw ${last_request(lab)}")
+
+    say_line("awake: ${memory(pid)}; ${state_of(pid)}")
+    wait(10000)
+    say_line("asleep 10 s: ${memory(pid)}; ${state_of(pid)}")
+    fleet.say(want(lab, "a", "approval-required", ""), "gamma-three after sleep")
+    let woken = collect(fleet, events, "a", true, false)
+    say_line("after sleep: ${summary(woken)}")
+    say_line("same process: ${agent_pid(1) == pid}; AI saw ${last_request(lab)}")
+    say_line("after waking: ${memory(pid)}")
+
+    // Wake alone, without a model call.
+    for _ in 0..3 {
+        wait(3500)
+        let slept = state_of(pid)
+        let from = std.sys.Clock.now()
+        fleet.warm(want(lab, "a", "approval-required", ""))
+        while state_of(pid).contains("stopped") { }
+        let thawed = (std.sys.Clock.now() - from) / 1000
+        say_line("warm woke it from '$slept' in $thawed us")
+    }
+    wait(3500)
+    let from_sleep = state_of(pid)
+    fleet.say(want(lab, "a", "approval-required", ""), "delta asleep")
+    let asleep_reply = collect(fleet, events, "a", true, false)
+    fleet.say(want(lab, "a", "approval-required", ""), "delta awake")
+    let awake_reply = collect(fleet, events, "a", true, false)
+    say_line("first text from '$from_sleep' ${asleep_reply.first_ms} ms, awake ${awake_reply.first_ms} ms")
+
+    fleet.say(want(lab, "a", "approval-required", ""), "[[bash]] approve")
+    say_line("approve: ${summary(collect(fleet, events, "a", true, false))}")
+    say_line("file made: ${exists("${lab.home}/w/made.txt")}")
+    let _: Option<()> = try std.sys.Fs.remove("${lab.home}/w/made.txt")
+    fleet.say(want(lab, "a", "approval-required", ""), "[[bash]] deny")
+    say_line("deny: ${summary(collect(fleet, events, "a", false, false))}")
+    say_line("file made: ${exists("${lab.home}/w/made.txt")}")
+    fleet.say(want(lab, "a", "approval-required", ""), "[[slow]]")
+    say_line("stop: ${summary(collect(fleet, events, "a", true, true))}")
+    fleet.say(want(lab, "a", "approval-required", ""), "after stop")
+    say_line("after stop: ${summary(collect(fleet, events, "a", true, false))}; same process: ${agent_pid(1) == pid}")
+
+    fleet.say(want(lab, "f", "full-access", ""), "[[bash]] full")
+    say_line("full access: ${summary(collect(fleet, events, "f", true, false))}")
+    say_line("file made: ${exists("${lab.home}/w/made.txt")}")
+
+    // Sonnet in place, then full access, which needs a restart.
+    fleet.say(Spec { thread: "a", cwd: "${lab.home}/w", model: "sonnet", mode: "auto-accept-edits", effort: "", resume: "" }, "model change")
+    say_line("model and mode in place: ${summary(collect(fleet, events, "a", true, false))}; same process: ${agent_pid(1) == pid}")
+    fleet.say(want(lab, "a", "full-access", ""), "[[bash]] now full")
+    say_line("to full access: ${summary(collect(fleet, events, "a", true, false))}; old process: ${state_of(pid)}")
+    Fleet.close(move fleet)
+    say_line("left after close: ${leftovers()}")
+
+    // The first fleet's close ended the first channel.
+    let later = std.sync.Channel.new<shape.Event>(0)
+    defer std.sync.Channel.release(move later)
+    let again = Fleet.new(real_config(lab), later.sink())?
+    again.say(want(lab, "a", "approval-required", hello.session), "epsilon resumed")
+    say_line("restart with --resume: ${summary(collect(again, later, "a", true, false))}")
+    say_line("AI saw ${last_request(lab)}")
+    again.say(want(lab, "z", "approval-required", "00000000-0000-0000-0000-000000000000"), "no such session")
+    say_line("unknown session: ${summary(collect(again, later, "z", true, false))}")
+    let _ = later.recv_timeout(5_000_000_000)
+    Fleet.close(move again)
+    say_line("left after close: ${leftovers()}")
+}
+
+/// Processes still carrying a mark of this run.
+priv fn leftovers() -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let count: u64 = 0
+    for n in 1..8 {
+        if agent_pid(n) != 0 { count += 1 }
+    }
+    count
+}
+
+priv fn lab(scopes: bool) -> Lab needs { std.sys.Env } {
+    let home = std.sys.Env.var("AGENT_HOME") ?? ""
+    Lab {
+        home: "$home/${if scopes { "scope" } else { "plain" }}",
+        port: std.sys.Env.var("AGENT_AI") ?? "",
+        dump: std.sys.Env.var("AGENT_DUMP") ?? "",
+        scopes,
+    }
+}
+
+test "real claude, plain" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        say_line("===== without a scope =====")
+        scenarios(lab(false))?
+    }
+}
+
+test "real claude, scope" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        say_line("===== in a systemd scope =====")
+        scenarios(lab(true))?
+    }
+}
+
+/// Puts one agent to sleep and then waits to be killed, as a server that dies would.
+test "real claude, orphan" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let lab = lab(false)
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        std.sys.Fs.make_dir_all("${lab.home}/w")?
+        let fleet = Fleet.new(real_config(lab), events.sink())?
+        fleet.say(want(lab, "a", "approval-required", ""), "hello")
+        let _ = collect(fleet, events, "a", true, false)
+        wait(5000)
+        let pid = agent_pid(1)
+        say_line("asleep: ${state_of(pid)}")
+        let _: Option<()> = try std.sys.Fs.write("${lab.home}/pids", std.bytes.of_str("${std.sys.Process.pid()} $pid"))
+        wait(60000)
+        Fleet.close(move fleet)
+    }
+}

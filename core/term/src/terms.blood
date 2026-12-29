@@ -1,0 +1,319 @@
+/// Public `Terms` manager called on the owner thread. Every call returns immediately without
+/// waiting for a child process; all PTY I/O runs on the single background `Poller` thread.
+namespace term
+
+pub linear struct Terms {
+    priv tx: std.sync.Sink<Inbox>,
+    priv waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    priv metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>>,
+    priv next_gen: u64,
+    priv worker: std.sys.Thread<()>,
+}
+
+pub fn Terms.new(move sink: std.sync.Sink<shape.Event>) -> Terms needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Threads, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    Terms.new_with_config(Config.new(), move sink)?
+}
+
+pub fn Terms.new_with_config(move config: Config, move sink: std.sync.Sink<shape.Event>) -> Terms needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Threads, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let inbox: std.sync.Channel<Inbox> = std.sync.Channel.unbounded()
+    let tx: std.sync.Sink<Inbox> = inbox.sink()
+    let metas: std.sync.Shared<std.sync.Mutex<Map<str, SessionMeta>>> = std.sync.Shared.new_mutex(Map.new())
+    let waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex(.None)
+    let (shell, shell_args) = resolve_shell(config)
+    let arg: EngineArg = EngineArg {
+        config,
+        shell,
+        shell_args,
+        inbox,
+        events: sink,
+        metas: metas.share(),
+        waker_slot: waker_slot.share(),
+    }
+    match std.sys.Thread.spawn(move arg, { move a => run_engine(move a) }) {
+        .Ok(worker) => Terms { tx, waker_slot, metas, next_gen: 1u64, worker },
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg: a, error } = move failure
+            let EngineArg { inbox: ib, events: ev, metas: am, waker_slot: aw, .. } = move a
+            std.sync.Channel.close_drain(move ib) { move item => let _ = item }
+            std.sync.Sink.release(move ev)
+            std.sync.Shared.release_mutex(move am)
+            release_waker_slot(move aw)
+            std.sync.Sink.release(move tx)
+            std.sync.Shared.release_mutex(move metas)
+            release_waker_slot(move waker_slot)
+            fail error.clone()
+        },
+    }
+}
+
+priv fn Terms.send(t: Terms, move item: Inbox) {
+    let _ = t.tx.send(move item)
+    let wake_opt: Option<std.sys.Waker> = std.sync.Shared.with_mutex(t.waker_slot) { slot =>
+        match slot {
+            .Some(w) => .Some(w.share()),
+            .None => .None,
+        }
+    }
+    match move wake_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
+}
+
+priv fn Terms.mint_gen(mut t: Terms) -> str {
+    let g: u64 = t.next_gen
+    t.next_gen += 1u64
+    "gen-$g"
+}
+
+priv fn validate_cwd(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(cwd)?)
+    } catch {
+        e => .Err(e),
+    }
+    match st_res {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Dir {
+                .None
+            } else {
+                .Some(err_cwd_not_dir(cwd))
+            }
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .NotFound {
+                .Some(err_cwd_not_found(cwd))
+            } else {
+                .Some(err_cwd_stat(cwd, std.text.show(kind)))
+            }
+        },
+    }
+}
+
+priv fn lookup_meta(t: Terms, key: str) -> Option<SessionMeta> {
+    std.sync.Shared.with_mutex(t.metas) { map =>
+        map.lookup(key)
+    }
+}
+
+priv fn store_meta(t: Terms, move meta: SessionMeta) {
+    let k: str = meta.key.clone()
+    std.sync.Shared.with_mutex(t.metas) { mut map =>
+        map.insert(k, move meta)
+    }
+}
+
+/// Handles one T3 Code terminal RPC immediately on the owner thread.
+/// Unknown offer keys starting with `accept`, `compact`, or `omit` are ignored; plain full forms are sent.
+pub fn Terms.request(mut t: Terms, conn: u64, id: u64, tag: str, payload: str) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+    if tag == "subscribeTerminalMetadata" {
+        t.send(.SubMetadata { conn, id })
+        return .Open
+    }
+    if tag == "terminal.open" {
+        let args: OpenArgs = try { parse_open(payload)? } catch { std.json.Bad { .. } => return .Failed(err_cwd_stat("", "invalid payload")) }
+        if validate_cwd(args.cwd) is .Some(err_json) {
+            return .Failed(err_json)
+        }
+        let key: str = session_key(args.thread_id, args.terminal_id)
+        if lookup_meta(t, key) is .Some(existing) && existing.status is .Running {
+            return .Now(meta_snapshot_json(existing))
+        }
+        let gen: str = t.mint_gen()
+        let now: str = now_rfc3339()
+        let meta: SessionMeta = SessionMeta {
+            key: key.clone(),
+            thread_id: args.thread_id.clone(),
+            terminal_id: args.terminal_id.clone(),
+            cwd: args.cwd.clone(),
+            worktree_path: args.worktree_path.clone(),
+            status: .Starting,
+            pid: .None,
+            cols: args.cols,
+            rows: args.rows,
+            generation: gen.clone(),
+            updated_at: now.clone(),
+            exit: ExitInfo.none(),
+            error: .None,
+        }
+        let reply: str = meta_snapshot_json(meta)
+        store_meta(t, move meta)
+        t.send(.Open {
+            key,
+            thread_id: args.thread_id,
+            terminal_id: args.terminal_id,
+            cwd: args.cwd,
+            worktree_path: args.worktree_path,
+            cols: args.cols,
+            rows: args.rows,
+            env: args.env,
+            generation: gen,
+            updated_at: now,
+        })
+        return .Now(reply)
+    }
+    if tag == "terminal.attach" {
+        let args: AttachArgs = try { parse_attach(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        let key: str = session_key(args.thread_id, args.terminal_id)
+        let existing: Option<SessionMeta> = lookup_meta(t, key)
+        let cwd_str: str = args.cwd ?? ""
+        let spawn_if_missing: bool = existing.is_none() && !cwd_str.is_empty()
+        if spawn_if_missing {
+            if validate_cwd(cwd_str) is .Some(err_json) {
+                return .Failed(err_json)
+            }
+        } else if existing.is_none() {
+            return .Failed(err_session_lookup(args.thread_id, args.terminal_id))
+        }
+        let gen: str = t.mint_gen()
+        let now: str = now_rfc3339()
+        if spawn_if_missing {
+            store_meta(t, SessionMeta {
+                key: key.clone(),
+                thread_id: args.thread_id.clone(),
+                terminal_id: args.terminal_id.clone(),
+                cwd: cwd_str.clone(),
+                worktree_path: args.worktree_path.clone(),
+                status: .Starting,
+                pid: .None,
+                cols: args.cols,
+                rows: args.rows,
+                generation: gen.clone(),
+                updated_at: now.clone(),
+                exit: ExitInfo.none(),
+                error: .None,
+            })
+        }
+        t.send(.Attach {
+            key,
+            thread_id: args.thread_id,
+            terminal_id: args.terminal_id,
+            conn,
+            id,
+            observe: false,
+            has_size: args.has_size,
+            cols: args.cols,
+            rows: args.rows,
+            spawn_if_missing,
+            restart_if_not_running: args.restart_if_not_running,
+            cwd: cwd_str,
+            worktree_path: args.worktree_path,
+            env: args.env,
+            generation: gen,
+            updated_at: now,
+        })
+        return .Open
+    }
+    if tag == "terminal.observe" {
+        let ref_args: SessionRef = try { parse_session_ref(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        let key: str = session_key(ref_args.thread_id, ref_args.terminal_id)
+        if lookup_meta(t, key).is_none() {
+            return .Failed(err_session_lookup(ref_args.thread_id, ref_args.terminal_id))
+        }
+        t.send(.Attach {
+            key,
+            thread_id: ref_args.thread_id,
+            terminal_id: ref_args.terminal_id,
+            conn,
+            id,
+            observe: true,
+            has_size: false,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            spawn_if_missing: false,
+            restart_if_not_running: false,
+            cwd: "",
+            worktree_path: .None,
+            env: [],
+            generation: "",
+            updated_at: "",
+        })
+        return .Open
+    }
+    if tag == "terminal.write" {
+        let args: WriteArgs = try { parse_write(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        let key: str = session_key(args.thread_id, args.terminal_id)
+        let .Some(meta) = lookup_meta(t, key) else {
+            return .Failed(err_session_lookup(args.thread_id, args.terminal_id))
+        }
+        if !(meta.status is .Starting | .Running) {
+            return .Failed(err_not_running(args.thread_id, args.terminal_id))
+        }
+        if args.expected_pid is .Some(want) && meta.pid is .Some(have) && want != have {
+            return .Failed(err_process_changed())
+        }
+        t.send(.Write { key, data: args.data, expected_pid: args.expected_pid })
+        return .Now("null")
+    }
+    if tag == "terminal.resize" {
+        let args: ResizeArgs = try { parse_resize(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        let key: str = session_key(args.thread_id, args.terminal_id)
+        if lookup_meta(t, key).is_none() {
+            return .Failed(err_session_lookup(args.thread_id, args.terminal_id))
+        }
+        t.send(.Resize { key, conn, cols: args.cols, rows: args.rows })
+        return .Now("null")
+    }
+    if tag == "terminal.clear" {
+        let ref_args: SessionRef = try { parse_session_ref(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        let key: str = session_key(ref_args.thread_id, ref_args.terminal_id)
+        if lookup_meta(t, key).is_none() {
+            return .Failed(err_session_lookup(ref_args.thread_id, ref_args.terminal_id))
+        }
+        t.send(.Clear { key, generation: t.mint_gen(), updated_at: now_rfc3339() })
+        return .Now("null")
+    }
+    if tag == "terminal.close" {
+        let args: CloseArgs = try { parse_close(payload)? } catch { std.json.Bad { .. } => return .Failed(err_session_lookup("", "")) }
+        std.sync.Shared.with_mutex(t.metas) { mut map =>
+            match args.terminal_id {
+                .Some(tid) => {
+                    let _ = map.remove(session_key(args.thread_id, tid))
+                },
+                .None => {
+                    let to_drop: Vec<str> = []
+                    let keys: [str] = map.keys_view()
+                    for i in 0u64..keys.len() {
+                        if map.get_view(keys[i]) is .Some(m) && m.thread_id == args.thread_id {
+                            to_drop.push(keys[i].clone())
+                        }
+                    }
+                    for i in 0u64..to_drop.len() {
+                        let _ = map.remove(to_drop[i])
+                    }
+                },
+            }
+        }
+        t.send(.Close { thread_id: args.thread_id, terminal_id: args.terminal_id })
+        return .Now("null")
+    }
+    .Failed(err_session_lookup("", tag))
+}
+
+/// Detaches one stream listener. Terminals keep running after all listeners leave.
+pub fn Terms.leave(t: Terms, conn: u64, id: u64) {
+    t.send(.Leave { conn, id })
+}
+
+/// Detaches every stream listener belonging to `conn`. Terminals keep running.
+pub fn Terms.leave_all(t: Terms, conn: u64) {
+    t.send(.LeaveAll { conn })
+}
+
+/// Records that the screen acknowledged one `Stream` event for `(conn, id)` in order.
+pub fn Terms.acked(t: Terms, conn: u64, id: u64) {
+    t.send(.Acked { conn, id })
+}
+
+/// Shuts down the I/O thread and kills/reaps every live terminal session and its child processes.
+pub fn Terms.close(move t: Terms) {
+    t.send(.Shutdown)
+    let Terms { tx, waker_slot, metas, worker, .. } = move t
+    std.sys.Thread.join(move worker)
+    std.sync.Sink.release(move tx)
+    release_waker_slot(move waker_slot)
+    std.sync.Shared.release_mutex(move metas)
+}

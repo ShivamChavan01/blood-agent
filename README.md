@@ -1,66 +1,115 @@
-# Blood Workspace
+# Blood core for T3 Code
 
-An independent project to rebuild the T3 Code experience in Blood. The current build has an interactive terminal workspace. The native desktop window, parallel sessions, and interactive approvals are still on the [roadmap](docs/roadmap.md).
+[T3 Code](https://github.com/pingdotgg/t3code) runs coding agents like Claude Code and Codex from one screen.
+This project rebuilds its server in [Blood](https://github.com/anomalyco/blood), so it uses far less memory and
+answers faster.
 
-Run Claude Code or Codex in a dedicated Git worktree for each conversation. The CLI streams replies to your terminal, saves the thread locally, and takes a Git snapshot after each turn so you can review changes or rewind.
+**Right now this is only the core.** You still see T3 Code's own web screen, and the Blood core runs everything
+behind it. The whole frontend comes next, one part at a time. See the [roadmap](docs/roadmap.md).
 
-**Status** · Early Linux prototype written in [Blood](https://github.com/anomalyco/blood). All 29 tests passed with stand-in agents. Live Claude Code and Codex sessions are still unverified.
+Independent project, not made or endorsed by the T3 Code team.
 
-## Build and test
+## How much lighter it is
 
-Use Linux with Blood 0.0.23, Clang, Git, and Python 3. The tested environment used Ubuntu 26.04 and Clang 21.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/memory-dark.svg">
+  <img alt="Memory used by the server. Nothing open: T3 Code 358 MB, Blood core 12 MB. Screen open: 393 and 15 MB. After 26 messages in 11 chats: 592 and 18 MB." src="docs/img/memory-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/work-dark.svg">
+  <img alt="Processor time for 26 messages: T3 Code 11.9 s, Blood core 0.35 s. Start until ready: 3.5 s and 0.23 s." src="docs/img/work-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
+  <img alt="From sending a message to the end of the turn. New chat: T3 Code 1,491 ms, Blood core 840 ms. Next message: 615 and 414 ms. 10 new chats at once: 3,986 and 2,615 ms. 10 messages at once: 1,546 and 541 ms." src="docs/img/speed-light.svg">
+</picture>
+
+How to read these:
+
+- Both ran the same work on the same machine (4 cores, 8 GB) on Dec 29, 2026, with T3 Code nightly
+  `0.1.19-nightly.20261228.6924`. The numbers are averages of two runs each.
+- They used the real `claude` program with a stand-in for the AI service, so replies take the same time on both
+  sides. A real model takes longer to answer, which makes the difference in speed less noticeable.
+- The agents aren't counted. Each running Claude uses about 190 MB on either side.
+- T3 Code does more than this core does today, and some of its memory goes to those features.
+
+All results, and how to run them yourself, are in [core-measurements](docs/core-measurements.md).
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  screen["T3 Code's web screen<br/>(to be rebuilt next)"] <-->|WebSocket| link
+  subgraph core["The core, one Blood program"]
+    link["link<br/>web server, sign-in"] <--> app["app<br/>one thread owns all chats"]
+    app <--> chat["chat<br/>threads, turns, history"]
+    app <--> work["work<br/>Git, files, search"]
+    app <--> term["term<br/>terminals"]
+    app <--> agents["agent, codex, acp<br/>run the agents"]
+  end
+  chat --> db[("SQLite")]
+  agents <--> claude["Claude Code"]
+  agents <--> codex["Codex"]
+  agents <--> agy["Antigravity"]
+```
+
+One thread decides and saves. Anything slow, like Git or reading files, runs on other threads, so a busy agent
+doesn't hold up the rest.
+
+## What works
+
+- Chats with Claude Code, Codex and Antigravity, with approvals, stop, and many at once
+- Changing the agent in the middle of a chat. Each agent keeps its own conversation. When you go back to one, it
+  picks up where it was and is told only what it missed
+- Worktrees, diffs, undo and forks
+- Terminals, files, search, pictures and attachments
+- Commit, push and other Git actions
+- Settings, and opening the app in another browser on the same computer
+
+Claude Code and Codex were tested with their real programs and a stand-in for the AI service. Antigravity was only
+tested with a stand-in program.
+
+**Not there yet:** importing your old T3 Code chats, scheduled tasks, pull request and issue pages, usage pages,
+Cursor, OpenCode and other agents, projects with several folders, merging forks back, and T3 Code's own tools for
+agents. Some settings are saved but don't do anything yet. The core only accepts connections from your own computer.
+
+## Try it
+
+You need Linux on x86_64, Clang, Git and curl, and at least one agent installed and signed in. The build was tested
+on Ubuntu 26.04 with Clang 21.
 
 ```sh
 git clone https://github.com/ShivamChavan01/blood-agent.git
 cd blood-agent
-sh check.sh
+sh core/tools/setup.sh
+sh core/start.sh /path/to/your/project
 ```
 
-The script checks and lints the source, runs the tests, builds `./blood-agent`, and benchmarks it. See `report.txt` for the full output. Tests and benchmarks use local stand-ins and require no agent account.
+`setup.sh` downloads the matching T3 Code web screen (about 200 MB) and Blood 0.0.23 if you don't have it, checks
+both, and builds the core. `start.sh` opens the screen in your browser. Chats are kept in `~/.blood-core`, so an
+installed T3 Code isn't touched.
 
-## Open the workspace
+It's early software and agents can change files, so start with a project that is saved in Git.
 
-After building, run `./blood-agent` to start in the current directory with Claude Code and editing enabled. The executable keeps its original name. To start with Codex in read-only mode, run this instead.
+## Work on it
+
+Everything is in [`core/`](core), one folder per part. Run these from there, with Blood 0.0.23 on your PATH:
 
 ```sh
-./blood-agent workspace --agent codex --read-only --dir /path/to/repo
+blood check chat && blood test chat   # one part
+sh tools/smoke.sh try/client          # the whole app, after a build. Needs Node, claude and codex
 ```
 
-Type a message to start a thread. Each subsequent line continues that conversation. Wait for a reply before sending the next message.
+The tests use stand-ins for the AI services, so they don't use your plan.
 
-| Command | Action |
-| --- | --- |
-| `/threads` | List saved conversations |
-| `/open ID` | Resume a thread with its saved agent and permissions |
-| `/new` | Start a fresh thread on the next message |
-| `/show` | Read the transcript |
-| `/diff` | Review file changes |
-| `/quit` | Leave the workspace |
+- [Roadmap](docs/roadmap.md): what comes next
+- [Core map](docs/core-map.md): what T3 Code's server does and where its memory goes
+- [The first small version](docs/first-version.md): the command-line workspace this repo started with, in `src/`
 
-Launch flags apply to new threads. An existing thread can still allow edits when opened from a read-only session. Outside Git, the agent works directly in the chosen directory without snapshots.
+## Credits
 
-## Run individual commands
-
-Install and sign in to the agent CLI you want to use. Choose a Git repository with at least one commit. Start with a read-only request because the default mode allows edits.
-
-```sh
-./blood-agent new --agent codex --dir /path/to/repo --read-only "How do I run the tests?"
-./blood-agent list
-```
-
-Use `--agent claude` for Claude Code. To continue a conversation, replace `ID` with the thread ID from `list`.
-
-```sh
-./blood-agent send ID "Which tests cover error handling?"
-./blood-agent show ID
-./blood-agent diff ID
-```
-
-For editing sessions, use `diff ID TURN` to inspect a specific turn. Save any manual changes before running `rewind ID TURN`, which restores files in the thread's worktree. A worktree separates checkouts but does not sandbox an agent.
-
-Thread data lives under `$XDG_STATE_HOME/blood-agent` or defaults to `~/.local/state/blood-agent`.
-
-## Further reading
-
-- [Design](docs/design.md) describes event handling, thread storage, snapshots, and performance measurements.
-- [Roadmap](docs/roadmap.md) outlines planned features beyond the CLI.
+T3 Code is made by its own team and is MIT licensed. Parts ported from it keep that notice, and its license is in
+[`core/app/data/LICENSE`](core/app/data/LICENSE). The web screen isn't in this repo. `setup.sh` downloads it from
+T3 Code's own releases.

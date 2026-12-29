@@ -1,0 +1,400 @@
+/// What a settings change does. Most fields merge, but some are lists the screen edits one entry
+/// at a time, and some must be replaced whole or a removed value would come back.
+/// Follows `applyServerSettingsPatch` in T3 Code's `packages/shared/src/serverSettings.ts` (MIT).
+namespace settings
+
+/// Only the server sets these.
+const NOT_FOR_CLIENTS: [str; 10] = [
+    "rememberCodexMcpToolApproval", "telemetryTier", "telemetryTierUpdatedAt", "defaultTheme", "defaultThemeSetAt",
+    "defaultAppearance", "defaultAppearanceSetAt", "defaultSidebarRowLayout", "defaultSidebarRowLayoutSetAt", "revokeCodexMcpToolApprovals",
+]
+
+/// A changed value replaces the old one whole.
+const WHOLE: [str; 10] = [
+    "providerInstances", "defaultModelSelection", "fallbackModelSelection", "speechPostProcessingModelSelection", "sourceControlWriterModelSelection",
+    "reviewGuideModelSelection", "defaultProjectScripts", "disabledSkills", "favorites", "providerModelPreferences",
+]
+
+/// Each entry replaces one entry, and `null` removes it.
+const BY_ENTRY: [str; 5] = ["usageLimitSources", "secretProviders", "usagePriceOverrides", "usageModelAliases", "mcpServers"]
+
+/// Instructions rather than settings. They are carried out below and never stored.
+const EDITS: [str; 14] = [
+    "migrateModelPreferences", "setModelFavorites", "setModelsHidden", "setProviderModelOrder", "setAgentMcpServerOff", "setMcpServerEager",
+    "setProjectMcpServer", "removeProjectMcpServer", "projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides",
+    "worktreeCleanup", "textGenerators", "sourceControlHosts",
+]
+
+priv fn entries_of(v: Option<JVal>) -> Vec<JEntry> {
+    match v {
+        .Some(.Obj(entries)) => entries.clone(),
+        _ => [],
+    }
+}
+
+priv fn items_of(v: Option<JVal>) -> Vec<JVal> {
+    match v {
+        .Some(.Arr(items)) => items.clone(),
+        _ => [],
+    }
+}
+
+priv fn text_of(entries: Vec<JEntry>, key: str) -> str {
+    match jval_obj_get(entries, key) {
+        .Some(.Str(s)) => s,
+        _ => "",
+    }
+}
+
+priv fn is_true(entries: Vec<JEntry>, key: str) -> bool {
+    match jval_obj_get(entries, key) {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+priv fn without(entries: Vec<JEntry>, key: str) -> Vec<JEntry> {
+    let kept: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        if entries[i].key != key { kept.push(JEntry { key: entries[i].key.clone(), val: jval_clone(entries[i].val) }) }
+    }
+    kept
+}
+
+/// Puts each entry of `changes` over the one with its name. `null` removes it.
+priv fn merge_entries(current: Vec<JEntry>, changes: Vec<JEntry>) -> Vec<JEntry> {
+    let next: Vec<JEntry> = without(current, "")
+    for i in 0u64..changes.len() {
+        if changes[i].val is .Null {
+            next = without(next, changes[i].key)
+        } else {
+            jval_obj_set(mut next, changes[i].key, changes[i].val)
+        }
+    }
+    next
+}
+
+/// Adds `name` to a list of names or takes it out.
+priv fn set_member(names: Vec<JVal>, name: str, include: bool) -> JVal {
+    let kept: Vec<JVal> = []
+    let found: bool = false
+    for i in 0u64..names.len() {
+        let same: bool = match names[i] { .Str(s) => s == name, _ => false }
+        if same { found = true }
+        if !same || include { kept.push(jval_clone(names[i])) }
+    }
+    if include && !found { kept.push(.Str(name.clone())) }
+    .Arr(kept)
+}
+
+priv fn is_favorite(item: JVal, provider: str, model: str) -> bool {
+    let e: Vec<JEntry> = entries_of(.Some(jval_clone(item)))
+    text_of(e, "provider") == provider && text_of(e, "model") == model
+}
+
+/// The list the screen's change starts from. An older browser's own list counts only while none is saved.
+priv fn starting_from(next: Vec<JEntry>, patch: Vec<JEntry>, key: str) -> Option<JVal> {
+    match jval_obj_get(next, key) {
+        .Some(.Null) | .None => jval_obj_get(entries_of(jval_obj_get(patch, "migrateModelPreferences")), key),
+        .Some(v) => .Some(v),
+    }
+}
+
+priv fn edit_models(mut next: Vec<JEntry>, patch: Vec<JEntry>) {
+    let favorites: Option<JVal> = starting_from(next, patch, "favorites")
+    let changes: Vec<JVal> = items_of(jval_obj_get(patch, "setModelFavorites"))
+    if changes.len() > 0u64 {
+        let list: Vec<JVal> = items_of(favorites)
+        for i in 0u64..changes.len() {
+            let change: Vec<JEntry> = entries_of(.Some(jval_clone(changes[i])))
+            let provider: str = text_of(change, "provider")
+            let model: str = text_of(change, "model")
+            let kept: Vec<JVal> = []
+            let found: bool = false
+            let wanted: bool = is_true(change, "favorite")
+            for k in 0u64..list.len() {
+                let same: bool = is_favorite(list[k], provider, model)
+                if same { found = true }
+                if !same || wanted { kept.push(jval_clone(list[k])) }
+            }
+            if wanted && !found {
+                kept.push(.Obj([JEntry { key: "provider", val: .Str(provider) }, JEntry { key: "model", val: .Str(model) }]))
+            }
+            list = kept
+        }
+        favorites = .Some(.Arr(list))
+    }
+    if favorites is .Some(f) { jval_obj_set(mut next, "favorites", f) }
+
+    let preferences: Option<JVal> = starting_from(next, patch, "providerModelPreferences")
+    let hidden: Vec<JVal> = items_of(jval_obj_get(patch, "setModelsHidden"))
+    let order: Vec<JEntry> = entries_of(jval_obj_get(patch, "setProviderModelOrder"))
+    if hidden.len() > 0u64 || order.len() > 0u64 {
+        let all: Vec<JEntry> = entries_of(preferences)
+        for i in 0u64..hidden.len() {
+            let change: Vec<JEntry> = entries_of(.Some(jval_clone(hidden[i])))
+            let provider: str = text_of(change, "provider")
+            let one: Vec<JEntry> = model_preferences(all, provider)
+            let names: JVal = set_member(items_of(jval_obj_get(one, "hiddenModels")), text_of(change, "model"), is_true(change, "hidden"))
+            jval_obj_set(mut one, "hiddenModels", names)
+            jval_obj_set(mut all, provider, .Obj(one))
+        }
+        if order.len() > 0u64 {
+            let provider: str = text_of(order, "provider")
+            let one: Vec<JEntry> = model_preferences(all, provider)
+            jval_obj_set(mut one, "modelOrder", .Arr(items_of(jval_obj_get(order, "modelOrder"))))
+            jval_obj_set(mut all, provider, .Obj(one))
+        }
+        preferences = .Some(.Obj(all))
+    }
+    if preferences is .Some(p) { jval_obj_set(mut next, "providerModelPreferences", p) }
+}
+
+priv fn model_preferences(all: Vec<JEntry>, provider: str) -> Vec<JEntry> {
+    let one: Vec<JEntry> = entries_of(jval_obj_get(all, provider))
+    if one.len() > 0u64 { return one }
+    [JEntry { key: "hiddenModels", val: .Arr([]) }, JEntry { key: "modelOrder", val: .Arr([]) }]
+}
+
+/// A project's own settings. Each project's set is replaced, `null` or an empty set removes it, and
+/// its provider accounts stay unless the change names them.
+priv fn edit_projects(mut next: Vec<JEntry>, current: Vec<JEntry>, patch: Vec<JEntry>) {
+    let saved: Vec<JEntry> = entries_of(jval_obj_get(current, "projectSettingsOverrides"))
+    if jval_obj_get(patch, "projectSettingsOverrides") is .Some(.Obj(changes)) {
+        for i in 0u64..changes.len() {
+            let project: str = changes[i].key.clone()
+            let one: Vec<JEntry> = entries_of(.Some(jval_clone(changes[i].val)))
+            if !(changes[i].val is .Null) && !jval_obj_has(one, "providerInstances") {
+                match jval_obj_get(entries_of(jval_obj_get(saved, project)), "providerInstances") {
+                    .Some(kept) => jval_obj_set(mut one, "providerInstances", kept),
+                    .None => (),
+                }
+            }
+            saved = if one.len() == 0u64 { without(saved, project) } else { merge_entries(saved, [JEntry { key: project, val: .Obj(one) }]) }
+        }
+    }
+    let server: Vec<JEntry> = entries_of(jval_obj_get(patch, "setProjectMcpServer"))
+    if server.len() == 0u64 { server = entries_of(jval_obj_get(patch, "removeProjectMcpServer")) }
+    if server.len() > 0u64 {
+        let project: str = text_of(server, "projectId")
+        let one: Vec<JEntry> = entries_of(jval_obj_get(saved, project))
+        let change: JEntry = JEntry { key: text_of(server, "name"), val: jval_obj_get(server, "server") ?? .Null }
+        jval_obj_set(mut one, "mcpServers", .Obj(merge_entries(entries_of(jval_obj_get(one, "mcpServers")), [change])))
+        jval_obj_set(mut saved, project, .Obj(one))
+    }
+    jval_obj_set(mut next, "projectSettingsOverrides", .Obj(saved))
+}
+
+/// Per Git host, a changed field replaces the saved one. Hosts missing from a list of tokens keep
+/// theirs, and an empty list clears them all.
+priv fn edit_hosts(mut next: Vec<JEntry>, current: Vec<JEntry>, patch: Vec<JEntry>) {
+    let .Some(.Obj(changes)) = jval_obj_get(patch, "sourceControlHosts") else { return }
+    let hosts: Vec<JEntry> = entries_of(jval_obj_get(current, "sourceControlHosts"))
+    for i in 0u64..changes.len() {
+        let saved: Vec<JEntry> = entries_of(jval_obj_get(hosts, changes[i].key))
+        let fields: Vec<JEntry> = entries_of(.Some(jval_clone(changes[i].val)))
+        let tokens: Vec<JEntry> = entries_of(jval_obj_get(fields, "tokens"))
+        let one: Vec<JEntry> = saved
+        let old: Vec<JEntry> = entries_of(jval_obj_get(one, "tokens"))
+        for k in 0u64..fields.len() { jval_obj_set(mut one, fields[k].key, fields[k].val) }
+        if tokens.len() > 0u64 {
+            for k in 0u64..tokens.len() { jval_obj_set(mut old, std.text.ascii_lower_str(tokens[k].key.trim()), tokens[k].val) }
+            jval_obj_set(mut one, "tokens", .Obj(old))
+        }
+        jval_obj_set(mut hosts, changes[i].key, .Obj(one))
+    }
+    jval_obj_set(mut next, "sourceControlHosts", .Obj(hosts))
+}
+
+/// Text generators also accept `{"update": …}`, which only changes one that still exists.
+priv fn edit_generators(mut next: Vec<JEntry>, current: Vec<JEntry>, patch: Vec<JEntry>) {
+    let .Some(.Obj(changes)) = jval_obj_get(patch, "textGenerators") else { return }
+    let saved: Vec<JEntry> = entries_of(jval_obj_get(current, "textGenerators"))
+    let wanted: Vec<JEntry> = []
+    for i in 0u64..changes.len() {
+        match jval_obj_get(entries_of(.Some(jval_clone(changes[i].val))), "update") {
+            .Some(update) => if jval_obj_has(saved, changes[i].key) { wanted.push(JEntry { key: changes[i].key.clone(), val: update }) },
+            .None => wanted.push(JEntry { key: changes[i].key.clone(), val: jval_clone(changes[i].val) }),
+        }
+    }
+    jval_obj_set(mut next, "textGenerators", .Obj(merge_entries(saved, wanted)))
+}
+
+/// `null` and "off" are stored as they are. Custom rules start from the shared ones.
+priv fn edit_cleanup(mut next: Vec<JEntry>, current: Vec<JEntry>, patch: Vec<JEntry>) {
+    let .Some(wanted) = jval_obj_get(patch, "worktreeCleanup") else { return }
+    let change: Vec<JEntry> = entries_of(.Some(jval_clone(wanted)))
+    if text_of(change, "mode") != "custom" {
+        jval_obj_set(mut next, "worktreeCleanup", wanted)
+        return
+    }
+    let rules: Vec<JEntry> = []
+    let shared: Vec<JEntry> = entries_of(jval_obj_get(next, "storageCleanup"))
+    for i in 0u64..shared.len() {
+        if shared[i].key.starts_with("worktree") { jval_obj_set(mut rules, shared[i].key, shared[i].val) }
+    }
+    let saved: Vec<JEntry> = entries_of(jval_obj_get(current, "worktreeCleanup"))
+    let newer: [Vec<JEntry>; 2] = [entries_of(jval_obj_get(saved, "rules")), entries_of(jval_obj_get(change, "rules"))]
+    for list in newer {
+        for i in 0u64..list.len() { jval_obj_set(mut rules, list[i].key, list[i].val) }
+    }
+    jval_obj_set(mut next, "worktreeCleanup", .Obj([JEntry { key: "mode", val: .Str("custom") }, JEntry { key: "rules", val: .Obj(rules) }]))
+}
+
+/// A new writer model drops the options of the old one.
+priv fn edit_writer_model(mut next: Vec<JEntry>, patch: Vec<JEntry>) {
+    let .Some(.Obj(change)) = jval_obj_get(patch, "textGenerationModelSelection") else { return }
+    if !jval_obj_has(change, "instanceId") && !jval_obj_has(change, "model") { return }
+    let selection: Vec<JEntry> = entries_of(jval_obj_get(next, "textGenerationModelSelection"))
+    if !jval_obj_has(change, "options") { selection = without(selection, "options") }
+    jval_obj_set(mut next, "textGenerationModelSelection", .Obj(selection))
+}
+
+/// Folders used before stay known, so their worktrees can still be found.
+priv fn edit_worktrees_folder(mut next: Vec<JEntry>, current: Vec<JEntry>, patch: Vec<JEntry>) {
+    if !jval_obj_has(patch, "worktreesDirectory") { return }
+    let folder: str = text_of(next, "worktreesDirectory")
+    let before: str = text_of(current, "worktreesDirectory")
+    if folder == before { return }
+    let earlier: JVal = set_member(items_of(jval_obj_get(current, "previousWorktreesDirectories")), folder, false)
+    if !before.is_empty() { earlier = set_member(items_of(.Some(earlier)), before, true) }
+    jval_obj_set(mut next, "previousWorktreesDirectories", earlier)
+}
+
+/// How often things run by themselves: a named profile, or one with its own times.
+priv fn edit_activity(mut next: Vec<JEntry>, patch: Vec<JEntry>) {
+    if jval_obj_get(patch, "backgroundActivity") is .Some(.Obj(change)) {
+        let one: Vec<JEntry> = entries_of(jval_obj_get(next, "backgroundActivity"))
+        if jval_obj_get(change, "overrides") is .Some(times) { jval_obj_set(mut one, "overrides", times) }
+        jval_obj_set(mut next, "backgroundActivity", .Obj(one))
+        return
+    }
+    let times: Vec<JEntry> = []
+    for key in ["automaticGitFetchInterval", "providerHealthRefreshInterval"] {
+        if jval_obj_get(patch, key) is .Some(v) { jval_obj_set(mut times, key, v) }
+    }
+    let profile: str = text_of(patch, "backgroundActivityProfile")
+    if profile.is_empty() && times.len() == 0u64 { return }
+    let one: Vec<JEntry> = entries_of(jval_obj_get(next, "backgroundActivity"))
+    let was: str = text_of(one, "profile")
+    let base: str = if !profile.is_empty() { profile.clone() } else if was == "custom" { text_of(one, "baseProfile") } else { was.clone() }
+    let kept: Vec<JEntry> = if profile.is_empty() && was == "custom" { entries_of(jval_obj_get(one, "overrides")) } else { [] }
+    for i in 0u64..times.len() { jval_obj_set(mut kept, times[i].key, times[i].val) }
+    let made: Vec<JEntry> = [JEntry { key: "schemaVersion", val: .Num("1") }]
+    if times.len() == 0u64 {
+        made.push(JEntry { key: "profile", val: .Str(profile) })
+    } else {
+        made.push(JEntry { key: "profile", val: .Str("custom") })
+        made.push(JEntry { key: "baseProfile", val: .Str(if base.is_empty() { "balanced" } else { base }) })
+    }
+    made.push(JEntry { key: "overrides", val: .Obj(kept) })
+    jval_obj_set(mut next, "backgroundActivity", .Obj(made))
+}
+
+/// `current` with the change `patch` made to it.
+pub fn apply_patch(current: JVal, patch: JVal) -> JVal {
+    let before: Vec<JEntry> = entries_of(.Some(jval_clone(current)))
+    let asked: Vec<JEntry> = entries_of(.Some(jval_clone(patch)))
+    for key in NOT_FOR_CLIENTS { asked = without(asked, key) }
+    let plain: Vec<JEntry> = asked.clone()
+    for key in EDITS { plain = without(plain, key) }
+    for key in BY_ENTRY { plain = without(plain, key) }
+    plain = without(plain, "projectSettingsOverrides")
+
+    let next: Vec<JEntry> = entries_of(.Some(jval_deep_merge(jval_clone(current), .Obj(plain.clone()))))
+    for key in WHOLE {
+        if jval_obj_get(asked, key) is .Some(v) { jval_obj_set(mut next, key, v) }
+    }
+    for key in BY_ENTRY {
+        if jval_obj_get(asked, key) is .Some(.Obj(changes)) {
+            jval_obj_set(mut next, key, .Obj(merge_entries(entries_of(jval_obj_get(before, key)), changes)))
+        }
+    }
+    edit_models(mut next, asked)
+    if jval_obj_has(asked, "projectSettingsOverrides") || jval_obj_has(asked, "setProjectMcpServer") || jval_obj_has(asked, "removeProjectMcpServer") {
+        edit_projects(mut next, before, asked)
+    }
+    edit_hosts(mut next, before, asked)
+    edit_generators(mut next, before, asked)
+    edit_cleanup(mut next, before, asked)
+    edit_writer_model(mut next, asked)
+    edit_worktrees_folder(mut next, before, asked)
+    edit_activity(mut next, asked)
+    if jval_obj_get(asked, "setAgentMcpServerOff") is .Some(.Obj(c)) {
+        jval_obj_set(mut next, "disabledAgentMcpServers", set_member(items_of(jval_obj_get(next, "disabledAgentMcpServers")), text_of(c, "name"), is_true(c, "off")))
+    }
+    if jval_obj_get(asked, "setMcpServerEager") is .Some(.Obj(c)) {
+        jval_obj_set(mut next, "eagerMcpServers", set_member(items_of(jval_obj_get(next, "eagerMcpServers")), text_of(c, "name"), is_true(c, "eager")))
+    }
+    .Obj(next)
+}
+
+/// Puts saved secrets back where the screen sent only its placeholder: a row of dots, an address
+/// with dots in it, or an environment variable marked `valueRedacted`.
+priv fn restore_secrets(current: JVal, next: JVal) -> JVal from {} {
+    match (current, next) {
+        (.Str(old), .Str(new)) => {
+            if new == SECRET_REDACTED || (new.contains(SECRET_REDACTED) && redact_url(old) == new) { .Str(old.clone()) } else { .Str(new.clone()) }
+        },
+        (.Obj(old), .Obj(new)) => {
+            let out: Vec<JEntry> = []
+            for i in 0u64..new.len() {
+                let value: JVal = jval_clone(new[i].val)
+                out.push(JEntry { key: new[i].key.clone(), val: match jval_obj_get(old, new[i].key) {
+                    .Some(before) => restore_secrets(before, value),
+                    .None => value,
+                } })
+            }
+            .Obj(out)
+        },
+        (.Arr(old), .Arr(new)) => {
+            let out: Vec<JVal> = []
+            for i in 0u64..new.len() { out.push(restore_variable(old, new[i])) }
+            .Arr(out)
+        },
+        (_, n) => jval_clone(n),
+    }
+}
+
+priv fn restore_variable(old: Vec<JVal>, new: JVal) -> JVal {
+    let one: Vec<JEntry> = entries_of(.Some(jval_clone(new)))
+    if !is_true(one, "valueRedacted") { return jval_clone(new) }
+    one = without(one, "valueRedacted")
+    if !text_of(one, "value").is_empty() { return .Obj(one) }
+    let name: str = text_of(one, "name")
+    for i in 0u64..old.len() {
+        let before: Vec<JEntry> = entries_of(.Some(jval_clone(old[i])))
+        if text_of(before, "name") == name { jval_obj_set(mut one, "value", .Str(text_of(before, "value"))) }
+    }
+    .Obj(one)
+}
+
+/// The provider settings page changes one provider at a time: this adds, replaces or resets it.
+/// Follows `applyProviderInstanceMutation` in T3 Code's `apps/server/src/serverSettings.ts` (MIT), but a
+/// reset goes back to what this machine starts with.
+priv fn change_provider(settings: JVal, defaults: JVal, mutation: Vec<JEntry>, path: str) -> JVal fails { SettingsError } {
+    let next: Vec<JEntry> = entries_of(.Some(jval_clone(settings)))
+    let all: Vec<JEntry> = entries_of(jval_obj_get(next, "providerInstances"))
+    let id: str = text_of(mutation, "instanceId")
+    let operation: str = text_of(mutation, "operation")
+    if id.is_empty() { fail make_err(.BadInput, "Server settings update failed at $path: the provider change names no provider") }
+    match operation {
+        "create" | "upsert" => {
+            if operation == "create" && jval_obj_has(all, id) {
+                fail make_err(.BadInput, "Server settings update failed at $path: provider '$id' already exists")
+            }
+            let .Some(.Obj(instance)) = jval_obj_get(mutation, "instance") else {
+                fail make_err(.BadInput, "Server settings update failed at $path: the provider change has no 'instance'")
+            }
+            jval_obj_set(mut all, id, .Obj(instance))
+        },
+        "remove" => {
+            all = without(all, id)
+            let first: Vec<JEntry> = entries_of(jval_obj_get(entries_of(.Some(jval_clone(defaults))), "providerInstances"))
+            if jval_obj_get(first, id) is .Some(entry) { jval_obj_set(mut all, id, entry) }
+        },
+        _ => fail make_err(.BadInput, "Server settings update failed at $path: unknown provider change '$operation'"),
+    }
+    jval_obj_set(mut next, "providerInstances", .Obj(all))
+    .Obj(next)
+}

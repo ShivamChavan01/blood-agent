@@ -1,0 +1,627 @@
+/// Regression tests for stage 2 features: queue, questions, projects, thread organization,
+/// titles, worktree and undo.
+namespace chat;
+
+priv const CLAUDE: str = "{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\",\"options\":[{\"id\":\"effort\",\"value\":\"medium\"}]}"
+priv const CODEX: str = "{\"instanceId\":\"codex\",\"model\":\"gpt-5-codex\",\"options\":[{\"id\":\"reasoningEffort\",\"value\":\"high\"}]}"
+
+priv fn cmd(mut chat: Chat, command: str, kind: str, thread: str, rest: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = "{\"commandId\":${quote(command)},\"type\":\"${kind}\",\"threadId\":${quote(thread)}${rest}}"
+    chat.command("orchestration.dispatchCommand", payload, now)?
+}
+
+priv fn proj_cmd(mut chat: Chat, command: str, kind: str, project: str, rest: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = "{\"commandId\":${quote(command)},\"type\":\"${kind}\",\"projectId\":${quote(project)}${rest}}"
+    chat.command("projects.mutate", payload, now)?
+}
+
+priv fn finish_turn(mut chat: Chat, thread: str, ordinal: u64, outcome: shape.Outcome, now: i64) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = chat.agent_event(thread, shape.AgentEvent.Finished { outcome, error: "", input_tokens: 10, output_tokens: 5 }, now)?
+    chat.captured(thread, ordinal, "commit-${ordinal}", "[]", now + 1)?
+}
+
+priv fn setup_claude(mut chat: Chat, now: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let project = chat.add_project("/work", "work", now)?
+    let created = cmd(mut chat, "mk-t1", "thread.create", "t1", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", now)?
+    assert created.ok
+    let sent = cmd(mut chat, "m-1", "message.dispatch", "t1", ",\"messageId\":\"msg-1\",\"text\":\"first\"", now)?
+    assert sent.ok
+    let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-1" }, now)?
+    let _ = chat.take_changes()
+    project
+}
+
+priv fn has_start_turn(effects: Vec<Effect>) -> Option<(str, str, str)> {
+    for effect in effects {
+        if effect is .StartTurn { prompt, cwd, resume_session, .. } {
+            return .Some((prompt.clone(), cwd.clone(), resume_session.clone()))
+        }
+    }
+    .None
+}
+
+priv fn has_steer(effects: Vec<Effect>) -> Option<(str, str)> {
+    for effect in effects {
+        if effect is .Steer { message, prompt, .. } {
+            return .Some((message.clone(), prompt.clone()))
+        }
+    }
+    .None
+}
+
+priv fn first_pending_id(mut chat: Chat, thread: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let snap = chat.thread_snapshot(thread)? ?? ""
+    let bytes = std.bytes.of_str(snap)
+    (try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if root.get_field("projection")? is .Some(proj) {
+            if proj.get_field("runtimeRequests")? is .Some(found) {
+                let list = found
+                while list.next_elem()? is .Some(req) {
+                    if req.str_or("status", "")? == "pending" {
+                        return req.str_or("id", "")?
+                    }
+                }
+            }
+        }
+        ""
+    }).ok().unwrap_or("")
+}
+
+test "queue: edit, reorder, hold, resume and overtaken ordinal" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/queue1.db", 1000)?
+        defer chat.close()
+        let _ = setup_claude(mut chat, 1000)?
+
+        // Queue three messages behind running turn 1.
+        assert cmd(mut chat, "q2", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"two\"", 1001)?.ok
+        assert cmd(mut chat, "q3", "message.dispatch", "t1", ",\"messageId\":\"m3\",\"text\":\"three\"", 1002)?.ok
+        assert cmd(mut chat, "q4", "message.dispatch", "t1", ",\"messageId\":\"m4\",\"text\":\"four\"", 1003)?.ok
+
+        // Editing to empty without attachments is refused.
+        let bad_edit = cmd(mut chat, "ed-bad", "queued-run.edit", "t1", ",\"runId\":\"run:thread:t1:ordinal:2\",\"text\":\"   \",\"attachments\":[]", 1004)?
+        assert !bad_edit.ok
+
+        // Editing text with null modelSelection keeps existing selection intact.
+        let ok_edit = cmd(mut chat, "ed-ok", "queued-run.edit", "t1", ",\"runId\":\"run:thread:t1:ordinal:2\",\"text\":\"two-edited\",\"modelSelection\":null", 1005)?
+        assert ok_edit.ok
+        let snap = chat.thread_snapshot("t1")? ?? ""
+        assert snap.contains("two-edited")
+        assert !snap.contains("\"modelSelection\":null")
+
+        // Move run 4 before run 2 -> order is [4, 2, 3].
+        assert cmd(mut chat, "reord-1", "queued-run.reorder", "t1", ",\"runId\":\"run:thread:t1:ordinal:4\",\"beforeRunId\":\"run:thread:t1:ordinal:2\"", 1006)?.ok
+        // Move run 4 to end? No, move run 3 before run 2 -> [4, 3, 2].
+        assert cmd(mut chat, "reord-2", "queued-run.reorder", "t1", ",\"runId\":\"run:thread:t1:ordinal:3\",\"beforeRunId\":\"run:thread:t1:ordinal:2\"", 1007)?.ok
+
+        // Explicit Stop holds the queue when turn 1 finishes.
+        let stopped = cmd(mut chat, "st-1", "thread.stop", "t1", "", 1008)?
+        assert stopped.ok
+        assert finish_turn(mut chat, "t1", 1, .Interrupted, 1009)?.is_empty()
+
+        // An agent message does not release a held queue.
+        let ag = cmd(mut chat, "ag-1", "message.dispatch", "t1", ",\"messageId\":\"m5\",\"text\":\"five\",\"createdBy\":\"agent\"", 1010)?
+        assert ag.ok
+        assert ag.effects.is_empty()
+
+        // queued-run.start releases the queue and starts the chosen run (run 4).
+        let started4 = cmd(mut chat, "go-4", "queued-run.start", "t1", ",\"runId\":\"run:thread:t1:ordinal:4\"", 1011)?
+        assert started4.ok
+        assert has_start_turn(started4.effects) == .Some(("four", "/work", "s-1"))
+
+        // While run 4 is live, queued-run.start is refused.
+        assert !cmd(mut chat, "go-2-busy", "queued-run.start", "t1", ",\"runId\":\"run:thread:t1:ordinal:2\"", 1012)?.ok
+
+        // Finishing run 4 starts run 3 next (ordinal 3 <= started 4, so bumped past 4).
+        let next3 = finish_turn(mut chat, "t1", 4, .Completed, 1013)?
+        assert has_start_turn(next3) == .Some(("three", "/work", "s-1"))
+        let snap2 = chat.thread_snapshot("t1")? ?? ""
+        assert snap2.contains("\"ordinal\":6")
+    }
+}
+
+test "queue: resume after hold and user message releases held queue" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/queue2.db", 1000)?
+        defer chat.close()
+        let _ = setup_claude(mut chat, 1000)?
+        assert cmd(mut chat, "q2", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"queued\"", 1001)?.ok
+        assert cmd(mut chat, "st", "thread.stop", "t1", "", 1002)?.ok
+        assert finish_turn(mut chat, "t1", 1, .Interrupted, 1003)?.is_empty()
+
+        let resumed = cmd(mut chat, "res", "queue.resume", "t1", "", 1004)?
+        assert resumed.ok
+        assert has_start_turn(resumed.effects) == .Some(("queued", "/work", "s-1"))
+    }
+}
+
+test "queue: steer confirm, dropped requeue, starting wait, promote and codex steer" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/queue3.db", 1000)?
+        defer chat.close()
+        let _ = setup_claude(mut chat, 1000)?
+
+        // Active Claude steer emits Effect.Steer and confirms via ToolDone steer:<id>.
+        let steered = cmd(mut chat, "st-a", "message.dispatch", "t1", ",\"messageId\":\"ms1\",\"text\":\"nudge\",\"deliveryIntent\":\"steer\"", 1001)?
+        assert steered.ok
+        assert has_steer(steered.effects) == .Some(("ms1", "nudge"))
+        let _ = chat.agent_event("t1", shape.AgentEvent.ToolDone { item: "steer:ms1", output: "", failed: false }, 1002)?
+        let snap1 = chat.thread_snapshot("t1")? ?? ""
+        assert snap1.contains("\"id\":\"turn-item:message:ms1\"")
+        assert snap1.contains("\"inputIntent\":\"steer\"")
+
+        // Dropped steer is requeued ahead of the queue.
+        let steered2 = cmd(mut chat, "st-b", "message.dispatch", "t1", ",\"messageId\":\"ms2\",\"text\":\"retry-me\",\"deliveryIntent\":\"steer\"", 1003)?
+        assert has_steer(steered2.effects) == .Some(("ms2", "retry-me"))
+        let _ = chat.agent_event("t1", shape.AgentEvent.ToolDone { item: "steer:ms2", output: "", failed: true }, 1004)?
+
+        // Slash command queued at front cannot be promoted to steer.
+        assert cmd(mut chat, "q-slash", "message.dispatch", "t1", ",\"messageId\":\"mslash\",\"text\":\"/help\"", 1005)?.ok
+        let p_slash = cmd(mut chat, "pr-slash", "queued-message.promote-to-steer", "t1", ",\"targetRunId\":\"run:thread:t1:ordinal:1\",\"queuedRunId\":\"run:thread:t1:ordinal:3\"", 1006)?
+        assert p_slash.ok
+
+        // Now try promoting slash command once it is at index 0.
+        let p_slash0 = cmd(mut chat, "pr-slash0", "queued-message.promote-to-steer", "t1", ",\"targetRunId\":\"run:thread:t1:ordinal:1\",\"queuedRunId\":\"run:thread:t1:ordinal:3\"", 1007)?
+        assert !p_slash0.ok
+
+        // Regular queued message promotes directly into the running Claude turn.
+        assert cmd(mut chat, "q-reg", "message.dispatch", "t1", ",\"messageId\":\"mreg\",\"text\":\"urgent\"", 1008)?.ok
+        let p_reg = cmd(mut chat, "pr-reg", "queued-message.promote-to-steer", "t1", ",\"targetRunId\":\"run:thread:t1:ordinal:1\",\"queuedRunId\":\"run:thread:t1:ordinal:4\"", 1009)?
+        assert p_reg.ok
+        assert has_steer(p_reg.effects) == .Some(("mreg", "urgent"))
+
+        // Codex now supports active steering directly.
+        let _ = cmd(mut chat, "mk-cx", "thread.create", "cx1", ",\"projectId\":\"project-1000-1\",\"modelSelection\":${CODEX}", 1010)?
+        assert cmd(mut chat, "cx-m1", "message.dispatch", "cx1", ",\"messageId\":\"cm1\",\"text\":\"first\"", 1011)?.ok
+        let _ = chat.agent_event("cx1", shape.AgentEvent.Started { session: "cx-s1" }, 1012)?
+        let cx_steer = cmd(mut chat, "cx-m2", "message.dispatch", "cx1", ",\"messageId\":\"cm2\",\"text\":\"nudge-codex\",\"deliveryIntent\":\"steer\"", 1013)?
+        assert cx_steer.ok
+        assert has_steer(cx_steer.effects) == .Some(("cm2", "nudge-codex"))
+        assert capabilities_of("codex").contains("\"supportsActiveSteering\":true")
+        assert capabilities_of("codex").contains("\"supportsSteeringByInterruptRestart\":false")
+        let _ = chat.agent_event("cx1", shape.AgentEvent.ToolDone { item: "steer:cm2", output: "", failed: false }, 1014)?
+
+        // Explicit restart still stops the turn without holding the queue.
+        let cx_restart = cmd(mut chat, "cx-m3", "message.dispatch", "cx1", ",\"messageId\":\"cm3\",\"text\":\"override\",\"deliveryIntent\":\"restart\"", 1015)?
+        assert cx_restart.ok
+        assert cx_restart.effects.len() == 1
+        assert cx_restart.effects[0] is .Stop { .. }
+        let after_cx = finish_turn(mut chat, "cx1", 1, .Interrupted, 1016)?
+        assert has_start_turn(after_cx) == .Some(("override", "/work", "cx-s1"))
+    }
+}
+
+test "queue: steer sent while starting waits until turn runs, skipped if stopping" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/queue4.db", 1000)?
+        defer chat.close()
+        let project = chat.add_project("/work", "work", 1000)?
+        assert cmd(mut chat, "mk", "thread.create", "t1", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", 1001)?.ok
+        assert cmd(mut chat, "m1", "message.dispatch", "t1", ",\"messageId\":\"m1\",\"text\":\"start\"", 1002)?.ok
+        let pending_steer = cmd(mut chat, "m2", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"early\",\"deliveryIntent\":\"steer\"", 1003)?
+        assert pending_steer.ok
+        assert pending_steer.effects.is_empty()
+
+        let promoted = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-early" }, 1004)?
+        assert has_steer(promoted) == .Some(("m2", "early"))
+
+        // Second thread: stop before Started prevents promoting the waiting steer.
+        assert cmd(mut chat, "mk2", "thread.create", "t2", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", 1005)?.ok
+        assert cmd(mut chat, "t2m1", "message.dispatch", "t2", ",\"messageId\":\"t2m1\",\"text\":\"start\"", 1006)?.ok
+        assert cmd(mut chat, "t2m2", "message.dispatch", "t2", ",\"messageId\":\"t2m2\",\"text\":\"early2\",\"deliveryIntent\":\"steer\"", 1007)?.ok
+        assert cmd(mut chat, "t2stop", "thread.stop", "t2", "", 1008)?.ok
+        let not_promoted = chat.agent_event("t2", shape.AgentEvent.Started { session: "s-stop" }, 1009)?
+        assert not_promoted.is_empty()
+    }
+}
+
+test "questions: AskUserQuestion, multi-select answer, quoted keys, dismiss and empty" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/ask.db", 1000)?
+        defer chat.close()
+        let _ = setup_claude(mut chat, 1000)?
+
+        // Empty question input is immediately declined without creating a pending card.
+        let empty_fx = chat.agent_event("t1", shape.AgentEvent.Asked { request: "r0", item: "i0", name: "AskUserQuestion", input: "{\"questions\":[]}" }, 1001)?
+        assert empty_fx.len() == 1
+        let declined_empty = match empty_fx[0] {
+            .Answer { allow, .. } => !allow,
+            _ => false,
+        }
+        assert declined_empty
+
+        // Options before header checks cursor handles arbitrary key order.
+        let q_input = "{\"questions\":[{\"options\":[{\"label\":\"Red\",\"description\":\"\"},{\"label\":\"Blue\",\"description\":\"Cool\",\"preview\":\"#00f\"}],\"question\":\"Pick \\\"color\\\"?\",\"multiSelect\":true},{\"question\":\"Mode?\",\"header\":\"Env\",\"options\":[{\"label\":\"Dev\",\"description\":\"Local\"}],\"multiSelect\":false}]}"
+        let fx = chat.agent_event("t1", shape.AgentEvent.Asked { request: "r1", item: "i1", name: "AskUserQuestion", input: q_input }, 1002)?
+        assert fx.is_empty()
+        let req_id = first_pending_id(mut chat, "t1")?
+        assert req_id.len() != 0
+
+        // While a question waits, settle and snooze are refused.
+        assert !cmd(mut chat, "settle-q", "thread.settle", "t1", "", 1003)?.ok
+        assert !cmd(mut chat, "snooze-q", "thread.snooze", "t1", ",\"snoozedUntil\":\"2999-01-01T00:00:00.000Z\"", 1004)?.ok
+
+        // Empty answers are refused.
+        assert !cmd(mut chat, "ans-empty", "runtime-request.respond", "t1", ",\"requestId\":${quote(req_id)},\"answers\":{}", 1005)?.ok
+
+        // Answering with array and nested object formats sends Claude-shaped JSON object.
+        let answered = cmd(mut chat, "ans-ok", "runtime-request.respond", "t1", ",\"requestId\":${quote(req_id)},\"answers\":{\"Pick \\\"color\\\"?\":[\"Red\",\"Blue\"],\"Mode?\":{\"answers\":[\"Dev\"]}}", 1006)?
+        assert answered.ok
+        assert answered.effects.len() == 1
+        let ans_ok = match answered.effects[0] {
+            .Answer { allow, message, for_session, .. } => allow && !for_session && message.contains("Red, Blue") && message.contains("Dev") && message.contains("Pick \\\"color\\\"?"),
+            _ => false,
+        }
+        assert ans_ok
+        let snap = chat.thread_snapshot("t1")? ?? ""
+        assert snap.contains("\"questionAnswer\"")
+        assert snap.contains("\"preview\":\"#00f\"")
+        assert snap.contains("\"header\":\"Question 1\"")
+
+        // Second question dismissed via thread.user-input.dismiss.
+        let q2 = "{\"questions\":[{\"question\":\"Continue?\",\"header\":\"Go\",\"options\":[{\"label\":\"Yes\",\"description\":\"Proceed\"}],\"multiSelect\":false}]}"
+        let _ = chat.agent_event("t1", shape.AgentEvent.Asked { request: "r2", item: "i2", name: "AskUserQuestion", input: q2 }, 1007)?
+        let req2 = first_pending_id(mut chat, "t1")?
+        let dismissed = cmd(mut chat, "dis-2", "thread.user-input.dismiss", "t1", ",\"requestId\":${quote(req2)}", 1008)?
+        assert dismissed.ok
+        let dis_ok = match dismissed.effects[0] {
+            .Answer { allow, .. } => !allow,
+            _ => false,
+        }
+        assert dis_ok
+        assert !cmd(mut chat, "dis-again", "thread.user-input.dismiss", "t1", ",\"requestId\":${quote(req2)}", 1009)?.ok
+    }
+}
+
+test "projects: create, validate, update moves worktrees, delete persists" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo1")?
+        std.sys.Fs.make_dir_all("/repo2")?
+        {
+            let chat = Chat.open("/proj.db", 1000)?
+            defer chat.close()
+
+            // Relative path, missing dir without create flag, and extra folders are refused.
+            assert !proj_cmd(mut chat, "pc-rel", "project.create", "p1", ",\"title\":\"One\",\"workspaceRoot\":\"rel/path\"", 1001)?.ok
+            assert !proj_cmd(mut chat, "pc-miss", "project.create", "p1", ",\"title\":\"One\",\"workspaceRoot\":\"/missing\"", 1002)?.ok
+            assert !proj_cmd(mut chat, "pc-extra", "project.create", "p1", ",\"title\":\"One\",\"workspaceRoot\":\"/repo1\",\"trackedFolders\":[\"/repo2\"]", 1003)?.ok
+
+            let created = proj_cmd(mut chat, "pc-ok", "project.create", "p1", ",\"title\":\"One\",\"workspaceRoot\":\"/newdir/\",\"createWorkspaceRootIfMissing\":true", 1004)?
+            assert created.ok
+            assert created.body.contains("\"workspaceRoot\":\"/newdir\"")
+            assert created.body.contains("\"deletedAt\":null")
+
+            // Duplicate workspace root is refused.
+            assert !proj_cmd(mut chat, "pc-dup", "project.create", "p2", ",\"title\":\"Two\",\"workspaceRoot\":\"/newdir\"", 1005)?.ok
+
+            // autoPull true is refused; renaming sets hasCustomTitle; moving root updates worktrees.
+            let made_t = cmd(mut chat, "mk-t", "thread.create", "t1", ",\"projectId\":\"p1\",\"modelSelection\":${CLAUDE},\"worktreePath\":\"/newdir/wt/a\"", 1006)?
+            assert made_t.ok
+            assert !proj_cmd(mut chat, "pu-pull", "project.update", "p1", ",\"autoPull\":true", 1007)?.ok
+            let updated = proj_cmd(mut chat, "pu-ok", "project.update", "p1", ",\"title\":\"Renamed\",\"workspaceRoot\":\"/repo2\",\"pinned\":true,\"defaultModelSelection\":${CODEX}", 1008)?
+            assert updated.ok
+            assert updated.body.contains("\"hasCustomTitle\":true")
+            assert updated.body.contains("\"workspaceRoot\":\"/repo2\"")
+            assert chat.thread_cwd("t1") == .Some("/repo2/wt/a")
+
+            // Non-empty delete refuses without force and when expectedThreadIds misses a thread.
+            assert !proj_cmd(mut chat, "pd-no", "project.delete", "p1", "", 1009)?.ok
+            assert !proj_cmd(mut chat, "pd-stale", "project.delete", "p1", ",\"force\":true,\"expectedThreadIds\":[],\"snapshotSequence\":1", 1010)?.ok
+            let deleted = proj_cmd(mut chat, "pd-ok", "project.delete", "p1", ",\"force\":true,\"expectedThreadIds\":[\"t1\"],\"snapshotSequence\":1", 1011)?
+            assert deleted.ok
+            assert deleted.effects.len() == 2
+            assert deleted.body.contains("\"deletedAt\":\"1970-")
+            assert chat.projects().is_empty()
+        }
+        // Reopening confirms both project and its thread stayed deleted.
+        let again = Chat.open("/proj.db", 2000)?
+        defer again.close()
+        assert again.projects().is_empty()
+        assert again.thread_snapshot("t1")?.is_none()
+    }
+}
+
+test "organization: reorder, group, auto-settle, tool overrides, PRs and issues" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/org.db", 1000)?
+        defer chat.close()
+        let project = chat.add_project("/work", "work", 1000)?
+        assert cmd(mut chat, "mk", "thread.create", "t1", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", 1001)?.ok
+
+        // pin.reorder refused until pinned; active.reorder works while active.
+        assert !cmd(mut chat, "pr-bad", "thread.pin.reorder", "t1", ",\"orderKey\":\"k1\"", 1002)?.ok
+        assert cmd(mut chat, "ar-ok", "thread.active.reorder", "t1", ",\"orderKey\":\"a1\"", 1003)?.ok
+        assert cmd(mut chat, "pin", "thread.pin", "t1", ",\"orderKey\":\"p1\"", 1004)?.ok
+        assert !cmd(mut chat, "ar-bad", "thread.active.reorder", "t1", ",\"orderKey\":\"a2\"", 1005)?.ok
+        assert cmd(mut chat, "pr-ok", "thread.pin.reorder", "t1", ",\"orderKey\":\"p2\"", 1006)?.ok
+
+        // group.set checks expectedGroup and accepts null to clear.
+        assert cmd(mut chat, "grp1", "thread.group.set", "t1", ",\"group\":{\"id\":\"g1\",\"name\":\"Bugs\"}", 1007)?.ok
+        assert !cmd(mut chat, "grp-bad", "thread.group.set", "t1", ",\"expectedGroup\":{\"id\":\"g2\",\"name\":\"Other\"},\"group\":null", 1008)?.ok
+        assert cmd(mut chat, "grp-ok", "thread.group.set", "t1", ",\"expectedGroup\":{\"id\":\"g1\",\"name\":\"Bugs\"},\"group\":null", 1009)?.ok
+
+        // auto-settle and tool overrides.
+        assert cmd(mut chat, "as-off", "thread.auto-settle.set", "t1", ",\"enabled\":false", 1010)?.ok
+        assert chat.shell_snapshot().contains("\"autoSettleDisabledAt\":\"1970-")
+        assert cmd(mut chat, "as-on", "thread.auto-settle.set", "t1", ",\"enabled\":true", 1011)?.ok
+        assert chat.shell_snapshot().contains("\"autoSettleDisabledAt\":null")
+        assert cmd(mut chat, "to", "thread.tool-overrides.set", "t1", ",\"toolOverrides\":{\"Bash\":false}", 1012)?.ok
+
+        // PR link dedup, stack-dismissed re-link, watch false ok / true refused, unlink.
+        assert cmd(mut chat, "pr1", "thread.pull-request.link", "t1", ",\"host\":\"GitHub.com\",\"repository\":\"Org/Repo\",\"number\":42,\"url\":\"https://github.com/org/repo/pull/42\",\"source\":\"stack-dismissed\"", 1013)?.ok
+        assert cmd(mut chat, "pr2", "thread.pull-request.link", "t1", ",\"host\":\"github.com\",\"repository\":\"org/repo\",\"number\":42,\"url\":\"https://github.com/org/repo/pull/42\",\"source\":\"manual\"", 1014)?.ok
+        let pr_snap = chat.thread_snapshot("t1")? ?? ""
+        assert pr_snap.contains("\"source\":\"manual\"")
+        assert !pr_snap.contains("stack-dismissed")
+        assert cmd(mut chat, "prw-f", "thread.pull-request.watch", "t1", ",\"watching\":false", 1015)?.ok
+        assert !cmd(mut chat, "prw-t", "thread.pull-request.watch", "t1", ",\"watching\":true", 1016)?.ok
+        assert cmd(mut chat, "pru", "thread.pull-request.unlink", "t1", ",\"host\":\"github.com\",\"repository\":\"org/repo\",\"number\":42", 1017)?.ok
+        assert (chat.thread_snapshot("t1")? ?? "").contains("\"pullRequests\":[]")
+
+        // Issue link dedup (case-insensitive) and unlink.
+        let issue = ",\"tracker\":\"github\",\"host\":\"GitHub.com\",\"scope\":\"Org/Repo\",\"key\":\"7\",\"projectId\":${quote(project)},\"url\":\"https://github.com/org/repo/issues/7\",\"displayKey\":\"#7\",\"title\":\"Bug\",\"source\":\"manual\""
+        assert cmd(mut chat, "is1", "thread.issue.link", "t1", issue, 1018)?.ok
+        assert cmd(mut chat, "is2", "thread.issue.link", "t1", issue.replace("GitHub.com", "github.com"), 1019)?.ok
+        assert (chat.thread_snapshot("t1")? ?? "").contains("\"displayKey\":\"#7\"")
+        assert cmd(mut chat, "isu", "thread.issue.unlink", "t1", ",\"tracker\":\"github\",\"host\":\"github.com\",\"scope\":\"org/repo\",\"key\":\"7\"", 1020)?.ok
+        assert (chat.thread_snapshot("t1")? ?? "").contains("\"issues\":[]")
+    }
+}
+
+test "titles: launch generates title, manual rename wins, empty text skips, restart clears" {
+    provide { std.sys.MemFs } {
+        {
+            let chat = Chat.open("/titles.db", 1000)?
+            defer chat.close()
+            let project = chat.add_project("/work", "work", 1000)?
+
+            // Launch with generateTitle emits Effect.Title and sets titleRegeneration.
+            let l1 = "{\"commandId\":\"l1\",\"threadId\":\"t1\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"generateTitle\":true,\"initialMessage\":{\"messageId\":\"m1\",\"text\":\"Fix login bug\",\"attachments\":[]}}"
+            let r1 = chat.command("orchestration.launchThread", l1, 1001)?
+            assert r1.ok
+            let has_title = false
+            for e in r1.effects {
+                if e is .Title { text, .. } { has_title = text == "Fix login bug" }
+            }
+            assert has_title
+            chat.titled("t1", "Login bug fix", 1002)?
+            assert chat.shell_snapshot().contains("\"title\":\"Login bug fix\"")
+
+            // Manual rename while title is pending wins over a late titled() callback.
+            let l2 = "{\"commandId\":\"l2\",\"threadId\":\"t2\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"generateTitle\":true,\"initialMessage\":{\"messageId\":\"m2\",\"text\":\"Initial\",\"attachments\":[]}}"
+            assert chat.command("orchestration.launchThread", l2, 1003)?.ok
+            assert cmd(mut chat, "rn", "thread.metadata.update", "t2", ",\"title\":\"User title\"", 1004)?.ok
+            chat.titled("t2", "Late AI title", 1005)?
+            let shell = chat.shell_snapshot()
+            assert shell.contains("\"title\":\"User title\"")
+            assert !shell.contains("Late AI title")
+
+            // Empty initialMessage text does not emit Effect.Title.
+            let l3 = "{\"commandId\":\"l3\",\"threadId\":\"t3\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"generateTitle\":true,\"initialMessage\":{\"messageId\":\"m3\",\"text\":\"   \",\"attachments\":[]}}"
+            let r3 = chat.command("orchestration.launchThread", l3, 1006)?
+            assert r3.ok
+            for e in r3.effects {
+                assert !(e is .Title { .. })
+            }
+
+            // regenerateTitle on existing thread sets titleRegeneration and emits Effect.Title.
+            let regen = cmd(mut chat, "regen", "thread.metadata.update", "t1", ",\"regenerateTitle\":true", 1007)?
+            assert regen.ok
+            assert chat.title_request_id("t1") == .Some("regen")
+            let regen_title = false
+            for e in regen.effects {
+                if e is .Title { text, .. } { regen_title = text.contains("Fix login bug") }
+            }
+            assert regen_title
+            chat.titled_for("t1", "regen", "Better title", 1007)?
+            assert chat.shell_snapshot().contains("\"title\":\"Better title\"")
+            assert chat.shell_snapshot().contains("\"lastTitleRegeneration\":{\"status\":\"renamed\",\"requestId\":\"regen\"")
+
+            // Pending title left open before restart is cleared on reopen.
+            let l4 = "{\"commandId\":\"l4\",\"threadId\":\"t4\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"generateTitle\":true,\"initialMessage\":{\"messageId\":\"m4\",\"text\":\"Pending\",\"attachments\":[]}}"
+            assert chat.command("orchestration.launchThread", l4, 1008)?.ok
+        }
+        let reopened = Chat.open("/titles.db", 2000)?
+        defer reopened.close()
+        reopened.titled("t4", "Should be ignored", 2001)?
+        assert !reopened.shell_snapshot().contains("Should be ignored")
+    }
+}
+
+test "worktree: requires baseRef, defers StartTurn, handles error/empty path and empty launch" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/wt.db", 1000)?
+        defer chat.close()
+        let project = chat.add_project("/work", "work", 1000)?
+
+        // Missing baseRef refused.
+        let bad = "{\"commandId\":\"w0\",\"threadId\":\"t0\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"workspaceStrategy\":{\"type\":\"worktree\"}}"
+        assert !chat.command("orchestration.launchThread", bad, 1001)?.ok
+
+        // Launch with initialMessage and empty branch generates a branch and emits Effect.Worktree.
+        let launch = "{\"commandId\":\"w1\",\"threadId\":\"t1\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"workspaceStrategy\":{\"type\":\"worktree\",\"baseRef\":\"main\",\"branch\":\"\"},\"initialMessage\":{\"messageId\":\"m1\",\"text\":\"hi\",\"attachments\":[]}}"
+        let r = chat.command("orchestration.launchThread", launch, 1002)?
+        assert r.ok
+        assert chat.next_turn("t1").is_none()
+        let wt_branch = ""
+        for e in r.effects {
+            if e is .Worktree { base, branch, .. } {
+                assert base == "main"
+                wt_branch = branch.clone()
+            }
+        }
+        assert wt_branch.len() != 0
+
+        // Failed worktree_ready fails run and leaves row.worktree for retry; empty path also fails.
+        let _ = chat.worktree_ready("t1", "", "", "git failed", 1003)?
+        assert (chat.thread_snapshot("t1")? ?? "").contains("workspace_preparation_failed")
+        assert chat.next_turn("t1").is_none()
+
+        assert cmd(mut chat, "m-retry", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"retry\"", 1004)?.ok
+        let _ = chat.worktree_ready("t1", "", "feat/a", "", 1005)?
+        assert (chat.thread_snapshot("t1")? ?? "").contains("workspace_preparation_failed")
+
+        assert cmd(mut chat, "m-retry2", "message.dispatch", "t1", ",\"messageId\":\"m3\",\"text\":\"go\"", 1006)?.ok
+        let go = chat.worktree_ready("t1", "/work-wt/1", "feat/a", "", 1007)?
+        assert has_start_turn(go) == .Some(("go", "/work-wt/1", ""))
+        assert chat.thread_cwd("t1") == .Some("/work-wt/1")
+
+        // Launch with worktree strategy and NO initialMessage still creates worktree on first dispatch.
+        let l_empty = "{\"commandId\":\"w2\",\"threadId\":\"t2\",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE},\"workspaceStrategy\":{\"type\":\"worktree\",\"baseRef\":\"main\",\"branch\":\"feat/b\"}}"
+        assert chat.command("orchestration.launchThread", l_empty, 1008)?.ok
+        assert chat.next_turn("t2").is_none()
+        let first = cmd(mut chat, "t2m1", "message.dispatch", "t2", ",\"messageId\":\"t2m1\",\"text\":\"later\"", 1009)?
+        assert first.ok
+        assert first.effects.len() == 1
+        assert first.effects[0] is .Worktree { .. }
+        let ready = chat.worktree_ready("t2", "/work-wt/2", "feat/b", "", 1010)?
+        assert has_start_turn(ready) == .Some(("later", "/work-wt/2", ""))
+    }
+}
+
+test "undo: checkpoint rollback with restore failure, success, cursor and ordinal 0" {
+    provide { std.sys.MemFs } {
+        {
+            let chat = Chat.open("/undo.db", 1000)?
+            defer chat.close()
+            let project = chat.add_project("/work", "work", 1000)?
+            assert cmd(mut chat, "mk", "thread.create", "t1", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", 1001)?.ok
+
+            // Turn 1: Started carries cursor BEFORE any text event (tests pending_cursor preservation).
+            assert cmd(mut chat, "m1", "message.dispatch", "t1", ",\"messageId\":\"m1\",\"text\":\"one\"", 1002)?.ok
+            let _ = chat.captured("t1", 0, "c0", "[]", 1003)?
+            let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-1@anchor-1" }, 1004)?
+            let _ = finish_turn(mut chat, "t1", 1, .Completed, 1005)?
+
+            // Turn 2: completes with anchor-2.
+            assert cmd(mut chat, "m2", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"two\"", 1006)?.ok
+            let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-1@anchor-2" }, 1007)?
+            let _ = finish_turn(mut chat, "t1", 2, .Completed, 1008)?
+
+            let scope = "checkpoint-scope:thread:t1:name:root"
+            let cp1 = "checkpoint:${scope}:name:1"
+            let cp2 = "checkpoint:${scope}:name:2"
+
+            // Wrong scope refuses rollback.
+            assert !cmd(mut chat, "rb-bad-scope", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp1)},\"scopeId\":\"other\"", 1009)?.ok
+
+            // restoreFiles true emits Restore and holds queue; wrong ordinal ignored; error records rollbackFailure.
+            let rb_fail = cmd(mut chat, "rb-1", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp1)},\"scopeId\":${quote(scope)},\"restoreFiles\":true", 1010)?
+            assert rb_fail.ok
+            assert rb_fail.effects.len() == 1
+            assert rb_fail.effects[0] is .Restore { ordinal: 1, .. }
+            assert chat.restored("t1", 99, "", 1011)?.is_empty()
+            assert chat.restored("t1", 1, "disk full", 1012)?.is_empty()
+            assert (chat.thread_snapshot("t1")? ?? "").contains("disk full")
+
+            // Retry rollback to cp1 succeeds, marks run 2 rolled_back and cp2 stale, resets fleet.
+            let rb_ok = cmd(mut chat, "rb-2", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp1)},\"scopeId\":${quote(scope)},\"restoreFiles\":true", 1013)?
+            assert rb_ok.ok
+            let reset_fx = chat.restored("t1", 1, "", 1014)?
+            assert reset_fx.len() == 1
+            assert reset_fx[0] is .Reset { .. }
+            let after = chat.thread_snapshot("t1")? ?? ""
+            assert after.contains("\"status\":\"rolled_back\"")
+            assert after.contains("\"status\":\"stale\"")
+
+            // Stale checkpoint cp2 can no longer be restored.
+            assert !cmd(mut chat, "rb-stale", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp2)},\"scopeId\":${quote(scope)}", 1015)?.ok
+
+            // Next turn resumes at s-1@anchor-1 and captures gap baseline 2 before StartTurn.
+            let next = cmd(mut chat, "m3", "message.dispatch", "t1", ",\"messageId\":\"m3\",\"text\":\"three\"", 1016)?
+            assert next.ok
+            assert has_start_turn(next.effects) == .Some(("three", "/work", "s-1@anchor-1"))
+            let saw_gap = false
+            for e in next.effects {
+                if e is .Capture { ordinal: 2, .. } { saw_gap = true }
+            }
+            assert saw_gap
+            let _ = finish_turn(mut chat, "t1", 3, .Completed, 1017)?
+
+            // Rollback without restoreFiles to ordinal 0 clears native_thread_ref so next turn starts fresh.
+            let cp0 = "checkpoint:${scope}:name:0"
+            let rb0 = cmd(mut chat, "rb-0", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp0)},\"scopeId\":${quote(scope)},\"restoreFiles\":false", 1018)?
+            assert rb0.ok
+            assert rb0.effects.len() == 1
+            assert rb0.effects[0] is .Reset { .. }
+            assert chat.next_turn("t1").map { move s => s.resume_session } == .Some("")
+
+            // Start a pending rewind and reopen to verify restart recovery records rollbackFailure.
+            assert cmd(mut chat, "m4", "message.dispatch", "t1", ",\"messageId\":\"m4\",\"text\":\"four\"", 1019)?.ok
+            let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-2@anchor-4" }, 1020)?
+            let _ = finish_turn(mut chat, "t1", 4, .Completed, 1021)?
+            let cp4 = "checkpoint:${scope}:name:4"
+            assert cmd(mut chat, "rb-pend", "checkpoint.rollback", "t1", ",\"checkpointId\":${quote(cp4)},\"scopeId\":${quote(scope)}", 1022)?.ok
+        }
+        let reopened = Chat.open("/undo.db", 2000)?
+        defer reopened.close()
+        assert (reopened.thread_snapshot("t1")? ?? "").contains("server restarted while rewinding")
+    }
+}
+
+test "attachments: kept in DB, snapshot, queue, edit, steer, StartTurn, and after restart" {
+    provide { std.sys.MemFs } {
+        let img = r#"[{"type":"image","id":"t1-11111111-1111-1111-1111-111111111111","name":"cat.png","mimeType":"image/png","sizeBytes":42}]"#
+        let img2 = r#"[{"type":"file","id":"t1-22222222-2222-2222-2222-222222222222-pdf","name":"doc.pdf","mimeType":"application/pdf","sizeBytes":99}]"#
+        {
+            let chat = Chat.open("/att.db", 1000)?
+            defer chat.close()
+            let project = chat.add_project("/work", "work", 1000)?
+            assert cmd(mut chat, "mk", "thread.create", "t1", ",\"projectId\":${quote(project)},\"modelSelection\":${CLAUDE}", 1001)?.ok
+
+            // Dispatch immediate turn with image attachment.
+            let r1 = cmd(mut chat, "m1", "message.dispatch", "t1", ",\"messageId\":\"m1\",\"text\":\"look\",\"attachments\":$img", 1002)?
+            assert r1.ok
+            let start_att = ""
+            for e in r1.effects {
+                if e is .StartTurn { attachments, .. } { start_att = attachments.clone() }
+            }
+            assert start_att == img
+            let snap1 = chat.thread_snapshot("t1")? ?? ""
+            assert snap1.contains("cat.png")
+            assert snap1.contains("11111111-1111-1111-1111-111111111111")
+
+            // Steer into running turn carries attachments on Effect.Steer and in snapshot.
+            let _ = chat.captured("t1", 0, "c0", "[]", 1003)?
+            let _ = chat.agent_event("t1", shape.AgentEvent.Started { session: "s-1" }, 1004)?
+            let steer_r = cmd(mut chat, "m2", "message.dispatch", "t1", ",\"messageId\":\"m2\",\"text\":\"also\",\"deliveryIntent\":\"steer\",\"attachments\":$img2", 1005)?
+            assert steer_r.ok
+            let steer_att = ""
+            for e in steer_r.effects {
+                if e is .Steer { attachments, .. } { steer_att = attachments.clone() }
+            }
+            assert steer_att == img2
+
+            // Queue message with attachment, edit keeping attachment when null, then finish & dequeue.
+            let q1 = cmd(mut chat, "m3", "message.dispatch", "t1", ",\"messageId\":\"m3\",\"text\":\"later\",\"attachments\":$img", 1006)?
+            assert q1.ok
+            let ed = cmd(mut chat, "ed-null", "queued-run.edit", "t1", ",\"runId\":\"run:thread:t1:ordinal:2\",\"text\":\"later edited\",\"attachments\":null", 1007)?
+            assert ed.ok
+            let fin = finish_turn(mut chat, "t1", 1, .Completed, 1008)?
+            let next_att = ""
+            for e in fin {
+                if e is .StartTurn { attachments, .. } { next_att = attachments.clone() }
+            }
+            assert next_att == img
+
+            // Null attachments on dispatch normalize to [].
+            let _ = finish_turn(mut chat, "t1", 2, .Completed, 1009)?
+            let r_null = cmd(mut chat, "m4", "message.dispatch", "t1", ",\"messageId\":\"m4\",\"text\":\"plain\",\"attachments\":null", 1010)?
+            assert r_null.ok
+            let null_att = "unset"
+            for e in r_null.effects {
+                if e is .StartTurn { attachments, .. } { null_att = attachments.clone() }
+            }
+            assert null_att == "[]"
+        }
+        // After restart, messages and turn items still carry their attachments.
+        let reopened = Chat.open("/att.db", 2000)?
+        defer reopened.close()
+        let snap = reopened.thread_snapshot("t1")? ?? ""
+        assert snap.contains("cat.png")
+        assert snap.contains("doc.pdf")
+        assert snap.contains("11111111-1111-1111-1111-111111111111")
+        assert snap.contains("22222222-2222-2222-2222-222222222222-pdf")
+    }
+}

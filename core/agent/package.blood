@@ -1,0 +1,7 @@
+/// Runs Claude Code as a long-lived process: prompts, streamed replies, approvals, stop, sleep and wake.
+Package {
+    name: "agent"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "shape", caps: [] }, Dep { name: "attach", caps: [.Clock, .Fs, .Random] }]
+}

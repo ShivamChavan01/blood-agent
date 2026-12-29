@@ -1,0 +1,231 @@
+/// Our own SQLite file. Writes are staged in memory and put in one transaction by `commit`.
+namespace chat
+
+/// Bigger tool output than this leaves the item and goes to its own table.
+const MAX_INLINE: u64 = 16 * 1024
+
+const SCHEMA: str = "PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, json TEXT);
+CREATE TABLE IF NOT EXISTS thread(id TEXT PRIMARY KEY, json TEXT);
+CREATE TABLE IF NOT EXISTS entity(key TEXT PRIMARY KEY, thread TEXT, kind TEXT, ord INTEGER, json TEXT);
+CREATE INDEX IF NOT EXISTS entity_thread ON entity(thread);
+CREATE TABLE IF NOT EXISTS output(item TEXT PRIMARY KEY, thread TEXT, body BLOB);
+CREATE TABLE IF NOT EXISTS receipt(command TEXT PRIMARY KEY, ok INTEGER, body TEXT);
+CREATE TABLE IF NOT EXISTS attachment_ref(attachment TEXT, thread TEXT, PRIMARY KEY(attachment, thread));
+CREATE INDEX IF NOT EXISTS attachment_ref_thread ON attachment_ref(thread);
+CREATE TABLE IF NOT EXISTS search_doc(doc_id INTEGER PRIMARY KEY, doc_key TEXT UNIQUE NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, message_id TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS search_doc_thread ON search_doc(thread);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(title, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 1')"
+
+/// One record waiting to be written.
+struct Staged {
+    thread: str,
+    kind: str,
+    id: str,
+    ord: u64,
+    json: str,
+}
+
+fn text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+fn number(n: u64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n.to_i64())
+}
+
+fn run(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(sql, params.view_of())?
+}
+
+fn create_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA)?
+}
+
+/// Unique non-empty attachment ids from a JSON array of attachment objects.
+fn attachment_ids_of(attachments_json: str) -> Vec<str> {
+    if attachments_json.len() <= 2 || attachments_json == "null" { return [] }
+    let bytes = std.bytes.of_str(attachments_json)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(entry) {
+            let id = entry.str_or("id", "")?.trim()
+            if id.len() != 0 && !out.contains(id) { out.push(id) }
+        }
+        out
+    }).ok().unwrap_or([])
+}
+
+fn put_attachment_ref(mut db: bsqlite.Database, attachment: str, thread: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "INSERT OR IGNORE INTO attachment_ref(attachment,thread) VALUES(?,?)", [text(attachment), text(thread)])?
+}
+
+priv fn has_str(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+/// Return attachment ids referenced by `excluded` that no thread outside `excluded` still uses.
+/// Includes refs staged in `staged_refs` for this uncommitted command.
+fn unused_attachments(mut db: bsqlite.Database, excluded: [str], staged_refs: [(str, str)]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if excluded.len() == 0 { return [] }
+    let candidates: Set<str> = Set.new()
+    let kept_outside: Set<str> = Set.new()
+    for (thread, att) in staged_refs {
+        if has_str(excluded, thread) {
+            let _ = candidates.insert(att.clone())
+        } else {
+            let _ = kept_outside.insert(att.clone())
+        }
+    }
+    for thread in excluded {
+        for att in column(mut db, "SELECT attachment FROM attachment_ref WHERE thread = ?", [text(thread)])? {
+            if att.len() != 0 { let _ = candidates.insert(att.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for att in candidates.items_view() {
+        if kept_outside.contains(att) { continue }
+        let holders = column(mut db, "SELECT thread FROM attachment_ref WHERE attachment = ?", [text(att)])?
+        let shared = false
+        for holder in holders {
+            if !has_str(excluded, holder) { shared = true; break }
+        }
+        if !shared { out.push(att.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Populate `attachment_ref` once for databases created before schema version 2.
+fn migrate_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let saved = column(mut db, "SELECT value FROM meta WHERE key = 'schema_version'", [])?
+    let version: u64 = (try std.num.parse_u64(saved.get_cloned(0) ?? "1")).ok().unwrap_or(1)
+    if version >= 2 { return }
+    let last_rowid: i64 = 0
+    loop {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(last_rowid)]
+        let batch = db.query_params("SELECT rowid, thread, json FROM entity WHERE kind = 'message' AND rowid > ? ORDER BY rowid LIMIT 500", params.view_of())?
+        if batch.rows.len() == 0 { break }
+        let _ = db.exec("BEGIN")?
+        let done = false
+        defer {
+            if !done && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        }
+        for row in batch.rows {
+            last_rowid = row.vals[0].as_i64() ?? last_rowid
+            let thread = row.vals[1].as_str() ?? ""
+            let json = row.vals[2].as_str() ?? ""
+            let atts = raw_field(json, "attachments")
+            for att in attachment_ids_of(atts) {
+                put_attachment_ref(mut db, att, thread)?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        done = true
+        if batch.rows.len() < 500 { break }
+    }
+    put_keyed(mut db, "meta", "schema_version", "2")?
+}
+
+fn put_entity(mut db: bsqlite.Database, staged: Staged) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "INSERT INTO entity(key,thread,kind,ord,json) VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json", [
+        text("${staged.thread}\n${staged.kind}\n${staged.id}"),
+        text(staged.thread),
+        text(staged.kind),
+        number(staged.ord),
+        text(staged.json),
+    ])?
+}
+
+fn put_keyed(mut db: bsqlite.Database, table: str, id: str, json: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let column = if table == "meta" { "key" } else { "id" }
+    let value = if table == "meta" { "value" } else { "json" }
+    run(mut db, "INSERT INTO ${table}(${column},${value}) VALUES(?,?) ON CONFLICT(${column}) DO UPDATE SET ${value}=excluded.${value}", [text(id), text(json)])?
+}
+
+fn put_receipt(mut db: bsqlite.Database, command: str, ok: bool, body: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "INSERT INTO receipt(command,ok,body) VALUES(?,?,?) ON CONFLICT(command) DO NOTHING", [text(command), number(if ok { 1 } else { 0 }), text(body)])?
+}
+
+fn get_receipt(mut db: bsqlite.Database, command: str) -> Option<(bool, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text(command)]
+    let rows = db.query_params("SELECT ok, body FROM receipt WHERE command = ?", params.view_of())?
+    for row in rows.rows {
+        return .Some(((row.vals[0].as_i64() ?? 0) == 1, row.vals[1].as_str() ?? ""))
+    }
+    .None
+}
+
+/// The first column of each row of `sql`.
+fn column(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params.view_of())?
+    let out: Vec<str> = []
+    for row in rows.rows {
+        out.push(row.vals[0].as_str() ?? "")
+    }
+    out
+}
+
+/// A thread's records as `(kind, json)`, oldest first.
+fn entities(mut db: bsqlite.Database, thread: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text(thread)]
+    let rows = db.query_params("SELECT kind, json FROM entity WHERE thread = ? ORDER BY ord", params.view_of())?
+    let out: Vec<(str, str)> = []
+    for row in rows.rows {
+        out.push((row.vals[0].as_str() ?? "", row.vals[1].as_str() ?? ""))
+    }
+    out
+}
+
+fn get_entity(mut db: bsqlite.Database, thread: str, kind: str, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = column(mut db, "SELECT json FROM entity WHERE key = ?", [text("${thread}\n${kind}\n${id}")])?
+    found.get_cloned(0)
+}
+
+fn put_output(mut db: bsqlite.Database, thread: str, item: str, output: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let packed = std.compress.gzip.compress(std.bytes.of_str(output))
+    run(mut db, "INSERT INTO output(item,thread,body) VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET body=excluded.body", [text(item), text(thread), bsqlite.OwnedVal.blob(packed.view_of())])?
+}
+
+fn get_output(mut db: bsqlite.Database, thread: str, item: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text(item), text(thread)]
+    let rows = db.query_params("SELECT body FROM output WHERE item = ? AND thread = ?", params.view_of())?
+    for row in rows.rows {
+        let .Some(packed) = row.vals[0].as_blob() else { return .None }
+        return unpack(packed)
+    }
+    .None
+}
+
+fn unpack(packed: [u8]) -> Option<str> {
+    (try {
+        let decoder = std.compress.gzip.Decoder.new()
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < packed.len() {
+            let (used, _) = decoder.push_bounded(packed[at..packed.len()], 1 << 20, mut out)?
+            if used == 0 { break }
+            at += used
+        }
+        let _ = decoder.finish(mut out)?
+        Option.Some(std.text.from_utf8(out)?)
+    }).ok().unwrap_or(.None)
+}
+
+fn forget_thread(mut db: bsqlite.Database, thread: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    delete_thread_search_docs(mut db, thread)?
+    run(mut db, "DELETE FROM attachment_ref WHERE thread = ?", [text(thread)])?
+    run(mut db, "DELETE FROM entity WHERE thread = ?", [text(thread)])?
+    run(mut db, "DELETE FROM output WHERE thread = ?", [text(thread)])?
+    run(mut db, "DELETE FROM thread WHERE id = ?", [text(thread)])?
+}
+
+fn forget_project(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "DELETE FROM project WHERE id = ?", [text(id)])?
+}

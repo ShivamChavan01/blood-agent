@@ -1,0 +1,27 @@
+namespace codex
+
+priv fn sides_of(diff: str, old: str, new: str) -> bool {
+    let (had, has) = sides(diff)
+    had == old && has == new
+}
+
+test "a diff's hunks give what was replaced and what replaced it" {
+    assert sides_of("@@ -1 +1 @@\n-a\n+b\n", "a\n", "b\n")
+    assert sides_of("--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n\\ No newline at end of file\n", "keep\nold\n", "keep\nnew\n")
+    assert sides_of("@@ -1 +1 @@\n-a\n+b\n@@ -9 +9 @@\n-c\n+d\n", "a\n⋯\nc\n", "b\n⋯\nd\n")
+}
+
+test "session and legacy approval decisions match codex schema" {
+    let cmd = Ask.Command { input: "{}", network: false }
+    assert decision(cmd, true, true, "") == r#"{"decision":"acceptForSession"}"#
+    assert decision(cmd, true, false, "") == r#"{"decision":"accept"}"#
+    assert decision(cmd, false, false, "") == r#"{"decision":"decline"}"#
+    assert decision(Ask.Files, true, true, "") == r#"{"decision":"acceptForSession"}"#
+    let perm = Ask.Permissions { wanted: r#"{"network":{"enabled":true}}"# }
+    assert decision(perm, true, true, "") == r#"{"permissions":{"network":{"enabled":true}},"scope":"session"}"#
+    assert decision(perm, true, false, "") == r#"{"permissions":{"network":{"enabled":true}},"scope":"turn"}"#
+    let legacy = Ask.Legacy { name: "Bash", input: "{}" }
+    assert decision(legacy, true, true, "") == r#"{"decision":"approved_for_session"}"#
+    assert decision(legacy, true, false, "") == r#"{"decision":"approved"}"#
+    assert decision(legacy, false, false, "nope") == r#"{"decision":{"denied":{"rejection":"nope"}}}"#
+}

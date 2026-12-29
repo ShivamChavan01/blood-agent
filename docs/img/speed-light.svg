@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="From sending a message to the end of the turn. New chat: T3 Code 1,491, Blood core 840; Next message: T3 Code 615, Blood core 414; 10 new chats at once: T3 Code 3,986, Blood core 2,615; 10 messages at once: T3 Code 1,546, Blood core 541">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24.0" y="34" font-size="18" fill="#191919" font-weight="600">From sending a message to the end of the turn</text>
+<text x="24.0" y="56" font-size="13" fill="#666666" >Milliseconds, lower is better. About 400 of them are the stand-in model writing its reply.</text>
+<rect x="24" y="73" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="40.0" y="83" font-size="13" fill="#666666" >T3 Code</text>
+<rect x="112" y="73" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="128.0" y="83" font-size="13" fill="#666666" >Blood core</text>
+<path d="M236.0 104V360" stroke="#e6e6e6"/>
+<text x="236.0" y="380" font-size="12" fill="#666666" text-anchor="middle">0</text>
+<path d="M374.5 104V360" stroke="#e6e6e6"/>
+<text x="374.5" y="380" font-size="12" fill="#666666" text-anchor="middle">1,000</text>
+<path d="M513.0 104V360" stroke="#e6e6e6"/>
+<text x="513.0" y="380" font-size="12" fill="#666666" text-anchor="middle">2,000</text>
+<path d="M651.5 104V360" stroke="#e6e6e6"/>
+<text x="651.5" y="380" font-size="12" fill="#666666" text-anchor="middle">3,000</text>
+<path d="M790.0 104V360" stroke="#e6e6e6"/>
+<text x="790.0" y="380" font-size="12" fill="#666666" text-anchor="middle">4,000</text>
+<text x="222.0" y="140.0" font-size="13" fill="#191919" text-anchor="end">New chat</text>
+<path d="M236 117.0h202.5a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-202.5z" fill="#f47230"/>
+<text x="449.5" y="130.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">1,491</text>
+<path d="M236 137.0h112.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-112.3z" fill="#257de0"/>
+<text x="359.3" y="150.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">840</text>
+<text x="222.0" y="204.0" font-size="13" fill="#191919" text-anchor="end">Next message</text>
+<path d="M236 181.0h81.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-81.2z" fill="#f47230"/>
+<text x="328.2" y="194.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">615</text>
+<path d="M236 201.0h53.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-53.3z" fill="#257de0"/>
+<text x="300.3" y="214.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">414</text>
+<text x="222.0" y="268.0" font-size="13" fill="#191919" text-anchor="end">10 new chats at once</text>
+<path d="M236 245.0h548.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-548.1z" fill="#f47230"/>
+<text x="795.1" y="258.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">3,986</text>
+<path d="M236 265.0h358.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-358.2z" fill="#257de0"/>
+<text x="605.2" y="278.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">2,615</text>
+<text x="222.0" y="332.0" font-size="13" fill="#191919" text-anchor="end">10 messages at once</text>
+<path d="M236 309.0h210.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-210.1z" fill="#f47230"/>
+<text x="457.1" y="322.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">1,546</text>
+<path d="M236 329.0h70.9a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-70.9z" fill="#257de0"/>
+<text x="317.9" y="342.5" font-size="13" fill="#191919" font-weight="600" paint-order="stroke" stroke="#ffffff" stroke-width="4">541</text>
+</svg>

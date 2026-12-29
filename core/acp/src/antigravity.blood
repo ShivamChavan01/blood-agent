@@ -1,0 +1,343 @@
+/// Everything specific to Google Antigravity's ACP server (`agy acp`).
+/// Keep Cursor, OpenCode and other agent quirks out of this file.
+namespace acp
+
+priv const ANTIGRAVITY_DEFAULT_MODEL: str = "antigravity-default"
+priv const ANTIGRAVITY_SIGN_IN_MSG: str = "Antigravity isn't signed in. Run `agy acp --login` in a terminal, then send the message again."
+priv const ANTIGRAVITY_AUTH_NO_BROWSER: str = "no browser"
+
+/// Arguments appended after `config.command` for Antigravity.
+priv fn antigravity_spawn_args(config: Config) -> Vec<str> {
+    let args: Vec<str> = []
+    if config.args.is_empty() {
+        args.push("acp")
+    } else {
+        for a in config.args { args.push(a.clone()) }
+    }
+    if config.gemini_dir.len() > 0 {
+        args.push("--gemini-dir")
+        args.push(config.gemini_dir.clone())
+        args.push("--app-data-dir")
+        args.push(if config.app_data_dir.len() > 0 { config.app_data_dir.clone() } else { "antigravity-acp" })
+    }
+    args
+}
+
+/// Without a folder of its own, `agy acp` uses the sign-in the `agy` command already has, which may be
+/// in the system's keyring. With one, everything stays in that folder, as T3 Code does it
+/// (see `antigravityAuthSupport.ts`).
+priv fn antigravity_env(config: Config) -> Vec<str> {
+    let pairs: Vec<str> = []
+    if config.gemini_dir.len() > 0 {
+        pairs.push("GEMINI_HOME=${config.gemini_dir}")
+        pairs.push("AGY_ACP_FORCE_FILE_STORAGE=1")
+        pairs.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+        pairs.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
+    }
+    pairs.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    pairs.push("PYTHONUNBUFFERED=1")
+    pairs
+}
+
+/// Client capabilities advertised to Antigravity.
+/// `writeTextFile` is deliberately false: advertising writes swaps Antigravity's diff edits
+/// for whole-file `client_edit_file`. `terminal` is false because T3 doesn't offer `terminal/*`.
+priv fn antigravity_client_caps(file_reads: bool) -> str {
+    let read = if file_reads { "true" } else { "false" }
+    "{\"fs\":{\"readTextFile\":$read,\"writeTextFile\":false},\"terminal\":false}"
+}
+
+/// `agy` 1.5.29 dropped `oauth-business`; its Google sign-in offers Gemini Enterprise itself.
+priv fn antigravity_auth_method(configured: str, advertised: Vec<str>) -> str {
+    if configured == "oauth-business" && !advertised.is_empty() && !advertised.contains("oauth-business") {
+        return "oauth-personal"
+    }
+    configured.clone()
+}
+
+/// Parses `v1.5.0`, `agy_acp_server_1.1.1`, or `1.5.26` into `(major, minor, patch)`.
+pub fn parse_antigravity_version(version: str) -> Option<(u64, u64, u64)> {
+    let s = version.trim()
+    if s.starts_with("agy_acp_server_") {
+        s = s["agy_acp_server_".len()..s.len()].clone()
+    } else if s.starts_with("v") {
+        s = s[1..s.len()].clone()
+    }
+    let parts = s.split(".")
+    if parts.len() < 3 { return .None }
+    let maj = parse_leading_u64(parts[0])?
+    let min = parse_leading_u64(parts[1])?
+    let pat = parse_leading_u64(parts[2])?
+    .Some((maj, min, pat))
+}
+
+priv fn parse_leading_u64(s: str) -> Option<u64> {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    if end == 0 { return .None }
+    (try std.num.parse_u64(s[0..end])).ok()
+}
+
+priv fn version_at_least(v: (u64, u64, u64), want: (u64, u64, u64)) -> bool {
+    if v.0 != want.0 { return v.0 > want.0 }
+    if v.1 != want.1 { return v.1 > want.1 }
+    v.2 >= want.2
+}
+
+/// `agy acp` 1.5.0 steers a running turn with another `session/prompt`; older versions queue.
+pub fn antigravity_supports_steering(version: str) -> bool {
+    match parse_antigravity_version(version) {
+        .Some(v) => version_at_least(v, (1, 5, 0)),
+        .None => false,
+    }
+}
+
+/// `agy acp` 1.5.1 offers every model to every ACP client; older runtimes allowlist editors.
+pub fn antigravity_serves_t3_code(version: str) -> bool {
+    match parse_antigravity_version(version) {
+        .Some(v) => version_at_least(v, (1, 5, 1)),
+        .None => true,
+    }
+}
+
+/// Matches `isAntigravitySignInRequiredError` in `antigravityAuthSupport.ts`.
+pub fn antigravity_is_sign_in_error(code: i64, message: str) -> bool {
+    if code == -32000 { return true }
+    let low = ascii_lower(message)
+    if code == -32603 && (low.contains(ANTIGRAVITY_AUTH_NO_BROWSER) || low.contains("sign in") || low.contains("not signed in") || low.contains("authenticate")) {
+        return true
+    }
+    low.contains("auth required") || low.contains("authentication required") || low.contains("not signed in") || low.contains("sign in to antigravity")
+}
+
+/// Maps T3's runtime mode to the session mode `agy acp` accepts on `session/set_mode`.
+/// Per `AntigravityAcpSupport.ts`, `agy` rejects `yolo` and `auto_edit` and sessions without
+/// native `auto` reject `auto`; those stay in `default` and T3 enforces policy on permission requests.
+pub fn antigravity_session_mode(mode: str, available_modes: Vec<str>) -> str {
+    if mode == AUTO_MODE {
+        return if available_modes.contains("auto") { "auto" } else { "default" }
+    }
+    if mode == PLAN_MODE {
+        return if available_modes.contains("plan") { "plan" } else { "default" }
+    }
+    if mode == FULL_ACCESS || mode == AUTO_ACCEPT_EDITS {
+        return "default"
+    }
+    "default"
+}
+
+/// Native Antigravity questions share `session/request_permission` but use `interaction_` ids.
+pub fn antigravity_is_question(tool_call_id: str) -> bool {
+    tool_call_id.starts_with("interaction_")
+}
+
+/// Whether a tool call is Antigravity's `update_steps` plan call.
+priv fn antigravity_is_update_steps(kind: str, title: str) -> bool {
+    title == "Run update_steps" && (kind.is_empty() || kind == "other")
+}
+
+/// Formats `update_steps`'s `rawInput.steps` array as a readable checklist.
+priv fn antigravity_update_steps_text(raw_input: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw_input)
+    let parsed: Option<str> = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let .Some(steps) = root.opt_field("steps")? else { return .None }
+        let out = ""
+        let list = steps
+        while list.next_elem()? is .Some(step) {
+            let title = step.str_or("title", "")?
+            if title.is_empty() { continue }
+            let status = step.str_or("status", "pending")?
+            let mark = if status == "done" || status == "completed" {
+                "[x]"
+            } else if status == "in_progress" {
+                "[-]"
+            } else {
+                "[ ]"
+            }
+            if !out.is_empty() { out.push("\n") }
+            out.push("- $mark $title")
+        }
+        if out.is_empty() { .None } else { .Some(out) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// Maps Antigravity/ACP tool kinds and titles to Claude tool names that `core/chat/src/tools.blood`
+/// understands (`Bash`, `Edit`, `Write`, `Read`, `Grep`, `WebFetch`, `WebSearch`, `mcp__*`).
+priv fn antigravity_tool_name(kind: str, title: str, has_old_text: bool) -> str {
+    let t = title.trim()
+    if t.starts_with("Run mcp_") {
+        let body = t["Run mcp_".len()..t.len()].clone()
+        if body.ends_with("?") { body = body[0..body.len() - 1].clone() }
+        if (try body.find("_")).ok() is .Some(sep) {
+            let srv = body[0..sep].clone()
+            let tool = body[sep + 1..body.len()].clone()
+            return "mcp__${srv}__${tool}"
+        }
+    }
+    if kind == "execute" { return "Bash" }
+    if kind == "edit" { return if has_old_text { "Edit" } else { "Write" } }
+    if kind == "delete" || kind == "move" { return "Edit" }
+    if kind == "read" { return "Read" }
+    if kind == "search" {
+        let low = ascii_lower(t)
+        return if low.contains("web") { "WebSearch" } else { "Grep" }
+    }
+    if kind == "fetch" { return "WebFetch" }
+    if t.len() > 0 { t } else { "Tool" }
+}
+
+/// Builds the JSON `models` array for the screen's model picker from an ACP session's
+/// `configOptions` JSON array (or legacy `{ "availableModels": [...], "currentModelId": "..." }`).
+/// Matches `buildAntigravityModelsFromSession` in `AntigravityProvider.ts` and the schema in
+/// `core/app/data/claude.json` and `core/app/data/codex.json`.
+pub fn antigravity_models_from_session(config_options_json: str) -> str {
+    let bytes = std.bytes.of_str(config_options_json)
+    let built: Option<str> = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let count: u64 = 0
+        if root.kind()? is .Array {
+            let current_model = ""
+            let thought_json = ""
+            let model_options: Vec<(str, str)> = []
+            let each = root
+            while each.next_elem()? is .Some(opt) {
+                let id = opt.str_or("id", "")?
+                let cat = opt.str_or("category", "")?
+                let typ = opt.str_or("type", "")?
+                if typ != "select" { continue }
+                if id == "model" || cat == "model" {
+                    current_model = opt.str_or("currentValue", "")?
+                    if opt.opt_field("options")? is .Some(opts) {
+                        collect_select_options(opts, mut model_options)?
+                    }
+                } else if cat == "thought_level" {
+                    thought_json = option_descriptor_json(opt, id, "reasoning")?
+                }
+            }
+            let caps = if thought_json.is_empty() {
+                r#"{"optionDescriptors":[]}"#
+            } else {
+                "{\"optionDescriptors\":[$thought_json]}"
+            }
+            for (slug, label) in model_options {
+                if count > 0 { out.push_str(",") }
+                count += 1
+                let is_def = if slug == current_model { "true" } else { "false" }
+                out.push_str("{\"slug\":")
+                std.json.push_str(mut out, slug)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, if label.is_empty() { slug } else { label })
+                // A chat begun before the list was known keeps pointing at a real model.
+                if slug == current_model { out.push_str(",\"aliases\":[\"$ANTIGRAVITY_DEFAULT_MODEL\"]") }
+                out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":$caps}")
+            }
+        } else if root.kind()? is .Object {
+            let current = root.str_or("currentModelId", "")?
+            if root.opt_field("availableModels")? is .Some(list) {
+                let each = list
+                while each.next_elem()? is .Some(m) {
+                    let slug = m.str_or("modelId", "")?
+                    if slug.is_empty() { continue }
+                    let label = m.str_or("name", slug)?
+                    if count > 0 { out.push_str(",") }
+                    count += 1
+                    let is_def = if slug == current { "true" } else { "false" }
+                    out.push_str("{\"slug\":")
+                    std.json.push_str(mut out, slug)
+                    out.push_str(",\"name\":")
+                    std.json.push_str(mut out, label)
+                    out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":{\"optionDescriptors\":[]}}")
+                }
+            }
+        }
+        out.push_str("]")
+        .Some(std.text.from_utf8_lossy(out.view_of()))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    built ?? "[]"
+}
+
+priv fn collect_select_options(opts: std.json.Cursor, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let each = opts
+    while each.next_elem()? is .Some(entry) {
+        if entry.opt_field("value")? is .Some(v) {
+            let slug = v.as_str()?
+            let name = entry.str_or("name", slug)?
+            if !slug.is_empty() { out.push((slug, name)) }
+        } else if entry.opt_field("options")? is .Some(nested) {
+            collect_select_options(nested, mut out)?
+        }
+    }
+}
+
+priv fn option_descriptor_json(opt: std.json.Cursor, id: str, role: str) -> str fails { std.json.Bad } {
+    let label = opt.str_or("name", "Thinking")?
+    let current = opt.str_or("currentValue", "")?
+    let items: Vec<(str, str)> = []
+    if opt.opt_field("options")? is .Some(opts) {
+        collect_select_options(opts, mut items)?
+    }
+    if items.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"type\":\"select\",\"label\":")
+    std.json.push_str(mut out, label)
+    if !role.is_empty() {
+        out.push_str(",\"role\":")
+        std.json.push_str(mut out, role)
+    }
+    out.push_str(",\"options\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(",") }
+        let (val, name) = items[i].clone()
+        let is_def = if val == current { "true" } else { "false" }
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, val)
+        out.push_str(",\"label\":")
+        std.json.push_str(mut out, if name.is_empty() { val } else { name })
+        out.push_str(",\"isDefault\":$is_def}")
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns Antigravity's provider entry for the screen's model picker, matching the JSON shape of
+/// `core/app/data/claude.json` and `core/app/data/codex.json`.
+/// `config_options_json` is the `configOptions` array returned by `session/new` or `session/resume`
+/// (or `"[]"` before any session has opened). `problem` says why there are no models, if we know.
+pub fn antigravity_provider_entry(version: str, now: str, home: str, config_options_json: str, problem: str) -> str {
+    let models = if config_options_json.trim().is_empty() {
+        "[]"
+    } else {
+        antigravity_models_from_session(config_options_json)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"instanceId":"antigravity","driver":"antigravity","displayName":"Antigravity","continuation":{"groupKey":"#)
+    std.json.push_str(mut out, "antigravity:home:$home/.gemini")
+    out.push_str(r#"},"showInteractionModeToggle":true,"reportsContextWindow":true,"investigatesCheckout":true,"setup":{"canAuthenticate":false,"canInstall":false},"enabled":true,"installed":true,"version":"#)
+    std.json.push_str(mut out, if version.is_empty() { "unknown" } else { version })
+    if problem.is_empty() {
+        out.push_str(r#","status":"ready","auth":{"status":"unknown"}"#)
+    } else {
+        out.push_str(if problem == ANTIGRAVITY_SIGN_IN_MSG { r#","status":"warning","auth":{"status":"unauthenticated"},"message":"# } else { r#","status":"error","auth":{"status":"unknown"},"message":"# })
+        std.json.push_str(mut out, problem)
+    }
+    out.push_str(r#","checkedAt":"#)
+    std.json.push_str(mut out, now)
+    out.push_str(",\"models\":")
+    out.push_str(models)
+    out.push_str(r#","slashCommands":[],"skills":[]}"#)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_lower(s: str) -> str {
+    attach.lower_ascii(s)
+}

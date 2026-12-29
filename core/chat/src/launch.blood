@@ -1,0 +1,100 @@
+/// What a launch waits for from the caller: a worktree and a title.
+namespace chat
+
+/// The worktree asked for by `Effect.Worktree` is at `path` on `branch`, or `error` says why it
+/// couldn't be made. The waiting run goes on, or fails and leaves the next message to try again.
+pub fn Chat.worktree_ready(mut chat: Chat, thread: str, path: str, branch: str, error: str, now: i64) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let .Some(row) = chat.rows.remove(thread) else { return [] }
+    let effects: Vec<Effect> = []
+    let waiting = if row.live is .Some(live) { live.preparing.is_some() } else { false }
+    if error.len() != 0 || path.len() == 0 {
+        let why = if error.len() != 0 { error } else { "The worktree was created without a path." }
+        if waiting { effects = finish(mut chat, mut row, .Failed, why, 0, 0, now) }
+    } else if row.worktree.len() != 0 {
+        row.worktree = ""
+        row.thread.worktree_path = .Some(path.clone())
+        row.thread.branch = if branch.len() == 0 { .None } else { .Some(branch.clone()) }
+        row.thread.updated_at = iso(now)
+        put_thread(mut chat, row, "thread.metadata-updated", now)
+        let message: Option<Message> = .None
+        if std.mem.replace(mut row.live, .None) is .Some(live) {
+            message = std.mem.replace(mut live.preparing, .None)
+            row.live = .Some(move live)
+        }
+        if message is .Some(opening) { effects = begin(mut chat, mut row, opening, now) }
+    }
+    chat.rows.insert(thread.clone(), move row)
+    commit(mut chat, now)?
+    tell_earlier(mut chat, move effects)?
+}
+
+/// The active title regeneration requestId for `thread`, if one is in flight.
+pub fn Chat.title_request_id(chat: Chat, thread: str) -> Option<str> {
+    let .Some(row) = chat.rows.get_view(thread) else { return .None }
+    let req = title_request_of(row.thread.title_regeneration)
+    if req.len() == 0 { .None } else { .Some(req) }
+}
+
+fn title_request_of(title_regeneration: str) -> str {
+    if title_regeneration.len() == 0 || title_regeneration == "null" { return "" }
+    field(title_regeneration, "requestId")
+}
+
+fn format_title_outcome(status: str, request_id: str, message: str, at: str) -> str {
+    let msg_part = if message.len() == 0 { "" } else { ",\"message\":${quote(clip(message, 300))}" }
+    "{\"status\":${quote(status)}${msg_part},\"requestId\":${quote(request_id)},\"completedAt\":\"${at}\"}"
+}
+
+fn apply_title_result(mut chat: Chat, mut row: Row, request_id: str, title: str, outcome_status: str, outcome_message: str, has_explicit_title: bool, now: i64) -> bool {
+    let active_req = title_request_of(row.thread.title_regeneration)
+    if active_req.len() == 0 { return false }
+    if request_id.len() != 0 && active_req != request_id { return false }
+    let at = iso(now)
+    let req = if request_id.len() != 0 { request_id.clone() } else { active_req }
+    row.thread.title_regeneration = "null"
+    let clean = title.trim()
+    let status = outcome_status.clone()
+    let message = outcome_message.clone()
+    if has_explicit_title {
+        if clean.len() != 0 && clean != "New thread" {
+            row.thread.title = clip(clean, 400)
+            row.thread.title_renamed = .Some(false)
+        } else if row.thread.title_renamed != .Some(true) {
+            row.thread.title_renamed = .Some(false)
+        }
+    } else {
+        if clean.len() == 0 {
+            status = "failed"
+            if message.len() == 0 { message = "Title generation failed." }
+        } else if clean == "New thread" || clean == row.thread.title.trim() {
+            status = "unchanged"
+            if row.thread.title_renamed != .Some(true) { row.thread.title_renamed = .Some(false) }
+        } else {
+            row.thread.title = clip(clean, 400)
+            row.thread.title_renamed = .Some(false)
+            status = "renamed"
+        }
+    }
+    if status.len() != 0 {
+        row.thread.last_title_regeneration = format_title_outcome(status, req, message, at)
+    }
+    row.thread.updated_at = at
+    put_thread(mut chat, row, "thread.metadata-updated", now)
+    true
+}
+
+/// The title asked for by `Effect.Title`, empty when none could be made. A title the user set in
+/// the meantime stays.
+pub fn Chat.titled(mut chat: Chat, thread: str, title: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    Chat.titled_for(mut chat, thread, "", title, now)?
+}
+
+/// Like `Chat.titled`, but ignores the result if `request_id` no longer matches the thread's
+/// active title regeneration request.
+pub fn Chat.titled_for(mut chat: Chat, thread: str, request_id: str, title: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(row) = chat.rows.remove(thread) else { return }
+    let changed = apply_title_result(mut chat, mut row, request_id, title, "", "", false, now)
+    chat.rows.insert(thread.clone(), move row)
+    if changed { commit(mut chat, now)? }
+}

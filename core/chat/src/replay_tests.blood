@@ -1,0 +1,464 @@
+/// Replays each recording of T3 Code through `chat` and compares what a screen would end up
+/// holding: the same records, fields, status histories and links. Ids, times and sequence
+/// numbers differ by design.
+namespace chat;
+
+priv struct Record {
+    kind: str,
+    id: str,
+    json: str,
+    statuses: Vec<str>,
+    keys: Vec<str>,
+}
+
+priv struct Screen {
+    records: Vec<Record>,
+    shell_keys: Vec<str>,
+    shell_statuses: Vec<str>,
+}
+
+priv fn member(json: str, name: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        match c.get_field(name)? {
+            .Some(found) => std.text.from_utf8_slice(found.raw()?)?,
+            .None => "",
+        }
+    }).ok().unwrap_or("")
+}
+
+priv fn said(json: str, name: str) -> str {
+    chat.input_field(json, [name.clone()]) ?? ""
+}
+
+priv fn elements(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json.len() == 0 { return out }
+    let bytes = std.bytes.of_str(json)
+    let _: Option<()> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(found) = c.next_elem()? else { break }
+            out.push(std.text.from_utf8_slice(found.raw()?)?)
+        }
+    }
+    out
+}
+
+priv fn keys_of(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(json)
+    let _: Option<()> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(found) = c.next_field()? else { break }
+            out.push(std.text.from_utf8_slice(found.key_raw)?)
+        }
+    }
+    out
+}
+
+priv fn add_new(mut into: Vec<str>, from: Vec<str>) {
+    for k in from {
+        if !into.contains(k) { into.push(k.clone()) }
+    }
+}
+
+priv fn push_change(mut history: Vec<str>, value: str) {
+    if value.len() == 0 { return }
+    if history.len() != 0 && history[history.len() - 1] == value { return }
+    history.push(value.clone())
+}
+
+priv fn upsert(mut screen: Screen, kind: str, json: str) {
+    let name = kind.clone()
+    if kind == "item" {
+        name = "item:${said(json, "type")}"
+        if said(json, "input") == "Preparing workspace" { return }
+    }
+    let id = said(json, "id")
+    for i in 0..screen.records.len() {
+        if screen.records[i].kind == name && screen.records[i].id == id {
+            screen.records[i].json = json.clone()
+            push_change(mut screen.records[i].statuses, said(json, "status"))
+            add_new(mut screen.records[i].keys, keys_of(json))
+            return
+        }
+    }
+    let statuses: Vec<str> = []
+    push_change(mut statuses, said(json, "status"))
+    screen.records.push(Record { kind: name, id, json: json.clone(), statuses, keys: keys_of(json) })
+}
+
+priv fn projection_kinds() -> Vec<(str, str)> {
+    [
+        ("runs", "run"),
+        ("attempts", "attempt"),
+        ("nodes", "node"),
+        ("providerSessions", "session"),
+        ("providerThreads", "providerThread"),
+        ("providerTurns", "providerTurn"),
+        ("runtimeRequests", "request"),
+        ("messages", "message"),
+        ("turnItems", "item"),
+        ("checkpointScopes", "scope"),
+        ("checkpoints", "checkpoint"),
+    ]
+}
+
+priv fn event_kind(type_name: str) -> str {
+    if type_name.starts_with("run.") { return "run" }
+    if type_name.starts_with("run-attempt.") { return "attempt" }
+    if type_name.starts_with("node.") { return "node" }
+    if type_name.starts_with("provider-session.") { return "session" }
+    if type_name.starts_with("provider-thread.") { return "providerThread" }
+    if type_name.starts_with("provider-turn.") { return "providerTurn" }
+    if type_name.starts_with("runtime-request.") { return "request" }
+    if type_name.starts_with("message.") { return "message" }
+    if type_name.starts_with("turn-item.") { return "item" }
+    if type_name.starts_with("checkpoint-scope.") { return "scope" }
+    if type_name.starts_with("checkpoint.") { return "checkpoint" }
+    ""
+}
+
+/// One thing a subscriber received.
+priv fn show(mut screen: Screen, value: str) {
+    let kind = said(value, "kind")
+    if kind == "snapshot" && member(value, "projection").len() != 0 {
+        let projection = member(value, "projection")
+        for (list, name) in projection_kinds() {
+            for element in elements(member(projection, list)) {
+                upsert(mut screen, name, element)
+            }
+        }
+    } else if kind == "event" {
+        let event = member(value, "event")
+        let name = event_kind(said(event, "type"))
+        if name.len() != 0 { upsert(mut screen, name, member(event, "payload")) }
+    } else if kind == "thread.updated" {
+        let thread = member(value, "thread")
+        add_new(mut screen.shell_keys, keys_of(thread))
+        push_change(mut screen.shell_statuses, said(thread, "status"))
+    }
+}
+
+const LINKS: [str; 19] = [
+    "runId", "nodeId", "parentNodeId", "rootNodeId", "providerThreadId", "providerTurnId", "messageId",
+    "userMessageId", "activeAttemptId", "runAttemptId", "providerSessionId", "checkpointId", "scopeId",
+    "checkpointScopeId", "runtimeRequestId", "requestId", "parentItemId", "rootRunId", "activeProviderThreadId",
+]
+
+/// What a record is, with every id replaced by which record it names.
+priv fn signature(screen: Screen, at: u64) -> str {
+    let labels: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    for r in screen.records {
+        let n = counts.lookup(r.kind) ?? 0
+        counts.insert(r.kind.clone(), n + 1)
+        labels.insert(r.id.clone(), "${r.kind}#${n}")
+    }
+    let record = screen.records[at].clone()
+    let keys = record.keys.clone()
+    keys.sort()
+    let parts: Vec<str> = []
+    for key in keys {
+        let value = member(record.json, key)
+        let shown = key.clone()
+        if value == "null" {
+            shown.push("=null")
+        } else {
+            let link = false
+            for l in LINKS {
+                if l == key { link = true }
+            }
+            if link {
+                let target = said(record.json, key)
+                shown.push("->")
+                shown.push(labels.lookup(target) ?? "unknown")
+            } else if key == "kind" || key == "type" || key == "role" || key == "streaming" || key == "decision" || key == "attemptOrdinal" || key == "countsForRun" || key == "requestKind" {
+                shown.push(":")
+                shown.push(value)
+            }
+        }
+        parts.push(move shown)
+    }
+    // The recording starts listening at a slightly different moment each time, and T3 Code
+    // unloads an idle agent between turns, which is the caller's business here.
+    let history: Vec<str> = []
+    for i in 0..record.statuses.len() {
+        let status = record.statuses[i].clone()
+        if status == "preparing" || (status == "not_loaded" && i != 0) { continue }
+        history.push(move status)
+    }
+    "${std.text.join(history, ">")} {${std.text.join(parts, ",")}}"
+}
+
+priv fn signatures(screen: Screen) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..screen.records.len() {
+        let kind = screen.records[i].kind.clone()
+        let n = counts.lookup(kind) ?? 0
+        counts.insert(kind.clone(), n + 1)
+        out.push(("${kind}#${n}", signature(screen, i)))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn differences(gold: Screen, ours: Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    let a = signatures(gold)
+    let b = signatures(ours)
+    for (name, want) in a {
+        let got = "missing"
+        for (other, sig) in b {
+            if other == name { got = sig.clone() }
+        }
+        if got != want { out.push("${name}\n  t3:   ${want}\n  ours: ${got}") }
+    }
+    for (name, sig) in b {
+        let known = false
+        for (other, _) in a {
+            if other == name { known = true }
+        }
+        if !known { out.push("${name} only ours: ${sig}") }
+    }
+    let want_keys = gold.shell_keys.clone()
+    let got_keys = ours.shell_keys.clone()
+    for k in want_keys {
+        if !got_keys.contains(k) { out.push("shell lacks ${k}") }
+    }
+    for k in got_keys {
+        if !want_keys.contains(k) { out.push("shell adds ${k}") }
+    }
+    if std.text.join(gold.shell_statuses, ">") != std.text.join(ours.shell_statuses, ">") {
+        out.push("shell status t3 ${std.text.join(gold.shell_statuses, ">")} ours ${std.text.join(ours.shell_statuses, ">")}")
+    }
+    out
+}
+
+priv struct Play {
+    ours: Screen,
+    thread: str,
+    request: str,
+    replies: Vec<str>,
+    effects: Vec<str>,
+}
+
+priv fn effect_name(effect: chat.Effect) -> str {
+    match effect {
+        .StartTurn { resume_session, .. } => "start resume=${resume_session}",
+        .Stop { .. } => "stop",
+        .Answer { allow, .. } => "answer ${allow}",
+        .Steer { message, .. } => "steer ${message}",
+        .Capture { ordinal, .. } => "capture ${ordinal}",
+        .Reset { .. } => "reset",
+        .Forget { .. } => "forget",
+        .Title { .. } => "title",
+        .Worktree { .. } => "worktree",
+        .Restore { ordinal, .. } => "restore ${ordinal}",
+        .CleanupAttachments { .. } => "cleanup-attachments",
+    }
+}
+
+priv fn note(mut play: Play, effects: Vec<chat.Effect>) {
+    for e in effects {
+        play.effects.push(effect_name(e))
+    }
+}
+
+priv fn drain(mut chat: chat.Chat, mut play: Play) {
+    for change in chat.take_changes() {
+        if change.thread.len() != 0 && change.thread_id == play.thread {
+            let kind = said(change.thread, "kind")
+            if kind == "event" {
+                show(mut play.ours, change.thread)
+                let event = member(change.thread, "event")
+                if said(event, "type") == "runtime-request.updated" {
+                    let payload = member(event, "payload")
+                    if said(payload, "status") == "pending" { play.request = said(payload, "id") }
+                }
+            }
+        }
+        if change.shell.len() != 0 && change.shell.contains(play.thread) { show(mut play.ours, change.shell) }
+    }
+}
+
+priv fn report(mut chat: chat.Chat, mut play: Play, event: shape.AgentEvent, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let effects = chat.agent_event(play.thread, event, now)?
+    note(mut play, effects)
+    drain(mut chat, mut play)
+}
+
+priv fn client(mut chat: chat.Chat, mut play: Play, request: str, now: i64) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let tag = said(request, "tag")
+    if tag != "orchestration.launchThread" && tag != "orchestration.dispatchCommand" { return }
+    let payload = member(request, "payload")
+    // The recording names T3 Code's request; ours has its own id.
+    if said(payload, "type") == "runtime-request.respond" {
+        payload = payload.replace(said(payload, "requestId"), play.request)
+    }
+    if tag == "orchestration.launchThread" { play.thread = said(payload, "threadId") }
+    let reply = chat.command(tag, payload, now)?
+    if !reply.ok { std.sys.Stdio.eprintln(reply.body) }
+    assert reply.ok
+    note(mut play, reply.effects)
+    if tag == "orchestration.launchThread" {
+        let projection = member(reply.body, "projection")
+        show(mut play.ours, "{\"kind\":\"snapshot\",\"projection\":${projection}}")
+    }
+    drain(mut chat, mut play)
+}
+
+/// Turn one of T3 Code's events back into what the agent reported to cause it.
+priv fn agent_side(mut chat: chat.Chat, mut play: Play, event: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let type_name = said(event, "type")
+    let payload = member(event, "payload")
+    let status = said(payload, "status")
+    let native = said(member(payload, "nativeItemRef"), "nativeId")
+    if type_name == "run.updated" && status == "running" {
+        report(mut chat, mut play, .Started { session: "session-1" }, now)?
+    } else if type_name == "message.updated" && said(payload, "role") == "assistant" {
+        report(mut chat, mut play, .TextDone { item: said(payload, "id"), text: said(payload, "text") }, now)?
+    } else if type_name == "turn-item.updated" && said(payload, "type") == "command_execution" && native.len() != 0 {
+        if status == "running" {
+            let input = "{\"command\":${quote(said(payload, "input"))},\"description\":${quote(said(payload, "description"))}}"
+            report(mut chat, mut play, .ToolStarted { item: native, name: "Bash", input }, now)?
+        } else {
+            report(mut chat, mut play, .ToolDone { item: native, output: "out", failed: status == "failed" }, now)?
+        }
+    } else if type_name == "runtime-request.updated" && status == "pending" {
+        let item = said(member(payload, "nativeRequestRef"), "nativeId")
+        report(mut chat, mut play, .Asked { request: item.clone(), item, name: "Bash", input: "{\"command\":\"echo made > made.txt && ls\"}" }, now)?
+    } else if type_name == "run-attempt.updated" && (status == "completed" || status == "interrupted") {
+        let outcome: shape.Outcome = if status == "completed" { .Completed } else { .Interrupted }
+        report(mut chat, mut play, .Finished { outcome, error: "", input_tokens: 1, output_tokens: 1 }, now)?
+    } else if type_name == "checkpoint.captured" {
+        let ordinal = (try std.num.parse_u64(member(payload, "ordinalWithinScope"))).ok().unwrap_or(0)
+        let effects = chat.captured(play.thread, ordinal, "abc123", "[]", now)?
+        note(mut play, effects)
+        drain(mut chat, mut play)
+    }
+}
+
+priv fn project_of(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/gold/${name}.jsonl")?
+}
+
+priv fn replay(mut chat: chat.Chat, recording: str) -> (Screen, Play) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let gold = Screen { records: [], shell_keys: [], shell_statuses: [] }
+    let play = Play { ours: Screen { records: [], shell_keys: [], shell_statuses: [] }, thread: "", request: "", replies: [], effects: [] }
+    let now: i64 = 1_798_463_000_000
+    for line in recording.lines() {
+        if line.len() == 0 { continue }
+        now += 10
+        let data = member(line, "data")
+        if said(line, "dir") == "up" {
+            client(mut chat, mut play, data, now)?
+            continue
+        }
+        for value in elements(member(data, "values")) {
+            let kind = said(value, "kind")
+            if kind == "thread.updated" && said(member(value, "thread"), "id") != play.thread { continue }
+            if play.thread.len() == 0 { continue }
+            show(mut gold, value)
+            if kind == "event" { agent_side(mut chat, mut play, member(value, "event"), now)? }
+        }
+    }
+    (move gold, move play)
+}
+
+priv fn check_recording(name: str, recording: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.json.Bad } {
+    let found: Vec<str> = []
+    let chat = chat.Chat.open("/chat.db", 1)?
+    defer chat.close()
+    chat.projects.push(ProjectShell {
+        id: "b76fb770-1a4c-4c11-afd3-a418df8f3091",
+        title: "demo",
+        workspace_root: "/data/home/t3night/demo",
+        repository_identity: .None,
+        default_model_selection: "null",
+        default_thread_env_mode: .None,
+        favicon_path: .None,
+        project_icon: "null",
+        pinned_at: .None,
+        archived_at: .None,
+        created_at: iso(1),
+        updated_at: iso(1),
+    })
+    let (gold, play) = replay(mut chat, recording)?
+    found = differences(gold, play.ours)
+    if gold.records.len() == 0 { found.push("nothing was read from the recording") }
+    std.sys.Stdio.eprintln("${name}: ${gold.records.len()} records compared, effects: ${std.text.join(play.effects, ", ")}")
+    found
+}
+
+priv fn expect_same(name: str, recording: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.json.Bad } {
+    let found = check_recording(name, recording)?
+    for f in found {
+        std.sys.Stdio.eprintln("${name}: ${f}")
+    }
+    assert found.len() == 0
+}
+
+test "hello replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("hello")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("hello", recording)? }
+    }
+}
+
+test "follow replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("follow")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("follow", recording)? }
+    }
+}
+
+test "tool replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("tool")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("tool", recording)? }
+    }
+}
+
+test "approve replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("approve")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("approve", recording)? }
+    }
+}
+
+test "deny replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("deny")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("deny", recording)? }
+    }
+}
+
+test "stop replays like T3 Code" {
+    provide { std.sys.SystemStdio } {
+        let recording = ""
+        provide { std.sys.SystemFs } {
+            recording = (try project_of("stop")).ok().unwrap_or("")
+        }
+        provide { std.sys.MemFs } { expect_same("stop", recording)? }
+    }
+}

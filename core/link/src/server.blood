@@ -1,0 +1,431 @@
+/// HTTP route wiring (`http.Exchange`) and public `link.bind` / `link.serve` entry points.
+namespace link
+
+priv const ROUTE_WELL_KNOWN_ENV: u32 = 1u32
+priv const ROUTE_AUTH_SESSION: u32 = 2u32
+priv const ROUTE_AUTH_BROWSER_SESSION: u32 = 3u32
+priv const ROUTE_OTLP_TRACES: u32 = 4u32
+priv const ROUTE_WS: u32 = 5u32
+priv const ROUTE_API_ASSETS: u32 = 6u32
+priv const ROUTE_API_ASSETS_HEAD: u32 = 11u32
+priv const ROUTE_API_UPLOAD: u32 = 12u32
+priv const ROUTE_AUTH_PAIRING_TOKEN: u32 = 13u32
+priv const ROUTE_AUTH_REVOKE_PAIRING: u32 = 14u32
+priv const ROUTE_AUTH_REVOKE_CLIENT: u32 = 15u32
+priv const ROUTE_AUTH_REVOKE_OTHERS: u32 = 16u32
+priv const ROUTE_API_OTHER: u32 = 7u32
+priv const ROUTE_API_OTHER_POST: u32 = 8u32
+priv const ROUTE_ROOT: u32 = 9u32
+priv const ROUTE_STATIC_ALL: u32 = 10u32
+
+priv fn response_json_raw(status: u16, move body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Text(body),
+    }
+}
+
+priv fn no_store(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store")
+        .with_header("Pragma", "no-cache")
+}
+
+/// Extracts a raw query parameter value without decoding unrelated keys.
+priv fn query_param_raw(query: [u8], name: str) -> Option<str> {
+    if query.len() == 0u64 { return .None }
+    let s = std.text.from_utf8_slice(query) ?? return .None
+    let parts = s.split("&")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        let eq = (try p.find("=")).ok() ?? continue
+        let k: view str = p[0..eq]
+        if k == name {
+            let v: view str = p[eq + 1u64..]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn has_upgrade_websocket(req: http.Request) -> bool {
+    match req.header("upgrade") {
+        .Some(u) => u.eq_ignore_ascii_case("websocket"),
+        .None => false,
+    }
+}
+
+priv fn authenticate_cookie(req: http.Request, auth: Auth) -> Option<SessionInfo> needs { std.sys.Clock } {
+    let cname = auth.cookie_name()
+    let raw = http.cookie_str_opt(req.wire(), req.rx, cname) ?? return .None
+    auth.verify_session(raw)
+}
+
+priv fn make_upgrade_head(accept_key: str) -> http.ResponseHead {
+    let head = http.ResponseHead.new(101u16)
+    let _ = try head.headers.set("Upgrade", "websocket")
+    let _ = try head.headers.set("Connection", "Upgrade")
+    let _ = try head.headers.set("Sec-WebSocket-Accept", accept_key)
+    head
+}
+
+priv layer LinkExchange(
+    client_dir: str,
+    environment_json: str,
+    auth: Auth,
+    store: attach.Store,
+    pulls: AssetPulls,
+    intake: WsIntake,
+): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/.well-known/t3/environment", ROUTE_WELL_KNOWN_ENV)?
+        b.add(.Get, "/api/auth/session", ROUTE_AUTH_SESSION)?
+        b.add(.Post, "/api/auth/browser-session", ROUTE_AUTH_BROWSER_SESSION)?
+        b.add(.Post, "/api/auth/pairing-token", ROUTE_AUTH_PAIRING_TOKEN)?
+        b.add(.Post, "/api/auth/pairing-links/revoke", ROUTE_AUTH_REVOKE_PAIRING)?
+        b.add(.Post, "/api/auth/clients/revoke", ROUTE_AUTH_REVOKE_CLIENT)?
+        b.add(.Post, "/api/auth/clients/revoke-others", ROUTE_AUTH_REVOKE_OTHERS)?
+        b.add(.Post, "/api/observability/v1/traces", ROUTE_OTLP_TRACES)?
+        b.add(.Get, "/ws", ROUTE_WS)?
+        b.add(.Get, "/api/assets/*rest", ROUTE_API_ASSETS)?
+        b.add(.Head, "/api/assets/*rest", ROUTE_API_ASSETS_HEAD)?
+        b.add(.Post, "/api/attachments/upload/*rest", ROUTE_API_UPLOAD, http.RoutePolicy { max_body: .Some(attach.MAX_FILE_BYTES) })?
+        b.add(.Get, "/api/*rest", ROUTE_API_OTHER)?
+        b.add(.Post, "/api/*rest", ROUTE_API_OTHER_POST)?
+        b.add(.Get, "/", ROUTE_ROOT)?
+        b.add(.Get, "/*rest", ROUTE_STATIC_ALL)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // An upload is refused before its bytes are read, so only a signed-in screen can send one.
+        if req.route_id() == ROUTE_API_UPLOAD {
+            if check_upload(req, auth, store) is .Some(refusal) { return .Reply(refusal) }
+        }
+        .Proceed
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pulls.pull(flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = auth_take_upgrade_session(auth, meta.request_id)
+        pulls.close_request(meta.request_id)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = req.route_id()
+        if rid == ROUTE_WELL_KNOWN_ENV {
+            return .Reply(response_json_raw(200u16, environment_json.clone()))
+        }
+        if rid == ROUTE_AUTH_SESSION {
+            let cname = auth.cookie_name()
+            let body = match authenticate_cookie(req, auth) {
+                .Some(info) => session_authed_json(cname, info),
+                .None => session_unauthed_json(cname),
+            }
+            return .Reply(no_store(response_json_raw(200u16, body)))
+        }
+        if rid == ROUTE_AUTH_BROWSER_SESSION {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            let cred = parse_browser_session_credential(req.body_bytes()) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("invalid_credential"))))
+            }
+            let issued = auth.exchange_pairing_token_with_hub(cred, req.header("user-agent") ?? "", .Some(intake.hub.share())) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("invalid_credential"))))
+            }
+            let set_cookie = session_set_cookie(issued)
+            let resp = no_store(response_json_raw(200u16, browser_session_json(issued.expires_at, issued.grants)))
+                .with_header("Set-Cookie", set_cookie)
+            return .Reply(resp)
+        }
+        if rid == ROUTE_AUTH_PAIRING_TOKEN {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            if !has_grant(info.grants, "access:write") { return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("access:write")))) }
+            let label = parse_json_str_field(req.body_bytes(), "label") ?? ""
+            let asked = parse_scopes(req.body_bytes()) ?? info.grants.split(",")
+            let may = granted(info.grants, asked) ?? {
+                return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("access:write"))))
+            }
+            let created = match (try auth.create_pairing_link(label, may, .Some(intake.hub.share()))) {
+                .Ok(link) => link,
+                .Err(_) => return .Reply(no_store(response_json_raw(500u16, auth_invalid_json("pairing_credential_issuance_failed")))),
+            }
+            return .Reply(no_store(response_json_raw(200u16, pairing_credential_json(created))))
+        }
+        if rid == ROUTE_AUTH_REVOKE_PAIRING {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            if !has_grant(info.grants, "access:write") { return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("access:write")))) }
+            let id = parse_json_str_field(req.body_bytes(), "id") ?? ""
+            let revoked = auth.revoke_pairing_link(id, .Some(intake.hub.share()))
+            return .Reply(no_store(response_json_raw(200u16, if revoked { "{\"revoked\":true}" } else { "{\"revoked\":false}" })))
+        }
+        if rid == ROUTE_AUTH_REVOKE_CLIENT {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            if !has_grant(info.grants, "access:write") { return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("access:write")))) }
+            let target = parse_json_str_field(req.body_bytes(), "sessionId") ?? ""
+            match auth.revoke_client_session(info.session_id, target, .Some(intake.hub.share())) {
+                .Ok(revoked) => return .Reply(no_store(response_json_raw(200u16, if revoked { "{\"revoked\":true}" } else { "{\"revoked\":false}" }))),
+                .Err(reason) => return .Reply(no_store(response_json_raw(403u16, operation_forbidden_json(reason)))),
+            }
+        }
+        if rid == ROUTE_AUTH_REVOKE_OTHERS {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            if !has_grant(info.grants, "access:write") { return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("access:write")))) }
+            let count = auth.revoke_other_client_sessions(info.session_id, .Some(intake.hub.share()))
+            return .Reply(no_store(response_json_raw(200u16, "{\"revokedCount\":${count}}")))
+        }
+        if rid == ROUTE_OTLP_TRACES {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(http.Response.status(403u16))
+            }
+            return .Reply(http.Response.no_content())
+        }
+        if rid == ROUTE_WS {
+            let proto = query_param_raw(req.query(), "orchestrationProtocol") ?? ""
+            if proto != "2" {
+                return .Reply(response_json_raw(426u16, protocol_incompatible_json()))
+            }
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(response_json_raw(403u16, auth_invalid_json("origin_rejected")))
+            }
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(response_json_raw(401u16, auth_invalid_json("missing_credential")))
+            }
+            if !has_upgrade_websocket(req) {
+                return .Reply(http.Response.status(400u16))
+            }
+            let key = req.header("sec-websocket-key") ?? {
+                return .Reply(http.Response.status(400u16))
+            }
+            let accept = http.websocket_accept_key(key)
+            if accept.is_empty() {
+                return .Reply(http.Response.status(400u16))
+            }
+            auth_stash_upgrade_session(auth, meta.request_id, info.session_id)
+            return .Upgrade { head: make_upgrade_head(accept), flight: http.FlightId.new() }
+        }
+        if rid == ROUTE_API_ASSETS || rid == ROUTE_API_ASSETS_HEAD {
+            if authenticate_cookie(req, auth) is .None {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            return handle_asset_request(store, pulls, meta.request_id, req, rid == ROUTE_API_ASSETS_HEAD)
+        }
+        if rid == ROUTE_API_UPLOAD {
+            return .Reply(save_upload(mut req, store))
+        }
+        if rid == ROUTE_API_OTHER {
+            if authenticate_cookie(req, auth) is .None {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            return .Reply(response_json_raw(404u16, r#"{"code":"not_found"}"#))
+        }
+        if rid == ROUTE_API_OTHER_POST {
+            if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+                return .Reply(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+            }
+            if authenticate_cookie(req, auth) is .None {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            return .Reply(response_json_raw(404u16, r#"{"code":"not_found"}"#))
+        }
+        let raw_path = std.text.from_utf8_slice(req.path()) ?? {
+            return .Reply(http.Response.status(400u16))
+        }
+        .Reply(serve_client_file(client_dir, raw_path, req))
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let sid = auth_take_upgrade_session(auth, meta.request_id)
+        ws_submit_upgrade(intake, move detached, sid)
+        .None
+    }
+}
+
+/// Bound HTTP/WebSocket server ready to run via `BoundLink.run`.
+pub linear struct BoundLink {
+    priv server: http.BoundServer,
+    priv client_dir: str,
+    priv environment_json: str,
+    priv auth: Auth,
+    priv store: attach.Store,
+    priv hub: Hub,
+    priv sink: std.sync.Sink<shape.Event>,
+}
+
+/// Binds `127.0.0.1:config.port`, initializes auth persistence & pairing token.
+/// Returns `(BoundLink, http.ServerHandle)` so callers (like `app` or tests) can inspect the
+/// resolved port and pairing token before blocking in `BoundLink.run`.
+pub fn bind(
+    config: Config,
+    move sink: std.sync.Sink<shape.Event>,
+    move hub: Hub,
+) -> (BoundLink, http.ServerHandle) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random
+} fails { std.sys.IoError } {
+    let scfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: config.port,
+    }
+    let (server, handle) = try {
+        http.BoundServer.bind(move scfg)?
+    } catch {
+        e => {
+            sink.release()
+            hub.release()
+            fail e
+        },
+    }
+    let resolved_port = handle.port()
+    let auth = match (try Auth.new(config.data_dir, resolved_port)) {
+        .Ok(a) => a,
+        .Err(e) => {
+            sink.release()
+            hub.release()
+            server.close()
+            handle.release()
+            fail std.sys.io_of(e.code, "auth init failed")
+        },
+    }
+    let opened: Option<attach.Store> = try attach.Store.open(config.data_dir)
+    let store = match opened {
+        .Some(s) => s,
+        .None => {
+            sink.release()
+            hub.release()
+            auth.release()
+            server.close()
+            handle.release()
+            fail std.sys.io_of(std.os.EIO, "could not open the attachments folder")
+        },
+    }
+    hub_set_auth(hub, auth.share())
+    let bound = BoundLink {
+        server,
+        client_dir: config.client_dir.clone(),
+        environment_json: config.environment_json.clone(),
+        auth,
+        store,
+        hub,
+        sink,
+    }
+    (bound, handle)
+}
+
+/// Blocks and serves HTTP and WebSocket connections until `handle.shutdown()` is called.
+pub fn BoundLink.run(move b: BoundLink) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+} fails { std.sys.IoError, http.RouteConflict } {
+    let BoundLink { server, client_dir, environment_json, auth, store, hub, sink } = move b
+    let (intake, pending) = ws_intake_new(hub)
+    let ex_intake = ws_intake_share(intake)
+    let pulls = AssetPulls.new()
+    let init_ch: std.sync.Channel<WsInit> = std.sync.Channel.new(1u64)
+    match init_ch.try_send(WsInit { pending, sink }) {
+        .Ok(()) => {},
+        .Err(err) => {
+            match move err {
+                .Full { item } => {
+                    let WsInit { pending: dp, sink: ds } = move item
+                    std.sync.Channel.close_drain(move dp) { move up =>
+                        let PendingUpgrade { conn: _, detached } = move up
+                        http.DetachedConn.close(move detached)
+                    }
+                    ds.release()
+                },
+                .Closed { item } => {
+                    let WsInit { pending: dp, sink: ds } = move item
+                    std.sync.Channel.close_drain(move dp) { move up =>
+                        let PendingUpgrade { conn: _, detached } = move up
+                        http.DetachedConn.close(move detached)
+                    }
+                    ds.release()
+                },
+            }
+        },
+    }
+    defer auth.release()
+    defer store.release()
+    defer pulls.release()
+    defer hub.release()
+    defer ws_intake_release(move intake)
+    defer {
+        std.sync.Channel.close_drain(move init_ch) { move wi =>
+            let WsInit { pending: dp, sink: ds } = move wi
+            std.sync.Channel.close_drain(move dp) { move up =>
+                let PendingUpgrade { conn: _, detached } = move up
+                http.DetachedConn.close(move detached)
+            }
+            ds.release()
+        }
+    }
+    scope {
+        let ws_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let w_hub = hub.share()
+            match (try init_ch.recv()) {
+                .Ok(wi) => {
+                    let WsInit { pending: wp, sink: ws } = move wi
+                    ws_run_loop(move wp, move w_hub, move ws)
+                },
+                .Err(_) => w_hub.release(),
+            }
+        }
+        defer {
+            hub_request_stop(hub)
+            std.tasks.Task.join_ok(move ws_task)
+        }
+        defer ws_intake_release(move ex_intake)
+        provide { LinkExchange(client_dir, environment_json, auth, store, pulls, ex_intake), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.SseHub.None } {
+            server.run()?
+        }
+    }
+}
+
+/// Images and files sent with messages. The caller releases it.
+pub fn BoundLink.files(b: BoundLink) -> attach.Store { b.store.share() }
+
+/// Closes a `BoundLink` without running it.
+pub fn BoundLink.close(move b: BoundLink) needs { std.sys.Net } {
+    let BoundLink { server, client_dir: _, environment_json: _, auth, store, hub, sink } = move b
+    server.close()
+    auth.release()
+    store.release()
+    hub.release()
+    sink.release()
+}
+
+/// Convenience entry matching the contract: binds `127.0.0.1:config.port` and blocks serving.
+pub fn serve(
+    config: Config,
+    move sink: std.sync.Sink<shape.Event>,
+    move hub: Hub,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (bound, handle) = bind(config, move sink, move hub)?
+    handle.release()
+    bound.run()?
+}

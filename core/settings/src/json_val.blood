@@ -1,0 +1,296 @@
+/// Small dynamic JSON tree preserving object key order, unknown keys, and exact number text.
+namespace settings
+
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JVal>),
+    Obj(Vec<JEntry>),
+}
+
+pub struct JEntry {
+    pub key: str,
+    pub val: JVal,
+}
+
+pub fn jval_parse(src: str) -> JVal fails { SettingsError } {
+    let raw: Vec<u8> = std.bytes.of_str(src)
+    let b: [u8] = raw.view_of()
+    let pos: u64 = 0u64
+    let v: JVal = parse_value(b, mut pos, 0u64)?
+    skip_ws(b, mut pos)
+    if pos != b.len {
+        fail make_err(.BadInput, "unexpected trailing JSON content at byte $pos")
+    }
+    v
+}
+
+pub fn jval_encode(v: JVal) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    encode_into(v, mut buf)
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn jval_clone(v: JVal) -> JVal {
+    match v {
+        .Null => .Null,
+        .Bool(x) => .Bool(x),
+        .Num(s) => .Num(s.clone()),
+        .Str(s) => .Str(s.clone()),
+        .Arr(items) => {
+            let out: Vec<JVal> = []
+            for i in 0u64..items.len() { out.push(jval_clone(items[i])) }
+            .Arr(out)
+        },
+        .Obj(entries) => {
+            let out: Vec<JEntry> = []
+            for i in 0u64..entries.len() {
+                out.push(JEntry { key: entries[i].key.clone(), val: jval_clone(entries[i].val) })
+            }
+            .Obj(out)
+        },
+    }
+}
+
+pub fn jval_obj_get(entries: Vec<JEntry>, key: str) -> Option<JVal> from {} {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return .Some(jval_clone(entries[i].val))
+        }
+    }
+    .None
+}
+
+pub fn jval_obj_has(entries: Vec<JEntry>, key: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key { return true }
+    }
+    false
+}
+
+pub fn jval_obj_set(mut entries: Vec<JEntry>, key: str, val: JVal) {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            entries[i].val = jval_clone(val)
+            return
+        }
+    }
+    entries.push(JEntry { key: key.clone(), val: jval_clone(val) })
+}
+
+/// Deep merges `patch` into `base` matching T3 Code's `deepMerge`:
+/// plain objects merge recursively; arrays, scalars, and null replace.
+pub fn jval_deep_merge(base: JVal, patch: JVal) -> JVal from {} {
+    match (base, patch) {
+        (.Obj(base_entries), .Obj(patch_entries)) => {
+            let next: Vec<JEntry> = []
+            for i in 0u64..base_entries.len() {
+                next.push(JEntry { key: base_entries[i].key.clone(), val: jval_clone(base_entries[i].val) })
+            }
+            for i in 0u64..patch_entries.len() {
+                let k: str = patch_entries[i].key.clone()
+                let pv: JVal = jval_clone(patch_entries[i].val)
+                let ev_opt: Option<JVal> = jval_obj_get(next, k.clone())
+                let merged_val: JVal = match ev_opt {
+                    .Some(ev) => jval_deep_merge(jval_clone(ev), pv),
+                    .None => pv,
+                }
+                jval_obj_set(mut next, k, merged_val)
+            }
+            .Obj(next)
+        },
+        (_, p) => jval_clone(p),
+    }
+}
+
+pub fn jval_parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() || s.contains(".") || s.contains("e") || s.contains("E") {
+        return .None
+    }
+    try { Option.Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
+pub fn jval_parse_f64(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { _ => .None }
+}
+
+priv fn skip_ws(b: [u8], mut pos: u64) {
+    while pos < b.len {
+        let ch: u8 = b[pos]
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_value(b: [u8], mut pos: u64, depth: u64) -> JVal fails { SettingsError } {
+    if depth > 64u64 {
+        fail make_err(.BadInput, "JSON nesting exceeds maximum depth of 64")
+    }
+    skip_ws(b, mut pos)
+    if pos >= b.len {
+        fail make_err(.BadInput, "unexpected end of JSON input")
+    }
+    let ch: u8 = b[pos]
+    if ch == 'n' {
+        if pos + 4u64 <= b.len && b[pos + 1u64] == 'u' && b[pos + 2u64] == 'l' && b[pos + 3u64] == 'l' {
+            pos += 4u64
+            return .Null
+        }
+        fail make_err(.BadInput, "invalid JSON literal at byte $pos")
+    }
+    if ch == 't' {
+        if pos + 4u64 <= b.len && b[pos + 1u64] == 'r' && b[pos + 2u64] == 'u' && b[pos + 3u64] == 'e' {
+            pos += 4u64
+            return .Bool(true)
+        }
+        fail make_err(.BadInput, "invalid JSON literal at byte $pos")
+    }
+    if ch == 'f' {
+        if pos + 5u64 <= b.len && b[pos + 1u64] == 'a' && b[pos + 2u64] == 'l' && b[pos + 3u64] == 's' && b[pos + 4u64] == 'e' {
+            pos += 5u64
+            return .Bool(false)
+        }
+        fail make_err(.BadInput, "invalid JSON literal at byte $pos")
+    }
+    if ch == '"' {
+        return .Str(parse_string(b, mut pos)?)
+    }
+    if ch == '[' {
+        pos += 1u64
+        skip_ws(b, mut pos)
+        let items: Vec<JVal> = []
+        if pos < b.len && b[pos] == ']' {
+            pos += 1u64
+            return .Arr(items)
+        }
+        loop {
+            items.push(parse_value(b, mut pos, depth + 1u64)?)
+            skip_ws(b, mut pos)
+            if pos >= b.len { fail make_err(.BadInput, "unterminated JSON array") }
+            if b[pos] == ']' { pos += 1u64; break }
+            if b[pos] != ',' { fail make_err(.BadInput, "expected ',' or ']' in JSON array") }
+            pos += 1u64
+        }
+        return .Arr(items)
+    }
+    if ch == '{' {
+        pos += 1u64
+        skip_ws(b, mut pos)
+        let entries: Vec<JEntry> = []
+        if pos < b.len && b[pos] == '}' {
+            pos += 1u64
+            return .Obj(entries)
+        }
+        loop {
+            skip_ws(b, mut pos)
+            if pos >= b.len || b[pos] != '"' { fail make_err(.BadInput, "expected string key in JSON object") }
+            let k: str = parse_string(b, mut pos)?
+            skip_ws(b, mut pos)
+            if pos >= b.len || b[pos] != ':' { fail make_err(.BadInput, "expected ':' after JSON object key") }
+            pos += 1u64
+            let v: JVal = parse_value(b, mut pos, depth + 1u64)?
+            jval_obj_set(mut entries, k, v)
+            skip_ws(b, mut pos)
+            if pos >= b.len { fail make_err(.BadInput, "unterminated JSON object") }
+            if b[pos] == '}' { pos += 1u64; break }
+            if b[pos] != ',' { fail make_err(.BadInput, "expected ',' or '}' in JSON object") }
+            pos += 1u64
+        }
+        return .Obj(entries)
+    }
+    if ch == '-' || (ch >= '0' && ch <= '9') {
+        return .Num(parse_number(b, mut pos)?)
+    }
+    fail make_err(.BadInput, "unexpected byte in JSON at offset $pos")
+}
+
+priv fn parse_string(b: [u8], mut pos: u64) -> str fails { SettingsError } {
+    let start: u64 = pos
+    pos += 1u64
+    let closed: bool = false
+    while pos < b.len {
+        let ch: u8 = b[pos]
+        if ch == '\\' {
+            pos += 2u64
+        } else if ch == '"' {
+            pos += 1u64
+            closed = true
+            break
+        } else if ch < 0x20u8 {
+            fail make_err(.BadInput, "unescaped control character in JSON string")
+        } else {
+            pos += 1u64
+        }
+    }
+    if !closed || pos > b.len {
+        fail make_err(.BadInput, "unterminated JSON string")
+    }
+    let slice: [u8] = b[start..pos]
+    let c: std.json.Cursor = std.json.Cursor.new(slice)
+    try {
+        c.as_str()?
+    } catch {
+        e => fail make_err(.BadInput, "invalid JSON string: ${e.format()}"),
+    }
+}
+
+priv fn parse_number(b: [u8], mut pos: u64) -> str fails { SettingsError } {
+    let start: u64 = pos
+    if b[pos] == '-' { pos += 1u64 }
+    if pos >= b.len { fail make_err(.BadInput, "invalid JSON number") }
+    if b[pos] == '0' {
+        pos += 1u64
+    } else if b[pos] >= '1' && b[pos] <= '9' {
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    } else {
+        fail make_err(.BadInput, "invalid JSON number")
+    }
+    if pos < b.len && b[pos] == '.' {
+        pos += 1u64
+        if pos >= b.len || b[pos] < '0' || b[pos] > '9' {
+            fail make_err(.BadInput, "invalid fraction in JSON number")
+        }
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    }
+    if pos < b.len && (b[pos] == 'e' || b[pos] == 'E') {
+        pos += 1u64
+        if pos < b.len && (b[pos] == '+' || b[pos] == '-') { pos += 1u64 }
+        if pos >= b.len || b[pos] < '0' || b[pos] > '9' {
+            fail make_err(.BadInput, "invalid exponent in JSON number")
+        }
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    }
+    std.text.from_utf8_lossy(b[start..pos])
+}
+
+priv fn encode_into(v: JVal, mut buf: std.bytes.Bytes) {
+    match v {
+        .Null => buf.push_str("null"),
+        .Bool(x) => buf.push_str(if x { "true" } else { "false" }),
+        .Num(s) => buf.push_str(s),
+        .Str(s) => std.json.push_str(mut buf, s),
+        .Arr(items) => {
+            buf.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                encode_into(items[i], mut buf)
+            }
+            buf.push_byte(']')
+        },
+        .Obj(entries) => {
+            buf.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                std.json.push_str(mut buf, entries[i].key)
+                buf.push_byte(':')
+                encode_into(entries[i].val, mut buf)
+            }
+            buf.push_byte('}')
+        },
+    }
+}

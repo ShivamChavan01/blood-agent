@@ -1,0 +1,494 @@
+/// Tests for `writer.blood`, `refs_write.blood`, and `actions.blood`.
+/// Uses only local bare repositories and stand-in shell scripts for `claude` and `gh`.
+namespace work
+
+priv fn write_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { WorkError } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    } catch {
+        e => fail io_error("write script '$path'", e),
+    }
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, 4096u64)?
+    } catch {
+        e => fail io_error("chmod '$path'", e),
+    }
+    if !(out.status is .Code(0)) {
+        fail make_error(.IoFailed, "chmod failed for '$path'")
+    }
+}
+
+priv fn setup_bare_remote(tmp_path: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let bare: str = std.path.join(tmp_path, "$name.git")
+    let repo: str = std.path.join(tmp_path, name)
+    try {
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(repo)?
+    } catch {
+        e => fail io_error("mkdir repos", e),
+    }
+    let _ = run_git_write(bare, "", [], ["init", "--bare", "-b", "main"], "init bare")?
+    setup_git_repo(repo)?
+    let _ = run_git_write(repo, "", [], ["remote", "add", "origin", bare.clone()], "add origin")?
+    (repo, bare)
+}
+
+priv fn make_repo_with_commit(dir: str, rel: str, content: str, msg: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, WorkError } {
+    std.sys.Fs.make_dir_all(dir)?
+    setup_git_repo(dir)?
+    write_text_file(dir, rel, content)?
+    commit_all(dir, msg)?
+}
+
+priv fn push_initial(repo: str) needs { std.sys.Process } fails { WorkError } {
+    let _ = run_git_write(repo, "", [], ["push", "-u", "origin", "main"], "initial push")?
+}
+
+priv fn head_subject(repo: str) -> str needs { std.sys.Process } fails { WorkError } {
+    run_git_write(repo, "", [], ["log", "-1", "--format=%s"], "read subject")?.trim()
+}
+
+priv fn commit_files(repo: str) -> str needs { std.sys.Process } fails { WorkError } {
+    run_git_write(repo, "", [], ["show", "--name-only", "--format=", "HEAD"], "read commit files")?.trim()
+}
+
+priv fn json_esc(s: str) -> str {
+    let j: JsonBuf = JsonBuf.new(s.len() + 8u64)
+    j.str_val(s)
+    j.into_str()
+}
+
+test "writer sanitizers and branch naming" {
+    assert(sanitize_commit_subject("  Fix login bug...  \nmore") == "Fix login bug")
+    assert(sanitize_commit_subject("   \n  ") == "Update project files")
+    assert(sanitize_pr_title("  Add dark mode \nsecond line") == "Add dark mode")
+    assert(sanitize_pr_title("   ") == "Update project changes")
+    assert(sanitize_branch_fragment("  Fix: User's Login!! ") == "fix-users-login")
+    assert(sanitize_feature_branch_name("add-tests") == "feature/add-tests")
+    assert(sanitize_feature_branch_name("fix/crash") == "fix/crash")
+    assert(fallback_commit_subject(["a.txt"]) == "Update a.txt")
+    assert(fallback_commit_subject(["a.txt", "b.txt"]) == "Update a.txt, b.txt")
+    assert(fallback_commit_subject(["a.txt", "b.txt", "c.txt"]) == "Update 3 files")
+    assert(resolve_auto_feature_branch_name(["main", "feature/fix"], "fix") == "feature/fix-2")
+    assert(resolve_auto_feature_branch_name(["feature/fix", "feature/fix-2"], "feature/fix") == "feature/fix-3")
+    assert(resolve_auto_feature_branch_name(["feature/fix/sub"], "feature/fix") == "feature/fix-2")
+}
+
+test "run_cmd_bounded caps output without killing child" {
+    provide { std.sys.Host } {
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf '01234567890123456789'; printf 'err' >&2; exit 0")
+        let out: CmdOutput = run_cmd_bounded(cmd, [], 8u64, 2u64, 5_000_000_000u64)?
+        assert(out.status is .Code(0))
+        assert(out.out_truncated)
+        assert(out.err_truncated)
+        assert(out.stdout.len() == 8u64)
+        assert(out.stderr.len() == 2u64)
+        assert(!out.timed_out)
+    }
+}
+
+test "init, create_ref, switch_ref and option-like ref guards" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-refs")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let dir: str = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let init_res: str = init("{\"cwd\":${json_esc(dir)}}")?
+        assert(init_res == "{}")
+        assert((try init("{\"cwd\":${json_esc(dir)},\"kind\":\"jj\"}")).is_err())
+        let _ = run_git_write(dir, "", [], ["config", "user.name", "Test"], "user.name")?
+        let _ = run_git_write(dir, "", [], ["config", "user.email", "test@example.com"], "user.email")?
+        write_text_file(dir, "a.txt", "1\n")?
+        commit_all(dir, "init")?
+
+        assert((try create_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"--bad\"}")).is_err())
+        assert((try create_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"bad@{1}\"}")).is_err())
+        assert((try switch_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"-b\"}")).is_err())
+
+        let cr: str = create_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"topic\",\"switchRef\":true}")?
+        assert(cr == "{\"refName\":\"topic\"}")
+        assert(read_current_branch(dir)? == .Some("topic"))
+        assert((try create_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"topic\"}")).is_err())
+
+        let main_br: str = if show_ref_exists(dir, "refs/heads/main")? { "main" } else { "master" }
+        let sw: str = switch_ref("{\"cwd\":${json_esc(dir)},\"refName\":${json_esc(main_br)}}")?
+        assert(sw == "{\"refName\":${json_esc(main_br)}}")
+        assert((try switch_ref("{\"cwd\":${json_esc(dir)},\"refName\":\"no-such-branch\"}")).is_err())
+    }
+}
+
+test "switch_ref tracks remote branch from local bare remote" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-track")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let (repo, bare) = setup_bare_remote(tmp.path(), "mainrepo")?
+        write_text_file(repo, "a.txt", "1\n")?
+        commit_all(repo, "base")?
+        push_initial(repo)?
+
+        let _ = run_git_write(repo, "", [], ["checkout", "-b", "remote-feat"], "branch")?
+        write_text_file(repo, "f.txt", "feat\n")?
+        commit_all(repo, "feat")?
+        let _ = run_git_write(repo, "", [], ["push", "origin", "remote-feat"], "push feat")?
+        let _ = run_git_write(repo, "", [], ["checkout", "main"], "back to main")?
+
+        let clone_dir: str = std.path.join(tmp.path(), "clone")
+        let _ = run_git_write(tmp.path(), "", [], ["clone", bare, clone_dir.clone()], "clone")?
+        let sw: str = switch_ref("{\"cwd\":${json_esc(clone_dir)},\"refName\":\"origin/remote-feat\"}")?
+        assert(sw == "{\"refName\":\"remote-feat\"}")
+        assert(read_upstream_ref(clone_dir, "remote-feat") == .Some("origin/remote-feat"))
+    }
+}
+
+test "pull fast-forwards, detects up-to-date, and rejects detached/no-upstream" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-pull")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let (repo, bare) = setup_bare_remote(tmp.path(), "origin-src")?
+        write_text_file(repo, "a.txt", "v1\n")?
+        commit_all(repo, "v1")?
+
+        assert((try pull("{\"cwd\":${json_esc(repo)}}")).is_err())
+        push_initial(repo)?
+
+        let clone_dir: str = std.path.join(tmp.path(), "clone")
+        let _ = run_git_write(tmp.path(), "", [], ["clone", bare, clone_dir.clone()], "clone")?
+        let _ = run_git_write(clone_dir, "", [], ["config", "user.name", "Test"], "name")?
+        let _ = run_git_write(clone_dir, "", [], ["config", "user.email", "t@example.com"], "email")?
+
+        let up: str = pull("{\"cwd\":${json_esc(clone_dir)}}")?
+        assert(up.contains("\"status\":\"skipped_up_to_date\""))
+
+        write_text_file(repo, "a.txt", "v2\n")?
+        commit_all(repo, "v2")?
+        let _ = run_git_write(repo, "", [], ["push", "origin", "main"], "push v2")?
+
+        let pulled: str = pull("{\"cwd\":${json_esc(clone_dir)}}")?
+        assert(pulled.contains("\"status\":\"pulled\""))
+        assert(std.sys.Fs.read_text(std.path.join(clone_dir, "a.txt"))? == "v2\n")
+
+        // Detached HEAD fails.
+        let sha: str = read_head_sha(clone_dir) ?? ""
+        let _ = run_git_write(clone_dir, "", [], ["checkout", "--detach", sha], "detach")?
+        assert((try pull("{\"cwd\":${json_esc(clone_dir)}}")).is_err())
+    }
+}
+
+test "add_worktree and remove_worktree respect repo boundaries" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-wt")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "repo")
+        let wt_root: str = std.path.join(tmp.path(), "worktrees")
+        make_repo_with_commit(repo, "readme.txt", "base\n", "base")?
+
+        // Reject option-like refs and untracked subdirs.
+        assert((try add_worktree("{\"cwd\":${json_esc(repo)},\"refName\":\"--bad\",\"path\":null}", wt_root)).is_err())
+        let untracked_sub: str = std.path.join(repo, "untracked")
+        std.sys.Fs.make_dir_all(untracked_sub)?
+        assert((try add_worktree("{\"cwd\":${json_esc(untracked_sub)},\"refName\":\"main\",\"newRefName\":\"sub-br\",\"path\":null}", wt_root)).is_err())
+
+        // Create managed worktree.
+        let res: str = add_worktree("{\"cwd\":${json_esc(repo)},\"refName\":\"main\",\"newRefName\":\"wt/one\",\"path\":null}", wt_root)?
+        let c: std.json.Cursor = std.json.Cursor.new(res)
+        let wt_path: str = c.field("worktree")?.field("path")?.as_str()?
+        assert(wt_path.starts_with(wt_root))
+        assert(c.field("worktree")?.field("refName")?.as_str()? == "wt/one")
+        assert(std.sys.Fs.read_text(std.path.join(wt_path, "readme.txt"))? == "base\n")
+
+        // Cannot overwrite existing path.
+        assert((try add_worktree("{\"cwd\":${json_esc(repo)},\"refName\":\"main\",\"newRefName\":\"wt/two\",\"path\":${json_esc(wt_path)}}", wt_root)).is_err())
+
+        // Refuse removing main worktree or outside path.
+        assert((try remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(repo)}}")).is_err())
+        let outside: str = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        assert((try remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(outside)}}")).is_err())
+
+        // Unsaved work is only dropped when the screen says so.
+        write_text_file(wt_path, "readme.txt", "dirty\n")?
+        assert((try remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(wt_path)}}")).is_err())
+        assert(std.sys.Fs.exists(wt_path)?)
+        // `force` still never applies to the main folder.
+        assert((try remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(repo)},\"force\":true}")).is_err())
+        let _ = add_worktree("{\"cwd\":${json_esc(repo)},\"refName\":\"main\",\"newRefName\":\"wt/forced\",\"path\":${json_esc(std.path.join(tmp.path(), "forced"))}}", wt_root)?
+        write_text_file(std.path.join(tmp.path(), "forced"), "new.txt", "x\n")?
+        assert(remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(std.path.join(tmp.path(), "forced"))},\"force\":true}")? == "{}")
+        assert(!std.sys.Fs.exists(std.path.join(tmp.path(), "forced"))?)
+
+        // Clean worktree removes cleanly, and repeating is a no-op.
+        write_text_file(wt_path, "readme.txt", "base\n")?
+        assert(remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(wt_path)}}")? == "{}")
+        assert(!std.sys.Fs.exists(wt_path)?)
+        assert(remove_worktree("{\"cwd\":${json_esc(repo)},\"path\":${json_esc(wt_path)}}")? == "{}")
+    }
+}
+
+test "run_action commits with explicit message, filePaths, and preserves index on hook failure" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-commit")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "repo")
+        make_repo_with_commit(repo, "keep.txt", "base\n", "base")?
+
+        // filePaths outside repo rejected.
+        let writer: Writer = Writer.new([])
+        let bad_events: Vec<str> = []
+        let bad_res = try run_action(
+            "{\"actionId\":\"a0\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"commitMessage\":\"nope\",\"filePaths\":[\"../escape.txt\"]}",
+            writer,
+        ) { ev => bad_events.push(ev.clone()) }
+        assert(bad_res.is_err())
+        assert(bad_events.len() > 0u64)
+        assert(bad_events[bad_events.len() - 1u64].contains("\"kind\":\"action_failed\""))
+
+        // Only selected file is committed; staged other file stays staged.
+        write_text_file(repo, "a.txt", "alpha\n")?
+        write_text_file(repo, "b.txt", "beta\n")?
+        let _ = run_git_write(repo, "", [], ["add", "b.txt"], "stage b")?
+        let events: Vec<str> = []
+        let res: str = run_action(
+            "{\"actionId\":\"a1\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"commitMessage\":\"Add alpha\\n\\nDetails\",\"filePaths\":[\"a.txt\"]}",
+            writer,
+        ) { ev => events.push(ev.clone()) }?
+        assert(res.contains("\"status\":\"created\""))
+        assert(head_subject(repo)? == "Add alpha")
+        assert(commit_files(repo)? == "a.txt")
+        let staged_b: str = run_git_write(repo, "", [], ["diff", "--cached", "--name-only"], "check b")?
+        assert(staged_b.trim() == "b.txt")
+        assert(events[0].contains("\"kind\":\"action_started\""))
+        assert(events[events.len() - 1u64].contains("\"kind\":\"action_finished\""))
+
+        // Pre-commit hook stays ON, emits hook_output, fails, and preserves exact staged index.
+        let hook_path: str = std.path.join(repo, ".git/hooks/pre-commit")
+        write_exec_script(hook_path, "#!/bin/sh\necho 'hook blocked commit' >&2\nexit 1\n")?
+        write_text_file(repo, "c.txt", "gamma\n")?
+        let hook_events: Vec<str> = []
+        let hook_res = try run_action(
+            "{\"actionId\":\"a2\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"commitMessage\":\"Should fail\"}",
+            writer,
+        ) { ev => hook_events.push(ev.clone()) }
+        assert(hook_res.is_err())
+        let saw_hook: bool = false
+        let saw_failed: bool = false
+        for i in 0u64..hook_events.len() {
+            if hook_events[i].contains("\"kind\":\"hook_output\"") && hook_events[i].contains("hook blocked commit") {
+                saw_hook = true
+            }
+            if hook_events[i].contains("\"kind\":\"action_failed\"") {
+                saw_failed = true
+            }
+        }
+        assert(saw_hook)
+        assert(saw_failed)
+        // Only b.txt should remain staged; c.txt stays untouched in working tree.
+        let staged_after: str = run_git_write(repo, "", [], ["diff", "--cached", "--name-only"], "check staged after")?
+        assert(staged_after.trim() == "b.txt")
+        assert(std.sys.Fs.read_text(std.path.join(repo, "c.txt"))? == "gamma\n")
+    }
+}
+
+test "run_action uses claude stand-in writer, falls back on failure, and creates featureBranch" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-ai")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "repo")
+        make_repo_with_commit(repo, "init.txt", "init\n", "init")?
+
+        let good_claude: str = std.path.join(tmp.path(), "claude-ok.sh")
+        write_exec_script(
+            good_claude,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"structured_output\":{\"subject\":\"Add greeting\",\"body\":\"- hello\",\"branch\":\"add greeting\"}}\\n'\n",
+        )?
+        write_text_file(repo, "hello.txt", "hi\n")?
+        let ev1: Vec<str> = []
+        let r1: str = run_action(
+            "{\"actionId\":\"ai1\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"featureBranch\":true}",
+            Writer.new([good_claude]),
+        ) { ev => ev1.push(ev.clone()) }?
+        assert(r1.contains("\"name\":\"feature/add-greeting\""))
+        assert(r1.contains("\"subject\":\"Add greeting\""))
+        assert(read_current_branch(repo)? == .Some("feature/add-greeting"))
+        assert(head_subject(repo)? == "Add greeting")
+
+        // Failing writer still commits with plain fallback message from changed files.
+        let bad_claude: str = std.path.join(tmp.path(), "claude-fail.sh")
+        write_exec_script(bad_claude, "#!/bin/sh\nexit 1\n")?
+        write_text_file(repo, "notes.md", "hello\n")?
+        let ev2: Vec<str> = []
+        let r2: str = run_action(
+            "{\"actionId\":\"ai2\",\"cwd\":${json_esc(repo)},\"action\":\"commit\"}",
+            Writer.new([bad_claude]),
+        ) { ev => ev2.push(ev.clone()) }?
+        assert(r2.contains("\"status\":\"created\""))
+        assert(head_subject(repo)? == "Update notes.md")
+
+        // expectedBranch mismatch fails without changing anything.
+        let ev3: Vec<str> = []
+        let r3 = try run_action(
+            "{\"actionId\":\"ai3\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"expectedBranch\":\"main\"}",
+            Writer.new([]),
+        ) { ev => ev3.push(ev.clone()) }
+        assert(r3.is_err())
+        assert(ev3[ev3.len() - 1u64].contains("no longer checked out"))
+    }
+}
+
+test "run_action commit_push_pr, resolve_pull_request and prepare_pull_request_thread use gh stand-in" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-pr")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let (repo, _bare) = setup_bare_remote(tmp.path(), "origin-pr")?
+        let wt_root: str = std.path.join(tmp.path(), "worktrees")
+        write_text_file(repo, "base.txt", "base\n")?
+        commit_all(repo, "base")?
+        push_initial(repo)?
+        let _ = run_git_write(repo, "", [], ["fetch", "origin"], "fetch")?
+        let _ = run_git_write(repo, "", [], ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], "set symref")?
+
+        let gh_state: str = std.path.join(tmp.path(), "pr-created")
+        let gh_script: str = std.path.join(tmp.path(), "gh-mock.sh")
+        write_exec_script(
+            gh_script,
+            "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then\n  echo '[]'\n  exit 0\nfi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n  touch '${gh_state}'\n  echo 'https://example.invalid/org/repo/pull/42'\n  exit 0\nfi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n  if [ \"$3\" = \"missing\" ]; then echo 'not found' >&2; exit 1; fi\n  echo '{\"number\":42,\"title\":\"Add widget\",\"url\":\"https://example.invalid/org/repo/pull/42\",\"baseRefName\":\"main\",\"headRefName\":\"feature/widget\",\"state\":\"OPEN\",\"isCrossRepository\":false}'\n  exit 0\nfi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"checkout\" ]; then\n  git checkout feature/widget\n  exit $?\nfi\nexit 1\n",
+        )?
+        let claude_script: str = std.path.join(tmp.path(), "claude-pr.sh")
+        write_exec_script(
+            claude_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '[{\"type\":\"result\",\"structured_output\":{\"title\":\"Add widget\",\"body\":\"## Summary\\n- widget\\n\\n## Testing\\n- Not run\"}}]\\n'\n",
+        )?
+
+        // create_pr on base branch fails.
+        let base_ev: Vec<str> = []
+        assert((try run_action_with(
+            "{\"actionId\":\"pr0\",\"cwd\":${json_esc(repo)},\"action\":\"create_pr\"}",
+            Writer.new([claude_script.clone()]),
+            [gh_script.clone()],
+        ) { ev => base_ev.push(ev.clone()) }).is_err())
+
+        let _ = run_git_write(repo, "", [], ["checkout", "-b", "feature/widget"], "branch")?
+        write_text_file(repo, "widget.txt", "cool\n")?
+        let ev: Vec<str> = []
+        let res: str = run_action_with(
+            "{\"actionId\":\"pr1\",\"cwd\":${json_esc(repo)},\"action\":\"commit_push_pr\",\"commitMessage\":\"Add widget\"}",
+            Writer.new([claude_script]),
+            [gh_script.clone()],
+        ) { e => ev.push(e.clone()) }?
+        assert(res.contains("\"status\":\"pushed\""))
+        assert(res.contains("\"url\":\"https://example.invalid/org/repo/pull/42\""))
+        assert(res.contains("\"number\":42"))
+        assert(std.sys.Fs.exists(gh_state)?)
+
+        // resolve_pull_request normalizes #42 and rejects -flag / missing PR.
+        let rp: str = resolve_pull_request_with("{\"cwd\":${json_esc(repo)},\"reference\":\"#42\"}", [gh_script.clone()])?
+        assert(rp.contains("\"number\":42"))
+        assert(rp.contains("\"state\":\"open\""))
+        assert((try resolve_pull_request_with("{\"cwd\":${json_esc(repo)},\"reference\":\"--bad\"}", [gh_script.clone()])).is_err())
+        assert((try resolve_pull_request_with("{\"cwd\":${json_esc(repo)},\"reference\":\"missing\"}", [gh_script.clone()])).is_err())
+
+        // prepare_pull_request_thread in local mode refuses dirty tracked changes.
+        let _ = run_git_write(repo, "", [], ["checkout", "main"], "back main")?
+        write_text_file(repo, "base.txt", "dirty\n")?
+        assert((try prepare_pull_request_thread_with(
+            "{\"cwd\":${json_esc(repo)},\"reference\":\"42\",\"mode\":\"local\"}",
+            wt_root,
+            [gh_script.clone()],
+        )).is_err())
+        write_text_file(repo, "base.txt", "base\n")?
+
+        let local_pr: str = prepare_pull_request_thread_with(
+            "{\"cwd\":${json_esc(repo)},\"reference\":\"42\",\"mode\":\"local\"}",
+            wt_root,
+            [gh_script.clone()],
+        )?
+        assert(local_pr.contains("\"worktreePath\":null"))
+        assert(local_pr.contains("\"branch\":\"feature/widget\""))
+
+        // Switch back to main and test worktree mode create + reuse.
+        let _ = run_git_write(repo, "", [], ["checkout", "main"], "back main 2")?
+        let wt1: str = prepare_pull_request_thread_with(
+            "{\"cwd\":${json_esc(repo)},\"reference\":\"42\",\"mode\":\"worktree\"}",
+            wt_root,
+            [gh_script.clone()],
+        )?
+        let wt1_path: str = std.json.Cursor.new(wt1).field("worktreePath")?.as_str()?
+        assert(wt1_path.starts_with(wt_root))
+        let wt2: str = prepare_pull_request_thread_with(
+            "{\"cwd\":${json_esc(repo)},\"reference\":\"42\",\"mode\":\"worktree\"}",
+            wt_root,
+            [gh_script],
+        )?
+        assert(std.json.Cursor.new(wt2).field("worktreePath")?.as_str()? == wt1_path)
+    }
+}
+
+test "a commit picks exactly the chosen files, from a subfolder too" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-literal")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "repo")
+        make_repo_with_commit(repo, "app/keep.txt", "base\n", "base")?
+        write_text_file(repo, "app/[id].txt", "one\n")?
+        write_text_file(repo, "app/i.txt", "two\n")?
+        let _ = run_action(
+            "{\"actionId\":\"l1\",\"cwd\":${json_esc(std.path.join(repo, "app"))},\"action\":\"commit\",\"commitMessage\":\"One\",\"filePaths\":[\"app/[id].txt\"]}",
+            Writer.new([]),
+        ) { _ev => () }?
+        assert(commit_files(repo)? == "app/[id].txt")
+    }
+}
+
+test "a commit during a merge conflict changes nothing" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-merge")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "repo")
+        make_repo_with_commit(repo, "a.txt", "base\n", "base")?
+        let _ = run_git_write(repo, "", [], ["checkout", "-b", "other"], "branch")?
+        write_text_file(repo, "a.txt", "other\n")?
+        commit_all(repo, "other")?
+        let _ = run_git_write(repo, "", [], ["checkout", "main"], "back")?
+        write_text_file(repo, "a.txt", "main\n")?
+        commit_all(repo, "main")?
+        assert((try run_git_write(repo, "", [], ["merge", "other"], "merge")).is_err())
+        let before: str = run_git_write(repo, "", [], ["ls-files", "-u"], "conflicts")?
+        assert(!before.is_empty())
+        let tried = try run_action("{\"actionId\":\"m1\",\"cwd\":${json_esc(repo)},\"action\":\"commit\",\"commitMessage\":\"No\"}", Writer.new([])) { _ev => () }
+        assert(tried.is_err())
+        assert(run_git_write(repo, "", [], ["ls-files", "-u"], "conflicts")? == before)
+        assert(std.sys.Fs.exists(std.path.join(repo, ".git/MERGE_HEAD"))?)
+        assert(head_subject(repo)? == "main")
+    }
+}
+
+test "a push goes to the branch's own place on the remote" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-act-push")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let (repo, bare) = setup_bare_remote(tmp.path(), "r")?
+        write_text_file(repo, "a.txt", "base\n")?
+        commit_all(repo, "base")?
+        push_initial(repo)?
+        // Started from origin/main and still tracking it: main on the remote must not move.
+        let _ = run_git_write(repo, "", [], ["checkout", "-b", "feature", "--track", "origin/main"], "feature")?
+        write_text_file(repo, "a.txt", "feature\n")?
+        commit_all(repo, "feature")?
+        let push = "{\"actionId\":\"p\",\"cwd\":${json_esc(repo)},\"action\":\"push\"}"
+        assert(run_action(push, Writer.new([])) { _ev => () }?.contains("\"upstreamBranch\":\"origin/feature\""))
+        assert(run_git_write(bare, "", [], ["log", "-1", "--format=%s", "main"], "main")?.trim() == "base")
+        assert(run_git_write(bare, "", [], ["log", "-1", "--format=%s", "feature"], "feature")?.trim() == "feature")
+        // A fork's branch under a longer local name goes back to the name it has there.
+        let _ = run_git_write(repo, "", [], ["checkout", "-b", "ann/feature", "--track", "origin/feature"], "fork branch")?
+        write_text_file(repo, "a.txt", "again\n")?
+        commit_all(repo, "again")?
+        let _ = run_action(push, Writer.new([])) { _ev => () }?
+        assert(run_git_write(bare, "", [], ["log", "-1", "--format=%s", "feature"], "feature")?.trim() == "again")
+        assert((try run_git_write(bare, "", [], ["rev-parse", "--verify", "ann/feature"], "absent")).is_err())
+    }
+}

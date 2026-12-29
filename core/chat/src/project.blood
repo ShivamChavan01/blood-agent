@@ -1,0 +1,208 @@
+/// `projects.mutate`: make, change and remove projects. A project is a folder.
+namespace chat
+
+priv fn project_index(chat: Chat, id: str) -> Option<u64> {
+    for i in 0..chat.projects.len() {
+        if chat.projects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The folder a project is made in, checked: an absolute path to a directory, without a
+/// trailing slash. `create` makes a missing one.
+priv fn folder(path: str, create: bool) -> str needs { std.sys.Fs } fails { Refused } {
+    let root = path.trim()
+    while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    if !root.starts_with("/") { fail refuse("Workspace root must be an absolute path: ${path}") }
+    try {
+        if !std.sys.Fs.exists(root)? {
+            if !create { fail refuse("Workspace root does not exist: ${root}") }
+            std.sys.Fs.make_dir_all(root)?
+        }
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(root)?)?.kind is std.sys.FileKind.Dir) {
+            fail refuse("Workspace root is not a directory: ${root}")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail refuse("Workspace root can't be used: ${root}: ${kind}"),
+        _ => ?
+    }
+    root
+}
+
+priv fn require_free(chat: Chat, root: str, id: str) fails { Refused } {
+    for p in chat.projects {
+        if p.id != id && p.workspace_root == root { fail refuse("Workspace ${root} already belongs to project ${p.id}.") }
+    }
+}
+
+/// Extra folders in one project are not handled here; an empty list asks for nothing.
+priv fn require_one_folder(payload: str) fails { Refused } {
+    for name in ["trackedFolders", "trackFolders", "untrackFolders"] {
+        let list = raw_field(payload, name)
+        if list.len() != 0 && list != "[]" { fail refuse("Projects with extra folders are not supported yet.") }
+    }
+}
+
+/// A member that may be `null`, as text or nothing.
+priv fn nullable(payload: str, name: str) -> Option<str> {
+    let value = field(payload, name)
+    if value.len() == 0 { .None } else { .Some(value) }
+}
+
+/// The result: the project as the screen knows it, with whether it is gone.
+priv fn project_result(project: ProjectShell, deleted: str) -> str {
+    let json = std.json.encode(project)
+    "${json[0..json.len() - 1]},\"deletedAt\":${deleted}}"
+}
+
+fn announce_project(mut chat: Chat, at: u64) {
+    let _ = chat.dirty_projects.insert(chat.projects[at].id.clone())
+    let sequence = next_seq(mut chat)
+    let json = std.json.encode(chat.projects[at])
+    chat.changes.push(Change {
+        thread_id: "",
+        thread: "",
+        shell: "{\"kind\":\"project.updated\",\"sequence\":${sequence},\"project\":${json}}",
+    })
+}
+
+fn mutate_project(mut chat: Chat, payload: str, mut effects: Vec<Effect>, now: i64) -> str needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let kind = field(payload, "type")
+    let id = field(payload, "projectId")
+    if id.len() == 0 { fail refuse("The command has no projectId.") }
+    if kind == "project.create" { return create_project(mut chat, id, payload, now)? }
+    let .Some(at) = project_index(chat, id) else { fail refuse("Project ${id} was not found.") }
+    if kind == "project.update" { return update_project(mut chat, at, payload, now)? }
+    if kind == "project.delete" { return delete_project(mut chat, at, payload, mut effects, now)? }
+    fail refuse("This server does not support the ${kind} command.")
+}
+
+priv fn create_project(mut chat: Chat, id: str, payload: str, now: i64) -> str needs { std.sys.Fs } fails { Refused } {
+    if project_index(chat, id).is_some() { fail refuse("Project ${id} already exists.") }
+    let title = field(payload, "title").trim()
+    if title.len() == 0 { fail refuse("A project needs a title.") }
+    require_one_folder(payload)?
+    let root = folder(field(payload, "workspaceRoot"), raw_field(payload, "createWorkspaceRootIfMissing") == "true")?
+    require_free(chat, root, id)?
+    let at = iso(now)
+    chat.projects.push(ProjectShell {
+        id: id.clone(),
+        title,
+        workspace_root: root,
+        repository_identity: .None,
+        default_model_selection: or_else(raw_field(payload, "defaultModelSelection"), "null"),
+        default_thread_env_mode: .None,
+        favicon_path: .None,
+        scripts: or_else(raw_field(payload, "scripts"), "[]"),
+        pinned_at: .None,
+        archived_at: .None,
+        created_at: at.clone(),
+        updated_at: at,
+    })
+    let last = chat.projects.len() - 1
+    announce_project(mut chat, last)
+    project_result(chat.projects[last], "null")
+}
+
+/// Everything is checked before anything changes.
+priv fn update_project(mut chat: Chat, at: u64, payload: str, now: i64) -> str needs { std.sys.Fs } fails { Refused } {
+    let id = chat.projects[at].id.clone()
+    require_one_folder(payload)?
+    if raw_field(payload, "autoPull") == "true" { fail refuse("Pulling a project automatically is not supported yet.") }
+    let title = field(payload, "title").trim()
+    if raw_field(payload, "title").len() != 0 && title.len() == 0 { fail refuse("A project needs a title.") }
+    let old_root = chat.projects[at].workspace_root.clone()
+    let root = old_root.clone()
+    let wanted = field(payload, "workspaceRoot")
+    if wanted.len() != 0 {
+        root = folder(wanted, false)?
+        require_free(chat, root, id)?
+    }
+    let stamp = iso(now)
+    if title.len() != 0 {
+        chat.projects[at].title = title
+        chat.projects[at].has_custom_title = true
+    }
+    chat.projects[at].workspace_root = root.clone()
+    let selection = raw_field(payload, "defaultModelSelection")
+    if selection.len() != 0 { chat.projects[at].default_model_selection = selection }
+    if raw_field(payload, "defaultThreadEnvMode").len() != 0 {
+        chat.projects[at].default_thread_env_mode = nullable(payload, "defaultThreadEnvMode")
+    }
+    let icon = raw_field(payload, "projectIcon")
+    if icon.len() != 0 { chat.projects[at].project_icon = icon }
+    if raw_field(payload, "faviconPath").len() != 0 { chat.projects[at].favicon_path = nullable(payload, "faviconPath") }
+    let scripts = raw_field(payload, "scripts")
+    if scripts.len() != 0 { chat.projects[at].scripts = scripts }
+    let pinned = raw_field(payload, "pinned")
+    if pinned.len() != 0 { chat.projects[at].pinned_at = if pinned == "true" { .Some(stamp.clone()) } else { .None } }
+    let archived = raw_field(payload, "archived")
+    if archived.len() != 0 { chat.projects[at].archived_at = if archived == "true" { .Some(stamp.clone()) } else { .None } }
+    chat.projects[at].updated_at = stamp
+    announce_project(mut chat, at)
+    if root != old_root { move_worktrees(mut chat, id, old_root, root, now) }
+    project_result(chat.projects[at], "null")
+}
+
+/// Worktrees kept inside a project's folder move with it.
+priv fn move_worktrees(mut chat: Chat, project: str, old_root: str, root: str, now: i64) {
+    let inside: Vec<str> = []
+    let prefix = "${old_root}/"
+    chat.rows.for_each { id, row =>
+        if row.thread.project_id == project {
+            if row.thread.worktree_path is .Some(path) {
+                if path.starts_with(prefix) { inside.push(id.clone()) }
+            }
+        }
+    }
+    for id in inside {
+        let .Some(row) = chat.rows.remove(id) else { continue }
+        if row.thread.worktree_path is .Some(path) {
+            row.thread.worktree_path = .Some("${root}${path[old_root.len()..path.len()]}")
+            put_thread(mut chat, row, "thread.metadata-updated", now)
+        }
+        chat.rows.insert(id.clone(), move row)
+    }
+}
+
+priv fn delete_project(mut chat: Chat, at: u64, payload: str, mut effects: Vec<Effect>, now: i64) -> str needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let id = chat.projects[at].id.clone()
+    let threads: Vec<str> = []
+    chat.rows.for_each { thread, row =>
+        if row.thread.project_id == id { threads.push(thread.clone()) }
+    }
+    if threads.len() != 0 && raw_field(payload, "force") != "true" { fail refuse("Project ${id} is not empty.") }
+    let expected = raw_field(payload, "expectedThreadIds")
+    if expected.len() != 0 && raw_field(payload, "snapshotSequence").len() != 0 {
+        for thread in threads {
+            if !expected.contains(quote(thread)) {
+                fail refuse("The project has new threads since removal was confirmed. Review them and try again.")
+            }
+        }
+    }
+    threads.sort()
+    let cleanup = unused_attachments(mut chat.db, threads.view_of(), chat.attachment_refs.view_of())?
+    for thread in threads {
+        let .Some(row) = chat.rows.remove(thread) else { continue }
+        delete_thread(mut chat, mut row, mut effects, now)
+        forget(mut chat, row, now)
+    }
+    if cleanup.len() != 0 {
+        effects.push(Effect.CleanupAttachments { thread: "", attachment_ids: cleanup })
+    }
+    let result = project_result(chat.projects[at], quote(iso(now)))
+    let kept: Vec<ProjectShell> = []
+    for i in 0..chat.projects.len() {
+        if i != at { kept.push(chat.projects[i].clone()) }
+    }
+    chat.projects = move kept
+    let _ = chat.dirty_projects.remove(id)
+    chat.forgotten_projects.push(id.clone())
+    let sequence = next_seq(mut chat)
+    chat.changes.push(Change {
+        thread_id: "",
+        thread: "",
+        shell: "{\"kind\":\"project.removed\",\"sequence\":${sequence},\"projectId\":${quote(id)}}",
+    })
+    result
+}

@@ -1,0 +1,185 @@
+/// Public result/config types and internal messages between the owner thread and I/O thread.
+namespace term
+
+/// Immediate result returned by `Terms.request` on the owner thread.
+@derive(std.Eq, std.Show)
+pub enum Answer {
+    /// Completed RPC whose JSON value is sent as `Exit.Success`.
+    Now(str),
+    /// Stream opened; values arrive as `shape.Event.Stream { conn, id, values }`.
+    Open,
+    /// Typed RPC error JSON sent as `Exit.Failure` (`Fail`).
+    Failed(str),
+}
+
+/// Optional settings for `Terms.new_with_config`.
+pub struct Config {
+    /// Override shell executable (empty uses `$SHELL`, falling back to `/bin/bash` or `/bin/sh`).
+    pub shell: str = "",
+    /// Maximum history retained per terminal in bytes (default 1 MiB).
+    pub max_history_bytes: u64 = MAX_HISTORY_BYTES,
+    /// Output coalescing window in nanoseconds (default 8 ms).
+    pub coalesce_ns: u64 = 8_000_000u64,
+    /// Maximum raw bytes per coalesced output chunk (default 64 KiB).
+    pub max_chunk_bytes: u64 = 65_536u64,
+    /// Stall duration before stuck subscribers are marked lagging so reading resumes (default 5 s).
+    pub stall_timeout_ns: u64 = 5_000_000_000u64,
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        shell: "",
+        max_history_bytes: MAX_HISTORY_BYTES,
+        coalesce_ns: 8_000_000u64,
+        max_chunk_bytes: 65_536u64,
+        stall_timeout_ns: 5_000_000_000u64,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Status {
+    Starting,
+    Running,
+    Exited,
+    Error,
+}
+
+pub fn Status.as_str(s: Status) -> str {
+    match s {
+        .Starting => "starting",
+        .Running => "running",
+        .Exited => "exited",
+        .Error => "error",
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ExitInfo {
+    pub has_code: bool = false,
+    pub code: i64 = 0i64,
+    pub has_signal: bool = false,
+    pub signal: i64 = 0i64,
+}
+
+pub fn ExitInfo.none() -> ExitInfo {
+    ExitInfo { has_code: false, code: 0i64, has_signal: false, signal: 0i64 }
+}
+
+pub fn ExitInfo.from_pty(st: pty.ExitStatus) -> ExitInfo {
+    match st {
+        .Exited(c) => ExitInfo { has_code: true, code: c.to_i64(), has_signal: false, signal: 0i64 },
+        .Signaled(sig) => ExitInfo { has_code: false, code: 0i64, has_signal: true, signal: sig.to_i64() },
+        .Unknown => ExitInfo.none(),
+    }
+}
+
+/// Fast owner-side shadow entry used to answer lookups and errors without waiting on the I/O thread.
+pub struct SessionMeta {
+    pub key: str,
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub cwd: str,
+    pub worktree_path: Option<str>,
+    pub status: Status,
+    pub pid: Option<u32>,
+    pub cols: u16,
+    pub rows: u16,
+    pub generation: str,
+    pub updated_at: str,
+    pub exit: ExitInfo,
+    pub error: Option<str>,
+    pub has_running: bool = false,
+    pub child_label: str = "",
+}
+
+/// One stream listener attached to a terminal or the metadata feed.
+@derive(Copy)
+pub struct Sub {
+    pub conn: u64,
+    pub id: u64,
+    pub observe: bool,
+    pub has_grid: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub unacked: u64,
+    pub lagging: bool,
+}
+
+/// Commands queued from the owner thread to the single `Poller` I/O thread.
+pub enum Inbox {
+    Open {
+        key: str,
+        thread_id: str,
+        terminal_id: str,
+        cwd: str,
+        worktree_path: Option<str>,
+        cols: u16,
+        rows: u16,
+        env: Vec<(str, str)>,
+        generation: str,
+        updated_at: str,
+    },
+    Attach {
+        key: str,
+        thread_id: str,
+        terminal_id: str,
+        conn: u64,
+        id: u64,
+        observe: bool,
+        has_size: bool,
+        cols: u16,
+        rows: u16,
+        spawn_if_missing: bool,
+        restart_if_not_running: bool,
+        cwd: str,
+        worktree_path: Option<str>,
+        env: Vec<(str, str)>,
+        generation: str,
+        updated_at: str,
+    },
+    Write {
+        key: str,
+        data: Vec<u8>,
+        expected_pid: Option<u32>,
+    },
+    Resize {
+        key: str,
+        conn: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Clear {
+        key: str,
+        generation: str,
+        updated_at: str,
+    },
+    Close {
+        thread_id: str,
+        terminal_id: Option<str>,
+    },
+    SubMetadata {
+        conn: u64,
+        id: u64,
+    },
+    Leave {
+        conn: u64,
+        id: u64,
+    },
+    LeaveAll {
+        conn: u64,
+    },
+    Acked {
+        conn: u64,
+        id: u64,
+    },
+    Shutdown,
+}
+
+/// Composite lookup key for `(threadId, terminalId)` using a NUL separator that cannot appear in IDs.
+pub fn session_key(thread_id: str, terminal_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(thread_id.len() + 1u64 + terminal_id.len())
+    b.push_str(thread_id)
+    b.push_byte(0u8)
+    b.push_str(terminal_id)
+    std.bytes.Bytes.into_str_lossy(move b)
+}

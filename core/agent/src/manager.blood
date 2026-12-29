@@ -1,0 +1,777 @@
+/// The one thread that owns every agent. It takes calls from `Fleet` and messages from the
+/// reader threads in turn, so nothing here needs a lock, and sleeps until the next deadline.
+namespace agent
+
+priv const SCOPE_PREFIX: str = "blood-agent"
+priv const SIGTERM: i32 = 15
+priv const MS: u64 = 1_000_000
+/// How long `close` lets processes save their sessions before killing them.
+priv const CLOSE_WAIT_NS: u64 = 2_000_000_000
+
+priv linear struct Post {
+    config: Config,
+    events: std.sync.Sink<shape.Event>,
+    inbox: std.sync.Channel<Inbox>,
+}
+
+priv linear struct Manager {
+    config: Config,
+    events: std.sync.Sink<shape.Event>,
+    inbox: std.sync.Channel<Inbox>,
+    tx: std.sync.Sink<Inbox>,
+    procs: Vec<Slot>,
+    threads: Vec<std.sys.Thread<()>>,
+    /// Processes whose reader has not said `Closed`.
+    live: Set<u64>,
+    last_id: u64,
+    scopes: bool,
+    /// Sleepers are paged out as well as stopped.
+    pages_out: bool,
+}
+
+priv fn manage(move post: Post) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let Post { config, events, inbox } = move post
+    // Writing to a process that just died must not end this one.
+    std.sys.Process.ignore_sigpipe()
+    let scopes = config.scopes && has_scopes()
+    let pages_out = scopes && (config.page_out_to_disk || fast_swap())
+    let tx = inbox.sink()
+    let m = Manager {
+        config, events, inbox, tx,
+        procs: [], threads: Vec.new_linear(), live: Set.new(), last_id: 0, scopes, pages_out,
+    }
+    m.serve()
+    Manager.shut(move m)
+}
+
+priv fn has_scopes() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("systemd-run")
+    for word in ["--user", "--scope", "--quiet", "--collect", "--", "true"] { std.sys.arg(mut cmd, word) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn Manager.serve(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    loop {
+        let next = m.next_deadline()
+        let received: Option<Inbox> = if next == 0 {
+            try { .Some(m.inbox.recv()?) } catch { std.sync.ChannelClosed => return }
+        } else {
+            let now = std.sys.Clock.now()
+            match m.inbox.recv_timeout(if next > now { next - now } else { 0 }) {
+                .Ok(item) => .Some(item),
+                .Err(_) => .None,
+            }
+        }
+        if received is .Some(item) {
+            if item is .Close { return }
+            m.handle(item.clone())
+        }
+        m.expire()
+        m.limit_sleepers()
+    }
+}
+
+priv fn Manager.handle(mut m: Manager, move item: Inbox) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    match item {
+        .Warm { spec } => {
+            if m.take(spec.thread) is .Some(p) {
+                if p.turn.is_none() {
+                    m.wake(mut p)
+                    m.apply(mut p, spec)
+                    if p.ready { p.idle_at = m.idle_deadline() }
+                }
+                m.procs.push(p.clone())
+            } else {
+                let p = Slot { spec: spec.clone() }
+                m.start(mut p)
+                m.procs.push(p.clone())
+            }
+        },
+        .Say { spec, prompt, attachments } => {
+            if m.take(spec.thread) is .Some(p) {
+                if p.turn.is_some() || !p.asked.is_empty() {
+                    p.queue.push(Queued { spec: spec.clone(), prompt: prompt.clone(), attachments: attachments.clone() })
+                } else {
+                    m.begin(mut p, spec, prompt, attachments)
+                }
+                m.procs.push(p.clone())
+            } else {
+                let p = Slot { spec: spec.clone() }
+                p.turn = .Some(Turn { prompt: prompt.clone(), attachments: attachments.clone(), stopping: false, retried: false })
+                m.start(mut p)
+                m.deliver(mut p)
+                m.procs.push(p.clone())
+            }
+        },
+        .Answer { thread, request, allow, message } => {
+            if m.take(thread) is .Some(p) {
+                m.answer(mut p, request, allow, message)
+                m.procs.push(p.clone())
+            }
+        },
+        .AllowForSession { thread, request } => {
+            if m.take(thread) is .Some(p) {
+                m.allow_for_session(mut p, request)
+                m.procs.push(p.clone())
+            }
+        },
+        .Steer { thread, message, prompt, attachments } => {
+            if m.take(thread) is .Some(p) {
+                m.steer(mut p, message, prompt, attachments)
+                m.procs.push(p.clone())
+            } else {
+                m.steer_done(thread, message, true)
+            }
+        },
+        .Stop { thread } => {
+            if m.take(thread) is .Some(p) {
+                m.stop(mut p)
+                m.procs.push(p.clone())
+            }
+        },
+        .Forget { thread } => {
+            if m.take(thread) is .Some(p) {
+                p.queue.clear()
+                m.abandon_turns(mut p, .Interrupted, "")
+                m.kill(mut p)
+            }
+        },
+        .Close => {},
+        .From { id, msg } => m.from_process(id, msg),
+    }
+}
+
+priv fn Manager.take(mut m: Manager, thread: str) -> Option<Slot> {
+    for i in 0..m.procs.len() {
+        if m.procs[i].spec.thread == thread { return .Some(m.take_at(i)) }
+    }
+    .None
+}
+
+priv fn Manager.emit(m: Manager, thread: str, move event: shape.AgentEvent) {
+    let _ = m.events.send(.Agent { thread: thread.clone(), driver: "claudeAgent", event: move event })
+}
+
+priv fn Manager.idle_deadline(m: Manager) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + m.config.idle_ms * MS
+}
+
+priv fn Manager.react_deadline(m: Manager) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + m.config.react_ms * MS
+}
+
+// Threads.
+
+priv fn Manager.keep(mut m: Manager, move thread: std.sys.Thread<()>) {
+    for old in move std.mem.replace(mut m.threads, Vec.new_linear()) {
+        if old.is_finished() {
+            std.sys.Thread.join(move old)
+        } else {
+            m.threads.push_linear(move old)
+        }
+    }
+    m.threads.push_linear(move thread)
+}
+
+/// `Vec.remove` for an index known to be there.
+priv fn drop_at<T>(mut items: Vec<T>, i: u64) -> bool {
+    try {
+        let _ = items.remove(i)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+priv fn Manager.take_at(mut m: Manager, i: u64) -> Slot {
+    let p = m.procs[i].clone()
+    let _ = drop_at(mut m.procs, i)
+    p
+}
+
+// Starting and ending processes.
+
+/// Starts a process for `p.spec`, continuing its session if it has one.
+priv fn Manager.start(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Threads } {
+    m.last_id += 1
+    p.id = m.last_id
+    p.mark = "${std.sys.Process.pid()}-${p.id}"
+    p.scope = if m.scopes { "$SCOPE_PREFIX-${p.mark}.scope" } else { "" }
+    p.cgroup = ""
+    p.pid = 0
+    p.ready = false
+    p.background = 0
+    p.asleep_since = 0
+    p.idle_at = 0
+    p.react_by = 0
+    p.stop_by = 0
+    p.stopped.clear()
+    p.woke = false
+    p.writing = false
+    p.asked.clear()
+    p.steers.clear()
+    p.cursor = ""
+    p.outbox = [control_line("init", "\"subtype\":\"initialize\"")]
+    if p.session.len() > 0 { p.spec.resume = p.session.clone() }
+    let words = m.command_words(mut p)
+    let launch = Launch { id: p.id, words, cwd: p.spec.cwd.clone(), tx: m.tx.share() }
+    m.live.insert(p.id)
+    match std.sys.Thread.spawn(move launch, { move l => read_process(move l) }) {
+        .Ok(thread) => m.keep(move thread),
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failure
+            let Launch { id, words: _, cwd: _, tx } = move arg
+            tell(tx, id, .Closed { message: "Couldn't start a thread: ${error.kind}" })
+            std.sync.Sink.release(move tx)
+        },
+    }
+}
+
+priv fn Manager.command_words(m: Manager, mut p: Slot) -> Vec<str> {
+    let words: Vec<str> = []
+    if p.scope.len() > 0 {
+        for word in ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--property=Delegate=yes"] {
+            words.push(word.clone())
+        }
+        words.push("--unit=${p.scope}")
+        words.push("--")
+    }
+    words.push("env")
+    words.push("$MARK=${p.mark}")
+    for pair in m.config.env { words.push(pair.clone()) }
+    for word in m.config.command { words.push(word.clone()) }
+    for word in ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                 "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode"] {
+        words.push(word.clone())
+    }
+    words.push(permission_mode(p.spec.mode))
+    p.bypass = p.spec.mode == FULL_ACCESS
+    if p.bypass { words.push("--allow-dangerously-skip-permissions") }
+    if p.spec.model.len() > 0 {
+        words.push("--model")
+        words.push(p.spec.model.clone())
+    }
+    if p.spec.effort.len() > 0 {
+        words.push("--effort")
+        words.push(p.spec.effort.clone())
+    }
+    if !m.config.readable.is_empty() {
+        let rules: Vec<str> = []
+        for folder in m.config.readable { rules.push("Read(/$folder/**)") }
+        words.push("--allowedTools")
+        words.push(std.text.join(rules, ","))
+    }
+    let (session, resume_at) = split_resume(p.spec.resume)
+    if session.len() > 0 {
+        words.push("--resume")
+        words.push(if session.starts_with(COPY) { session[COPY.len()..session.len()].clone() } else { session.clone() })
+        if resume_at.len() > 0 {
+            words.push("--resume-session-at")
+            words.push(resume_at)
+        }
+        if session.starts_with(COPY) { words.push("--fork-session") }
+    }
+    words
+}
+
+/// In front of a session that is to be left alone, and gone on from in a copy.
+priv const COPY: str = "fork:"
+
+/// Splits `session@cursor` from `chat` into the session id and optional `--resume-session-at` uuid.
+priv fn split_resume(resume: str) -> (str, str) {
+    if (try std.text.find(resume, "@")).ok() is .Some(at) {
+        return (resume[0..at].clone(), resume[at + 1..resume.len()].clone())
+    }
+    (resume.clone(), "")
+}
+
+priv fn steer_uuid(pid: u32, slot_id: u64, seq: u64, now: u64, message: str) -> str {
+    let digest = std.crypto.sha256("steer:$pid:$slot_id:$seq:$now:$message")
+    let hex = std.enc.hex_32(digest)
+    let p1: view str = hex[0..8]
+    let p2: view str = hex[8..12]
+    let p3: view str = hex[13..16]
+    let p4: view str = hex[17..20]
+    let p5: view str = hex[20..32]
+    "$p1-$p2-4$p3-8$p4-$p5"
+}
+
+priv fn Manager.steer_done(m: Manager, thread: str, message: str, failed: bool) {
+    m.emit(thread, .ToolDone { item: "steer:$message", output: "", failed })
+}
+
+priv fn Manager.fail_steers(m: Manager, mut p: Slot) {
+    for steer in p.steers {
+        m.steer_done(p.spec.thread, steer.message, true)
+    }
+    p.steers.clear()
+}
+
+/// Kills the process and everything it started. A process still starting is killed when its
+/// reader reports it.
+priv fn Manager.kill(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs } {
+    if m.live.contains(p.id) { kill_agent(p.pid, p.mark, p.cgroup) }
+    p.pid = 0
+    p.id = 0
+}
+
+priv fn Manager.restart(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Threads } {
+    m.kill(mut p)
+    m.start(mut p)
+}
+
+/// Ends the running turn and every waiting one, for a process that won't serve them.
+priv fn Manager.abandon_turns(m: Manager, mut p: Slot, outcome: shape.Outcome, error: str) {
+    m.fail_steers(mut p)
+    let count = p.queue.len() + if p.turn.is_some() { 1 } else { 0 }
+    for _ in 0..count {
+        m.emit(p.spec.thread, .Finished { outcome, error: error.clone(), input_tokens: 0, output_tokens: 0 })
+    }
+    p.turn = .None
+    p.queue.clear()
+}
+
+// Sleep and wake.
+
+priv fn Manager.wake(m: Manager, mut p: Slot) needs { std.sys.Process } {
+    if p.asleep_since == 0 { return }
+    thaw(p.stopped)
+    p.stopped.clear()
+    p.asleep_since = 0
+    p.woke = true
+}
+
+priv fn Manager.try_sleep(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    p.idle_at = 0
+    if !is_idle(p) { return }
+    let stopped = freeze(p.pid, p.mark, p.cgroup)
+    if stopped.is_empty() {
+        p.idle_at = m.idle_deadline()
+        return
+    }
+    p.stopped = stopped
+    p.asleep_since = std.sys.Clock.now()
+    if m.pages_out && p.cgroup.len() > 0 {
+        // Paging out takes a while, and a wake must not wait for it.
+        let sleeper = Sleeper { cgroup: p.cgroup.clone(), pid: p.pid }
+        match std.sys.Thread.spawn(move sleeper, { move s => page_out(move s) }) {
+            .Ok(thread) => m.keep(move thread),
+            .Err(_) => {},
+        }
+    }
+}
+
+priv struct Sleeper { cgroup: str, pid: u32 }
+
+priv fn page_out(move s: Sleeper) needs { std.sys.Fs } {
+    reclaim(s.cgroup, s.pid)
+}
+
+priv fn Manager.limit_sleepers(mut m: Manager) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let asleep: u64 = 0
+        let oldest: u64 = 0
+        for i in 0..m.procs.len() {
+            if m.procs[i].asleep_since == 0 { continue }
+            if asleep == 0 || m.procs[i].asleep_since < m.procs[oldest].asleep_since { oldest = i }
+            asleep += 1
+        }
+        if asleep <= m.config.max_asleep { return }
+        let p = m.take_at(oldest)
+        m.kill(mut p)
+    }
+}
+
+priv fn Manager.next_deadline(m: Manager) -> u64 {
+    let next: u64 = 0
+    for p in m.procs {
+        let close_at = if p.asleep_since > 0 { p.asleep_since + m.config.asleep_ms * MS } else { 0 }
+        for at in [p.idle_at, p.react_by, p.stop_by, close_at] {
+            if at > 0 && (next == 0 || at < next) { next = at }
+        }
+    }
+    next
+}
+
+priv fn Manager.expire(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < m.procs.len() {
+        let p = m.procs[i].clone()
+        let keep = true
+        if p.asleep_since > 0 && now >= p.asleep_since + m.config.asleep_ms * MS {
+            m.kill(mut p)
+            keep = false
+        } else if p.stop_by > 0 && now >= p.stop_by {
+            m.abandon_current(mut p, .Interrupted, "")
+            m.kill(mut p)
+            keep = false
+            if !p.queue.is_empty() {
+                m.start(mut p)
+                m.next_turn(mut p)
+                keep = true
+            }
+        } else if p.react_by > 0 && now >= p.react_by {
+            keep = m.no_reaction(mut p, "Claude Code didn't answer")
+        } else if p.idle_at > 0 && now >= p.idle_at {
+            m.try_sleep(mut p)
+        }
+        if keep {
+            m.procs[i] = p.clone()
+            i += 1
+        } else {
+            let _ = drop_at(mut m.procs, i)
+        }
+    }
+}
+
+/// A woken process stayed silent or died: once, a fresh one gets the same message. False when
+/// the thread is given up.
+priv fn Manager.no_reaction(mut m: Manager, mut p: Slot, why: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.turn is .Some(turn) {
+        if !turn.retried {
+            let again = turn
+            again.retried = true
+            p.turn = .Some(again.clone())
+            m.fail_steers(mut p)
+            m.restart(mut p)
+            p.woke = true
+            m.deliver(mut p)
+            return true
+        }
+    }
+    m.abandon_turns(mut p, .Failed, why)
+    m.kill(mut p)
+    false
+}
+
+// Turns.
+
+priv fn Manager.begin(mut m: Manager, mut p: Slot, spec: Spec, prompt: str, attachments: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    p.turn = .Some(Turn { prompt: prompt.clone(), attachments: attachments.clone(), stopping: false, retried: false })
+    p.idle_at = 0
+    m.wake(mut p)
+    m.apply(mut p, spec)
+    m.deliver(mut p)
+}
+
+/// Makes the running process what `spec` asks for, in place where Claude Code can do that.
+priv fn Manager.apply(mut m: Manager, mut p: Slot, spec: Spec) needs { std.sys.Process, std.sys.Fs, std.sys.Threads } {
+    let (want_session, want_at) = split_resume(spec.resume)
+    let (have_session, have_at) = split_resume(p.spec.resume)
+    let session = if p.session.len() > 0 { p.session.clone() } else { have_session.clone() }
+    let has_cut = want_session.len() > 0 && want_at.len() > 0
+    // A fresh rewind cursor restarts even on the same session, unless this unstarted process
+    // was already launched with that exact session and cursor.
+    let same_pending_cut = p.session.len() == 0 && has_cut && want_session == have_session && want_at == have_at
+    let other_session = (has_cut && !same_pending_cut) || (want_session.len() > 0 && want_session != session)
+    let new_model = spec.model != p.spec.model
+    let new_effort = spec.effort != p.spec.effort
+    let new_mode = permission_mode(spec.mode) != permission_mode(p.spec.mode)
+    let restart = other_session || spec.cwd != p.spec.cwd || (new_model && spec.model.len() == 0)
+        || (new_effort && spec.effort.len() == 0)
+        || (new_mode && spec.mode == FULL_ACCESS && !p.bypass)
+    p.spec.mode = spec.mode.clone()
+    p.spec.model = spec.model.clone()
+    p.spec.effort = spec.effort.clone()
+    if restart {
+        p.spec.cwd = spec.cwd.clone()
+        if other_session {
+            p.session = ""
+            p.cursor = ""
+            p.spec.resume = spec.resume.clone()
+        }
+        m.restart(mut p)
+        return
+    }
+    if new_model {
+        p.controls += 1
+        m.write(mut p, model_line("c${p.controls}", spec.model))
+    }
+    if new_effort {
+        p.controls += 1
+        m.write(mut p, effort_line("c${p.controls}", spec.effort))
+    }
+    if new_mode {
+        p.controls += 1
+        m.write(mut p, mode_line("c${p.controls}", permission_mode(spec.mode)))
+    }
+}
+
+priv fn Manager.deliver(mut m: Manager, mut p: Slot) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.turn is .Some(turn) {
+        if p.woke { p.react_by = m.react_deadline() }
+        m.write(mut p, user_line(turn.prompt, turn.attachments, m.config.attachments_dir))
+    }
+}
+
+priv fn Manager.write(mut m: Manager, mut p: Slot, move line: str) needs { std.sys.Fs, std.sys.Threads } {
+    p.outbox.push(move line)
+    m.pump(mut p)
+}
+
+/// Hands the next line to a writer thread.
+priv fn Manager.pump(mut m: Manager, mut p: Slot) needs { std.sys.Fs, std.sys.Threads } {
+    if p.writing || p.pid == 0 || p.outbox.is_empty() { return }
+    let letter = Letter { id: p.id, pid: p.pid, line: p.outbox[0].clone(), tx: m.tx.share() }
+    let _ = drop_at(mut p.outbox, 0)
+    p.writing = true
+    match std.sys.Thread.spawn(move letter, { move l => write_line(move l) }) {
+        .Ok(thread) => m.keep(move thread),
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failure
+            write_line(move arg)
+        },
+    }
+}
+
+priv fn Manager.answer(mut m: Manager, mut p: Slot, request: str, allow: bool, message: str) needs { std.sys.Fs, std.sys.Threads } {
+    if asked_at(p, request) is .Some(i) {
+        let q = p.asked[i].clone()
+        let _ = drop_at(mut p.asked, i)
+        let input = q.input.clone()
+        // The one question whose answer is more than yes or no: `message` is the answers object.
+        if allow && q.name == "AskUserQuestion" && message.starts_with("{") {
+            let trimmed = input.trim()
+            if trimmed == "{}" {
+                input = "{\"answers\":$message}"
+            } else if trimmed.ends_with("}") {
+                input = "${trimmed[0..trimmed.len() - 1]},\"answers\":$message}"
+            }
+        }
+        m.write(mut p, answer_line(q.request, q.item, allow, input, message, ""))
+    }
+}
+
+priv fn Manager.allow_for_session(mut m: Manager, mut p: Slot, request: str) needs { std.sys.Fs, std.sys.Threads } {
+    if asked_at(p, request) is .Some(i) {
+        if p.asked[i].name == "AskUserQuestion" { return }
+        let q = p.asked[i].clone()
+        let _ = drop_at(mut p.asked, i)
+        let perms = safe_session_permissions(q.name, q.suggestions)
+        m.write(mut p, answer_line(q.request, q.item, true, q.input, "", perms))
+    }
+}
+
+priv fn Manager.steer(mut m: Manager, mut p: Slot, message: str, prompt: str, attachments: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(turn) = p.turn else {
+        m.steer_done(p.spec.thread, message, true)
+        return
+    }
+    if turn.stopping || p.id == 0 {
+        m.steer_done(p.spec.thread, message, true)
+        return
+    }
+    p.steer_seq += 1
+    let uuid = steer_uuid(std.sys.Process.pid(), p.id, p.steer_seq, std.sys.Clock.now(), message)
+    p.steers.push(Steer { uuid: uuid.clone(), message: message.clone() })
+    m.write(mut p, steer_line(uuid, prompt, attachments, m.config.attachments_dir))
+}
+
+priv fn Manager.stop(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.turn is .Some(turn) {
+        if p.pid == 0 {
+            // Nothing has been sent yet: keep only `initialize`.
+            while p.outbox.len() > 1 { let _ = drop_at(mut p.outbox, 1) }
+            m.end_turn(mut p, .Interrupted, "", 0, 0)
+            return
+        }
+        let stopping = turn
+        stopping.stopping = true
+        p.turn = .Some(stopping.clone())
+        p.asked.clear()
+        p.react_by = 0
+        p.stop_by = m.react_deadline()
+        p.controls += 1
+        m.write(mut p, control_line("c${p.controls}", "\"subtype\":\"interrupt\""))
+    }
+}
+
+/// Reports the running turn over without touching the queue.
+priv fn Manager.abandon_current(m: Manager, mut p: Slot, outcome: shape.Outcome, error: str) {
+    m.fail_steers(mut p)
+    if p.turn.is_some() {
+        m.emit(p.spec.thread, .Finished { outcome, error: error.clone(), input_tokens: 0, output_tokens: 0 })
+    }
+    p.turn = .None
+}
+
+priv fn Manager.end_turn(mut m: Manager, mut p: Slot, outcome: shape.Outcome, error: str, input_tokens: u64, output_tokens: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.turn.is_none() { return }
+    m.fail_steers(mut p)
+    m.emit(p.spec.thread, .Finished { outcome, error: error.clone(), input_tokens, output_tokens })
+    p.turn = .None
+    p.asked.clear()
+    p.stop_by = 0
+    p.react_by = 0
+    m.next_turn(mut p)
+}
+
+priv fn Manager.next_turn(mut m: Manager, mut p: Slot) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if p.queue.is_empty() {
+        if p.ready { p.idle_at = m.idle_deadline() }
+        return
+    }
+    let next = p.queue[0].clone()
+    let _ = drop_at(mut p.queue, 0)
+    m.begin(mut p, next.spec, next.prompt, next.attachments)
+}
+
+// What the process says.
+
+priv fn Manager.from_process(mut m: Manager, id: u64, move msg: Msg) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let at: Option<u64> = .None
+    for i in 0..m.procs.len() {
+        if m.procs[i].id == id { at = .Some(i) }
+    }
+    if msg is .Closed { .. } { let _ = m.live.remove(id) }
+    let .Some(i) = at else {
+        // A process we gave up on before it had started.
+        if msg is .Spawned { pid } { kill_agent(pid, "${std.sys.Process.pid()}-$id", "") }
+        return
+    }
+    let p = m.take_at(i)
+    let keep = true
+    // Only output a message causes counts as reacting to it: a fresh process answers
+    // `initialize` even when it will never serve the message.
+    if msg is .Session { .. } || msg is .Cursor { .. } || msg is .SteerState { .. } || msg is .Report { .. } || msg is .Ask { .. } || msg is .Result { .. } || msg is .Alive {
+        p.woke = false
+        p.react_by = 0
+    }
+    match msg {
+        .Spawned { pid } => {
+            p.pid = pid
+            m.pump(mut p)
+        },
+        .Wrote => {
+            p.writing = false
+            m.pump(mut p)
+        },
+        .Ready => {
+            p.ready = true
+            p.cgroup = scope_cgroup(p.pid, p.scope)
+            if p.turn.is_none() { p.idle_at = m.idle_deadline() }
+        },
+        .Session { id: session } => {
+            // It says so at the start of every turn.
+            if p.session != session {
+                p.session = session.clone()
+                p.cursor = ""
+                m.emit(p.spec.thread, .Started { session: session.clone() })
+            }
+        },
+        .Cursor { uuid } => {
+            if uuid.len() > 0 && p.cursor != uuid {
+                p.cursor = uuid.clone()
+                if p.session.len() > 0 && p.turn.is_some() {
+                    m.emit(p.spec.thread, .Started { session: "${p.session}@${p.cursor}" })
+                }
+            }
+        },
+        .SteerState { uuid, accepted } => {
+            if steer_at(p, uuid) is .Some(i) {
+                let steer = p.steers[i].clone()
+                let _ = drop_at(mut p.steers, i)
+                m.steer_done(p.spec.thread, steer.message, !accepted)
+            }
+        },
+        .Report { event } => {
+            // Claude Code starts a turn by itself when a background task ends.
+            if p.turn.is_none() {
+                p.turn = .Some(Turn { prompt: "", stopping: false, retried: true })
+                p.idle_at = 0
+            }
+            m.emit(p.spec.thread, event.clone())
+        },
+        .Ask { request, item, name, input, suggestions } => m.ask(mut p, Question { request, item, name, input, suggestions }),
+        .CancelAsk { request } => {
+            if asked_at(p, request) is .Some(at) { let _ = drop_at(mut p.asked, at) }
+        },
+        .Result { failed, error, input_tokens, output_tokens } => {
+            let stopping = if p.turn is .Some(turn) { turn.stopping } else { false }
+            let outcome: shape.Outcome = if stopping { .Interrupted } else if failed { .Failed } else { .Completed }
+            let text = if outcome is .Failed { error.clone() } else { "" }
+            if text.contains("No conversation found with session ID") || text.contains("No message found with message.uuid") { text = shape.LOST.clone() }
+            m.end_turn(mut p, outcome, text, input_tokens, output_tokens)
+        },
+        .Background { count } => {
+            p.background = count
+            if count == 0 && p.turn.is_none() && p.ready { p.idle_at = m.idle_deadline() }
+        },
+        .Alive | .Control => {},
+        .Closed { message } => {
+            // Whatever it started may have outlived it.
+            kill_agent(0, p.mark, p.cgroup)
+            p.pid = 0
+            if p.react_by > 0 {
+                keep = m.no_reaction(mut p, "Claude Code exited: $message")
+            } else {
+                m.abandon_turns(mut p, .Failed, "Claude Code exited: $message")
+                m.emit(p.spec.thread, .Exited { message: message.clone() })
+                keep = false
+            }
+        },
+    }
+    if keep { m.procs.push(p.clone()) }
+}
+
+priv fn Manager.ask(mut m: Manager, mut p: Slot, move q: Question) needs { std.sys.Fs, std.sys.Threads } {
+    if p.spec.mode == FULL_ACCESS {
+        let allow = q.name != "AskUserQuestion"
+        let message = if allow { "" } else { "Nobody can be asked in full access mode. Choose yourself and carry on." }
+        m.write(mut p, answer_line(q.request, q.item, allow, q.input, message, ""))
+        return
+    }
+    if p.turn.is_none() { p.turn = .Some(Turn { prompt: "", stopping: false, retried: true }) }
+    p.idle_at = 0
+    m.emit(p.spec.thread, .Asked {
+        request: q.request.clone(), item: q.item.clone(), name: q.name.clone(), input: q.input.clone(),
+    })
+    p.asked.push(move q)
+}
+
+// Closing.
+
+priv fn Manager.shut(move m: Manager) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let marks: Vec<str> = []
+    let cgroups: Vec<str> = []
+    for i in 0..m.procs.len() {
+        let p = m.procs[i].clone()
+        m.abandon_turns(mut p, .Interrupted, "")
+        thaw(p.stopped)
+        // Asked politely first, so the session is saved.
+        let _ = signal(p.pid, SIGTERM)
+        marks.push(p.mark.clone())
+        cgroups.push(p.cgroup.clone())
+    }
+    let deadline = std.sys.Clock.now() + CLOSE_WAIT_NS
+    while m.live.len() > 0 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        match m.inbox.recv_timeout(deadline - now) {
+            .Ok(item) => {
+                if item is .From { id, msg } {
+                    if msg is .Closed { .. } { let _ = m.live.remove(id) }
+                    // One that was still starting.
+                    if msg is .Spawned { pid } { let _ = signal(pid, SIGTERM) }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    for i in 0..m.procs.len() {
+        let pid = if m.live.contains(m.procs[i].id) { m.procs[i].pid } else { 0 }
+        kill_agent(pid, marks[i], cgroups[i])
+    }
+    let Manager { config: _, events, inbox, tx, procs: _, threads, live: _, last_id: _, scopes: _, pages_out: _ } = move m
+    for thread in move threads { std.sys.Thread.join(move thread) }
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
+    std.sync.Sink.release(move events)
+}

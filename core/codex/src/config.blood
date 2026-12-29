@@ -1,0 +1,74 @@
+/// What a `Fleet` is told once, what a caller wants of a thread, and how T3 Code's modes reach Codex.
+namespace codex
+
+pub struct Config {
+    /// The program and any words before `app-server`.
+    pub command: Vec<str>,
+    /// Extra `KEY=VALUE` variables for Codex, on top of this process's.
+    pub env: Vec<str>,
+    /// How long `codex app-server` stays up with nothing running.
+    pub idle_ms: u64,
+    /// How long Codex has to answer a request before it is taken for hung.
+    pub react_ms: u64,
+    /// How long a stopped turn has to end.
+    pub stop_ms: u64,
+    /// Directory where chat attachments are stored, empty to skip reading attachment files.
+    pub attachments_dir: str = "",
+}
+
+pub fn Config.new() -> Config {
+    Config { command: ["codex"], env: [], idle_ms: 300_000, react_ms: 60_000, stop_ms: 10_000 }
+}
+
+/// What a caller wants a thread's conversation to be.
+pub struct Spec {
+    pub thread: str,
+    /// The folder Codex works in.
+    pub cwd: str,
+    /// Empty for Codex's own default.
+    pub model: str,
+    /// T3 Code's `runtimeMode`, or `plan`.
+    pub mode: str,
+    /// Codex's `reasoningEffort`, empty for the default.
+    pub effort: str,
+    /// The Codex thread to continue, empty for a new conversation.
+    pub resume: str,
+}
+
+priv const FULL_ACCESS: str = "full-access"
+
+/// Who is asked before what, in Codex's words. `approval` and `sandbox_policy` are JSON.
+priv struct Policy {
+    approval: str,
+    reviewer: str,
+    sandbox: str,
+    sandbox_policy: str,
+}
+
+/// As `CodexAdapter.ts` maps `runtimeMode`. `plan` and a mode we don't know get the ones that ask
+/// the most.
+priv fn policy_of(mode: str) -> Policy {
+    if mode == "auto-accept-edits" || mode == "auto" {
+        Policy {
+            approval: "\"on-request\"",
+            reviewer: if mode == "auto" { "auto_review" } else { "user" },
+            sandbox: "workspace-write",
+            sandbox_policy: r#"{"type":"workspaceWrite"}"#,
+        }
+    } else if mode == FULL_ACCESS {
+        // `never` would also refuse app and browser questions before we could see them.
+        Policy {
+            approval: r#"{"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}}"#,
+            reviewer: "user",
+            sandbox: "danger-full-access",
+            sandbox_policy: r#"{"type":"dangerFullAccess"}"#,
+        }
+    } else {
+        Policy {
+            approval: "\"untrusted\"",
+            reviewer: "user",
+            sandbox: "read-only",
+            sandbox_policy: r#"{"type":"readOnly"}"#,
+        }
+    }
+}

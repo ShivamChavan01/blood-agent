@@ -1,0 +1,283 @@
+/// Messages that wait behind a turn, and messages sent into one.
+namespace chat
+
+/// Put a run into the queue at `at`.
+fn queue_at(mut chat: Chat, mut row: Row, move queued: Queued, at: u64, now: i64) {
+    // A run for another provider gets its conversation when it starts, so the running turn keeps
+    // its own.
+    let fits = if row.provider is .Some(known) { known.provider_instance_id == queued.run.provider_instance_id } else { true }
+    if fits { ensure_provider(mut chat, mut row, mut queued, now) }
+    queued.run.queue_position = .Some((at + 4) * 1_000_000)
+    announce(mut chat, queued, now)
+    let rest: Vec<Queued> = []
+    for i in 0..row.queue.len() {
+        if i == at { rest.push(queued.clone()) }
+        rest.push(row.queue[i].clone())
+    }
+    if at >= row.queue.len() { rest.push(queued.clone()) }
+    row.queue = move rest
+    renumber(mut chat, mut row, now)
+    touch(mut chat, mut row, now)
+}
+
+/// Put a run behind the one that is busy.
+fn enqueue(mut chat: Chat, mut row: Row, move queued: Queued, now: i64) {
+    let end = row.queue.len()
+    queue_at(mut chat, mut row, move queued, end, now)
+}
+
+/// Give the queued runs positions that match their order.
+priv fn renumber(mut chat: Chat, mut row: Row, now: i64) {
+    for i in 0..row.queue.len() {
+        let position = (i + 4) * 1_000_000
+        if row.queue[i].run.queue_position == .Some(position) { continue }
+        row.queue[i].run.queue_position = .Some(position)
+        put_run(mut chat, row.queue[i].run, "run.updated", now)
+    }
+}
+
+fn hold_queue(mut chat: Chat, mut row: Row, now: i64) {
+    for i in 0..row.queue.len() {
+        if row.queue[i].run.queue_held == .Some(true) { continue }
+        row.queue[i].run.queue_held = .Some(true)
+        put_run(mut chat, row.queue[i].run, "run.updated", now)
+        touch(mut chat, mut row, now)
+    }
+}
+
+fn release_queue(mut chat: Chat, mut row: Row, now: i64) {
+    for i in 0..row.queue.len() {
+        if row.queue[i].run.queue_held != .Some(true) { continue }
+        row.queue[i].run.queue_held = .None
+        put_run(mut chat, row.queue[i].run, "run.updated", now)
+        touch(mut chat, mut row, now)
+    }
+}
+
+fn queued_at(row: Row, run: str) -> Option<u64> {
+    for i in 0..row.queue.len() {
+        if row.queue[i].run.id == run { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_queued(mut row: Row, at: u64) -> Queued {
+    let taken = row.queue[at].clone()
+    let rest: Vec<Queued> = []
+    for i in 0..row.queue.len() {
+        if i != at { rest.push(row.queue[i].clone()) }
+    }
+    row.queue = move rest
+    taken
+}
+
+/// Put the queued run at `from` just before the one at `to`, or at the end.
+fn move_queued(mut chat: Chat, mut row: Row, from: u64, to: u64, now: i64) {
+    let moved = take_queued(mut row, from)
+    let target = if to > from { to - 1 } else { to }
+    let rest: Vec<Queued> = []
+    for i in 0..row.queue.len() {
+        if i == target { rest.push(moved.clone()) }
+        rest.push(row.queue[i].clone())
+    }
+    if target >= row.queue.len() { rest.push(moved.clone()) }
+    row.queue = move rest
+    renumber(mut chat, mut row, now)
+    touch(mut chat, mut row, now)
+}
+
+/// Change what a queued run will send.
+fn edit_queued(mut chat: Chat, mut row: Row, at: u64, text: str, attachments: str, selection: str, now: i64) {
+    let stamp = iso(now)
+    row.queue[at].message.text = text.clone()
+    if attachments.len() != 0 && attachments != "null" { row.queue[at].message.attachments = attachments.clone() }
+    row.queue[at].message.updated_at = stamp
+    put_message(mut chat, row.queue[at].message, now)
+    if selection.len() != 0 && selection != "null" {
+        let driver = driver_of(selection)
+        row.queue[at].run.model_selection = selection.clone()
+        row.queue[at].run.provider_instance_id = driver.clone()
+        row.queue[at].attempt.provider_instance_id = driver
+        put_attempt(mut chat, row.thread.id, row.queue[at].attempt, "run-attempt.updated", now)
+    }
+    put_run(mut chat, row.queue[at].run, "run.updated", now)
+    touch(mut chat, mut row, now)
+}
+
+/// Send `message` into the running turn. The agent says later whether Claude took it.
+priv fn steer_live(mut chat: Chat, mut row: Row, mut live: Live, move message: Message, now: i64) -> Effect {
+    let at = iso(now)
+    live.items += 1
+    row.items += 1
+    message.run_id = .Some(live.run.id.clone())
+    message.node_id = .Some(live.node.id.clone())
+    message.updated_at = at.clone()
+    put_message(mut chat, message, now)
+    let turn: Option<str> = .None
+    if live.turn is .Some(t) { turn = .Some(t.id.clone()) }
+    let item = Item {
+        id: "turn-item:message:${message.id}",
+        thread_id: row.thread.id.clone(),
+        run_id: .Some(live.run.id.clone()),
+        node_id: .Some(live.node.id.clone()),
+        provider_thread_id: live.run.provider_thread_id.clone(),
+        provider_turn_id: turn,
+        native_item_ref: .None,
+        parent_item_id: .None,
+        ordinal: live.run.ordinal * 1_000_000 + live.items,
+        status: "pending",
+        title: .None,
+        started_at: .Some(at.clone()),
+        completed_at: .None,
+        updated_at: at.clone(),
+        kind: "user_message",
+        created_by: .Some("user"),
+        creation_source: .Some(message.creation_source.clone()),
+        message_id: .Some(message.id.clone()),
+        input_intent: .Some("steer"),
+        text: .Some(message.text.clone()),
+        attachments: message.attachments.clone(),
+    }
+    put_item(mut chat, item, now)
+    row.user_message_at = .Some(at)
+    let effect = Effect.Steer { thread: row.thread.id.clone(), message: message.id.clone(), prompt: message.text.clone(), attachments: message.attachments.clone() }
+    live.steers.push(Steer { message: move message, item })
+    touch(mut chat, mut row, now)
+    effect
+}
+
+/// Whether the running turn can take a message now, or only once it is under way.
+priv fn starting(live: Live) -> bool {
+    live.run.status != "running"
+}
+
+/// Send a new message into the running turn, or queue it where it cannot go in.
+fn steer(mut chat: Chat, mut row: Row, move message: Message, mut effects: Vec<Effect>, now: i64) {
+    let driver = driver_of(row.thread.model_selection)
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return }
+    let same = live.run.provider_instance_id == driver
+    // A command would reach Claude as plain words inside a running turn.
+    let command = message.text.starts_with("/")
+    if live.stop_requested || !same {
+        row.live = .Some(move live)
+        let queued = run_for(mut chat, mut row, move message, now)
+        enqueue(mut chat, mut row, move queued, now)
+    } else if command || starting(live) {
+        let running = live.run.id.clone()
+        row.live = .Some(move live)
+        let queued = run_for(mut chat, mut row, move message, now)
+        if !command { queued.run.steer_when_ready_run_id = .Some(running) }
+        queue_at(mut chat, mut row, move queued, 0, now)
+    } else {
+        effects.push(steer_live(mut chat, mut row, mut live, move message, now))
+        row.live = .Some(move live)
+    }
+}
+
+/// Move a queued run's message into the running turn.
+priv fn promote(mut chat: Chat, mut row: Row, mut live: Live, at: u64, now: i64) -> Effect {
+    let queued = take_queued(mut row, at)
+    let stamp = iso(now)
+    let Queued { run, attempt, node, message } = move queued
+    run.status = "cancelled"
+    run.queue_position = .None
+    run.queue_held = .None
+    run.steer_when_ready_run_id = .None
+    run.completed_at = .Some(stamp.clone())
+    attempt.status = "cancelled"
+    attempt.completed_at = .Some(stamp.clone())
+    node.status = "cancelled"
+    node.completed_at = .Some(stamp)
+    put_run(mut chat, run, "run.updated", now)
+    put_attempt(mut chat, row.thread.id, attempt, "run-attempt.updated", now)
+    put_node(mut chat, node, now)
+    renumber(mut chat, mut row, now)
+    steer_live(mut chat, mut row, mut live, move message, now)
+}
+
+/// Send the queued run at `at` into the running turn now, or as soon as it is under way.
+fn promote_queued(mut chat: Chat, mut row: Row, at: u64, mut effects: Vec<Effect>, now: i64) {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return }
+    if starting(live) {
+        row.queue[at].run.steer_when_ready_run_id = .Some(live.run.id.clone())
+        put_run(mut chat, row.queue[at].run, "run.updated", now)
+        touch(mut chat, mut row, now)
+    } else {
+        effects.push(promote(mut chat, mut row, mut live, at, now))
+    }
+    row.live = .Some(move live)
+}
+
+/// The turn is under way: send in what was waiting for that.
+fn steer_ready(mut chat: Chat, mut row: Row, mut live: Live, now: i64) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..row.queue.len() {
+            if found.is_none() && row.queue[i].run.steer_when_ready_run_id == .Some(live.run.id.clone()) { found = .Some(i) }
+        }
+        let .Some(at) = found else { break }
+        effects.push(promote(mut chat, mut row, mut live, at, now))
+    }
+    effects
+}
+
+/// The turn ended before these could be sent into it: they stay ordinary queued messages.
+fn clear_steer_marks(mut chat: Chat, mut row: Row, run: str, now: i64) {
+    for i in 0..row.queue.len() {
+        if row.queue[i].run.steer_when_ready_run_id != .Some(run.clone()) { continue }
+        row.queue[i].run.steer_when_ready_run_id = .None
+        put_run(mut chat, row.queue[i].run, "run.updated", now)
+    }
+}
+
+fn take_steer(mut live: Live, at: u64) -> Steer {
+    let taken = live.steers[at].clone()
+    let rest: Vec<Steer> = []
+    for i in 0..live.steers.len() {
+        if i != at { rest.push(live.steers[i].clone()) }
+    }
+    live.steers = move rest
+    taken
+}
+
+fn confirm_steer(mut chat: Chat, move steer: Steer, now: i64) {
+    let at = iso(now)
+    let Steer { item, .. } = move steer
+    item.status = "completed"
+    item.completed_at = .Some(at.clone())
+    item.updated_at = at
+    put_item(mut chat, item, now)
+}
+
+/// A steered message Claude never saw runs as its own turn, ahead of the queue.
+fn requeue_steer(mut chat: Chat, mut row: Row, move steer: Steer, held: bool, now: i64) {
+    let at = iso(now)
+    let Steer { message, item } = move steer
+    item.status = "cancelled"
+    item.completed_at = .Some(at.clone())
+    item.updated_at = at
+    put_item(mut chat, item, now)
+    let queued = run_for(mut chat, mut row, move message, now)
+    if held { queued.run.queue_held = .Some(true) }
+    queue_at(mut chat, mut row, move queued, 0, now)
+}
+
+/// What became of the steered message `id`.
+fn steer_outcome(mut chat: Chat, mut row: Row, id: str, dropped: bool, now: i64) {
+    let .Some(live) = std.mem.replace(mut row.live, .None) else { return }
+    let found: Option<u64> = .None
+    for i in 0..live.steers.len() {
+        if live.steers[i].message.id == id { found = .Some(i) }
+    }
+    if found is .Some(at) {
+        let steer = take_steer(mut live, at)
+        let held = live.stop_requested
+        if dropped {
+            requeue_steer(mut chat, mut row, move steer, held, now)
+        } else {
+            confirm_steer(mut chat, move steer, now)
+        }
+    }
+    row.live = .Some(move live)
+}

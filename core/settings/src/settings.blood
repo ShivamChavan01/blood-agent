@@ -1,0 +1,624 @@
+/// Server settings persistence, deep-merge patching, validation, and secret redaction.
+namespace settings
+
+pub const SECRET_REDACTED: str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+
+@derive(Eq, Show, Copy)
+pub enum ErrorKind {
+    BadInput,
+    Validation,
+    IoFailed,
+    Keybindings,
+}
+
+@derive(Show)
+pub struct SettingsError {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+pub fn make_err(kind: ErrorKind, message: str) -> SettingsError {
+    SettingsError { kind, message: message.clone() }
+}
+
+pub struct Settings {
+    pub data_dir: str,
+    pub settings_path: str,
+    pub keybindings_path: str,
+    priv defaults: JVal,
+    priv current: JVal,
+    priv default_keybindings: Vec<KeybindingRule>,
+    priv custom_keybindings: Vec<KeybindingRule>,
+    priv damaged_backup_path: Option<str>,
+    priv keybindings_backup_path: Option<str>,
+}
+
+/// Opens `settings.json` and `keybindings.json` in `data_dir`.
+/// `defaults_json` may be either the full `config.json` (containing `"settings"` and optional
+/// `"keybindings"`) or a standalone settings JSON object.
+/// Damaged files on disk are renamed aside (`*.corrupt-<timestamp>`) and defaults are loaded.
+pub fn Settings.open(data_dir: str, defaults_json: str) -> Settings needs { std.sys.Fs, std.sys.Clock } fails { SettingsError } {
+    let dir: str = data_dir.trim()
+    if dir.is_empty() {
+        fail make_err(.BadInput, "data_dir must be non-empty")
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        e => fail make_err(.IoFailed, "Failed to create data directory '$dir': ${std.text.show(e.kind)}"),
+    }
+
+    let parsed_defaults: JVal = jval_parse(defaults_json)?
+    let (defaults_obj, default_kb) = extract_defaults(parsed_defaults)?
+    let settings_path: str = std.path.join(dir.clone(), "settings.json")
+    let keybindings_path: str = std.path.join(dir.clone(), "keybindings.json")
+
+    let (current, damaged_backup_path) = load_settings_file(settings_path.clone(), defaults_obj.clone())?
+    let (custom_keybindings, keybindings_backup_path) = load_keybindings_file(keybindings_path.clone())?
+
+    Settings {
+        data_dir: dir,
+        settings_path,
+        keybindings_path,
+        defaults: defaults_obj,
+        current,
+        default_keybindings: default_kb,
+        custom_keybindings,
+        damaged_backup_path,
+        keybindings_backup_path,
+    }
+}
+
+/// Returns the full redacted settings object JSON, matching `server.getSettings`.
+pub fn Settings.json(s: Settings) -> str {
+    jval_encode(redact_settings(s.current))
+}
+
+/// Returns the backup path if `settings.json` was damaged on open and moved aside.
+pub fn Settings.damaged_backup(s: Settings) -> Option<str> {
+    s.damaged_backup_path.clone()
+}
+
+/// Returns the backup path if `keybindings.json` was damaged on open and moved aside.
+pub fn Settings.keybindings_backup(s: Settings) -> Option<str> {
+    s.keybindings_backup_path.clone()
+}
+
+/// Implements `server.updateSettings`: applies `payload.patch` and `payload.providerInstanceMutation`, keeps secrets the screen only has a
+/// placeholder for, checks known fields, saves, and returns all settings without their secrets.
+pub fn Settings.update(mut s: Settings, payload_json: str) -> str needs { std.sys.Fs } fails { SettingsError } {
+    let payload: JVal = jval_parse(payload_json)?
+    let .Obj(top_entries) = payload else {
+        fail make_err(.BadInput, "Server settings update failed at ${s.settings_path}: payload must be a JSON object")
+    }
+    let patch: JVal = match jval_obj_get(top_entries, "patch") {
+        .Some(p) => {
+            if !(p is .Obj(_)) {
+                fail make_err(.BadInput, "Server settings update failed at ${s.settings_path}: 'patch' must be a JSON object")
+            }
+            p
+        },
+        .None => fail make_err(.BadInput, "Server settings update failed at ${s.settings_path}: missing required object field 'patch'"),
+    }
+
+    let changed: JVal = apply_patch(s.current, patch)
+    if jval_obj_get(top_entries, "providerInstanceMutation") is .Some(.Obj(mutation)) {
+        changed = change_provider(changed, s.defaults, mutation, s.settings_path)?
+    }
+    let restored: JVal = restore_secrets(s.current, changed)
+    match validate_settings(restored.clone(), s.settings_path.clone()) {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+
+    let encoded: str = jval_encode(restored.clone())
+    atomic_write_file(s.settings_path.clone(), std.bytes.of_str("$encoded\n").view_of())?
+    s.current = restored
+    s.json()
+}
+
+priv fn extract_defaults(parsed: JVal) -> (JVal, Vec<KeybindingRule>) fails { SettingsError } {
+    let .Obj(entries) = parsed else {
+        fail make_err(.BadInput, "defaults_json must be a JSON object")
+    }
+    match jval_obj_get(entries.clone(), "config") {
+        .Some(.Obj(cfg_entries)) => {
+            let def_s: JVal = match jval_obj_get(cfg_entries.clone(), "settings") {
+                .Some(st) if st is .Obj(_) => st,
+                _ => .Obj([]),
+            }
+            let def_kb: Vec<KeybindingRule> = match jval_obj_get(cfg_entries, "keybindings") {
+                .Some(.Arr(items)) => parse_default_resolved_keybindings(items),
+                _ => [],
+            }
+            return (def_s, def_kb)
+        },
+        _ => (),
+    }
+    match jval_obj_get(entries.clone(), "settings") {
+        .Some(st) if st is .Obj(_) => {
+            let def_kb: Vec<KeybindingRule> = match jval_obj_get(entries, "keybindings") {
+                .Some(.Arr(items)) => parse_default_resolved_keybindings(items),
+                _ => [],
+            }
+            return (st, def_kb)
+        },
+        _ => (),
+    }
+    (jval_clone(parsed), [])
+}
+
+priv fn load_settings_file(path: str, defaults: JVal) -> (JVal, Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { SettingsError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        e => fail make_err(.IoFailed, "Server settings read failed at $path: ${std.text.show(e.kind)}"),
+    }
+    if !exists {
+        return (jval_clone(defaults), .None)
+    }
+    let raw_res: Result<str, str> = try {
+        Result.Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(std.text.show(kind)),
+        std.Malformed { .. } => Result.Err("invalid UTF-8"),
+    }
+    let raw: str = match raw_res {
+        .Ok(text) => text,
+        .Err(_) => {
+            let bak: str = backup_damaged_file(path)?
+            return (jval_clone(defaults), .Some(bak))
+        },
+    }
+    let parsed_res: Result<JVal, SettingsError> = try {
+        Result.Ok(jval_parse(raw)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let parsed: JVal = match parsed_res {
+        .Ok(v) if v is .Obj(_) => v,
+        _ => {
+            let bak: str = backup_damaged_file(path)?
+            return (jval_clone(defaults), .Some(bak))
+        },
+    }
+    let merged: JVal = jval_deep_merge(jval_clone(defaults), parsed)
+    match validate_settings(merged.clone(), path.clone()) {
+        .Ok(_) => (merged, .None),
+        .Err(_) => {
+            let bak: str = backup_damaged_file(path)?
+            (jval_clone(defaults), .Some(bak))
+        },
+    }
+}
+
+priv fn backup_damaged_file(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { SettingsError } {
+    let ts: u64 = std.sys.Clock.now()
+    for n in 0u64..100u64 {
+        let candidate: str = if n == 0u64 { "$path.corrupt-$ts" } else { "$path.corrupt-$ts-$n" }
+        let exists: bool = try { std.sys.Fs.exists(candidate.clone())? } catch { _ => false }
+        if exists { continue }
+        let renamed: bool = try {
+            std.sys.Fs.rename(path.clone(), candidate.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if renamed { return candidate }
+    }
+    fail make_err(.IoFailed, "Failed to move damaged file aside: $path")
+}
+
+/// Atomically writes `bytes` to `target_path`, preserving existing mode (or `0o600` for new files).
+pub fn atomic_write_file(target_path: str, bytes: [u8]) needs { std.sys.Fs } fails { SettingsError } {
+    let mode: u32 = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(target_path.clone())?
+        let m: u32 = (st.mode & 0o777u16).to_u32()
+        if m == 0u32 { 0o600u32 } else { m }
+    } catch {
+        _ => 0o600u32,
+    }
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(target_path.clone(), mode)?
+    } catch {
+        e => fail make_err(.IoFailed, "Server settings write failed at $target_path: ${std.text.show(e.kind)}"),
+    }
+    let w_res: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, bytes)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match w_res {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail make_err(.IoFailed, "Server settings write failed at $target_path: ${std.text.show(e.kind)}")
+        },
+        .Ok(_) => (),
+    }
+    let (tmp_path, fd) = std.sys.AtomicFile.into_parts(move af)
+    let _ = try { std.sys.set_file_mode(fd, mode)? } catch { _ => () }
+    let s_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match s_res {
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_os(tmp_path)? } catch { _ => () }
+            fail make_err(.IoFailed, "Server settings write failed at $target_path: ${std.text.show(e.kind)}")
+        },
+        .Ok(_) => (),
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(target_path.clone())
+    let r_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_path.clone(), target_os)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match r_res {
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_os(tmp_path)? } catch { _ => () }
+            fail make_err(.IoFailed, "Server settings write failed at $target_path: ${std.text.show(e.kind)}")
+        },
+        .Ok(_) => (),
+    }
+    let par_opt: Option<str> = try { Option.Some(std.path.parent(target_path)?) } catch { NotFound {} => .None }
+    match par_opt {
+        .Some(p) => {
+            let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p))? } catch { _ => () }
+        },
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn validate_settings(val: JVal, settings_path: str) -> Result<(), SettingsError> {
+    let .Obj(entries) = val else {
+        return .Err(make_err(.Validation, "Server settings update failed at $settings_path: settings must be a JSON object"))
+    }
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key
+        let v: JVal = entries[i].val
+        let err_opt: Option<str> = check_field(k, v)
+        match err_opt {
+            .Some(msg) => return .Err(make_err(.Validation, "Server settings update failed at $settings_path: $msg")),
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_field(key: str, v: JVal) -> Option<str> {
+    match key {
+        "responseStreamingMode" => check_enum(key, v, ["turn", "paragraph"]),
+        "defaultRuntimeMode" => check_enum(key, v, ["approval-required", "auto-accept-edits", "auto", "full-access"]),
+        "idleCompaction" => check_enum(key, v, ["onReturn", "beforeCacheExpires", "off"]),
+        "branchNamingMode" => check_enum(key, v, ["static", "semantic", "custom"]),
+        "telemetryTier" => check_enum(key, v, ["off", "minimal", "full"]),
+        "backgroundActivityProfile" => check_enum(key, v, ["balanced", "performance", "battery-saver"]),
+        "speechModelUnloadTimeout" => check_enum(key, v, ["never", "immediately", "min_2", "min_5", "min_10", "min_15", "hour_1"]),
+        "speechAcceleration" => match v {
+            .Str(s) if s == "auto" || s == "cpu" || (s.starts_with("gpu:") && s.len() > 4u64 && s.len() <= 500u64) => .None,
+            _ => .Some("invalid value for 'speechAcceleration'"),
+        },
+        "sidebarAutoSettleAfterDays" => match v {
+            .Null => .None,
+            .Num(s) => match jval_parse_f64(s) {
+                .Some(n) if n >= 1.0 && n <= 90.0 => .None,
+                _ => .Some("'sidebarAutoSettleAfterDays' must be null or between 1 and 90"),
+            },
+            _ => .Some("'sidebarAutoSettleAfterDays' must be null or a number between 1 and 90"),
+        },
+        "workflowSkippedRunsKept" => match v {
+            .Num(s) => match jval_parse_i64(s) {
+                .Some(n) if n >= 0i64 && n <= 10_000i64 => .None,
+                _ => .Some("'workflowSkippedRunsKept' must be an integer between 0 and 10000"),
+            },
+            _ => .Some("'workflowSkippedRunsKept' must be an integer between 0 and 10000"),
+        },
+        "usageHistoryRetentionDays" => match v {
+            .Str(s) if s == "unlimited" => .None,
+            .Num(s) => match jval_parse_i64(s) {
+                .Some(n) if n > 0i64 => .None,
+                _ => .Some("'usageHistoryRetentionDays' must be a positive integer or 'unlimited'"),
+            },
+            _ => .Some("'usageHistoryRetentionDays' must be a positive integer or 'unlimited'"),
+        },
+        "automaticGitFetchInterval" | "providerHealthRefreshInterval" => match v {
+            .Num(s) => match jval_parse_f64(s) {
+                .Some(n) if n >= 0.0 => .None,
+                _ => .Some("'$key' must be a non-negative number"),
+            },
+            _ => .Some("'$key' must be a non-negative number"),
+        },
+        "fastWorktreeCheckout" | "deleteOldToolCalls" | "defaultAutoPull" | "keepAwakeWhileAgentsWork"
+        | "continueThreadsAfterServerUpdate" | "enableProviderUpdateChecks" | "autoUpdateProviders"
+        | "requireConnectDeviceApproval" | "enableAgentBrowserAccess" | "enablePreviewTunnel"
+        | "projectSettingsFolded" | "providerDisplayNamesMigrated" | "enableAgentDeviceAccess"
+        | "enableDeviceSupport" | "deviceOnboardingCompleted" | "githubStarPromptDismissed"
+        | "compactIdleThreads" | "snoozeLimitedThreads" | "autoResumeLimitedThreads"
+        | "hideTaggedThreads" | "guestSharingEnabled" | "threadGroupsEnabled" | "workflowsEnabled"
+        | "promptSuggestionsEnabled" | "backgroundCompactionEnabled" | "sidebarAutoSettleKeepPullRequests"
+        | "sidebarAutoSettleOnMerge" | "newWorktreesStartFromOrigin" | "ghqCloneLayout"
+        | "removeAgentCreditsOnMerge" | "reviewGuidesEnabled" => match v {
+            .Bool(_) => .None,
+            _ => .Some("'$key' must be a boolean"),
+        },
+        "worktreesDirectory" | "addProjectBaseDirectory" | "branchNamePrefix" | "threadTitleInstructions"
+        | "branchNameInstructions" | "reviewGuideInstructions" | "defaultTheme" | "defaultThemeSetAt"
+        | "defaultAppearance" | "defaultAppearanceSetAt" | "environmentName" | "speechModelId" => match v {
+            .Str(_) => .None,
+            _ => .Some("'$key' must be a string"),
+        },
+        "previousWorktreesDirectories" | "speechProjectCustomWords" | "defaultProjectScripts"
+        | "deviceHosts" | "easDeviceHosts" | "simlockDeviceHosts" | "snoozePresets"
+        | "hiddenThreadTags" | "eagerMcpServers" | "dismissedMcpSignIns" | "disabledAgentMcpServers"
+        | "codexMcpToolApprovals" | "disabledSkills" => match v {
+            .Arr(_) => .None,
+            _ => .Some("'$key' must be an array"),
+        },
+        "cloudSpeechCredentials" | "observability" | "providerInstances" | "sourceControlHosts"
+        | "usageLimitSources" | "textGenerators" | "secretProviders" | "mcpServers"
+        | "projectSettingsOverrides" | "storageCleanup" | "agentFeedback" | "backgroundActivity"
+        | "sourceControlWritingStyle" | "defaultSidebarRowLayout" => match v {
+            .Obj(_) => .None,
+            _ => .Some("'$key' must be an object"),
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_enum(key: str, v: JVal, allowed: [str]) -> Option<str> {
+    match v {
+        .Str(s) => {
+            for i in 0u64..allowed.len {
+                if s == allowed[i] { return .None }
+            }
+            .Some("invalid value '$s' for '$key'")
+        },
+        _ => .Some("'$key' must be a string"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret redaction & preservation
+// ---------------------------------------------------------------------------
+
+priv fn redact_settings(val: JVal) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key.clone()
+        let v: JVal = entries[i].val
+        let rv: JVal = match k {
+            "cloudSpeechCredentials" => redact_obj_fields(v, ["openai", "xai", "openrouter", "elevenlabs"]),
+            "observability" => redact_observability(v),
+            "providerInstances" => redact_record_entries(v, ["apiKey", "serverPassword", "token", "accessToken", "secret"]),
+            "sourceControlHosts" => redact_record_entries(v, ["accessToken", "apiToken", "token"]),
+            "usageLimitSources" => redact_record_entries(v, ["managementKey", "apiKey"]),
+            "textGenerators" => redact_record_entries(v, ["apiKey"]),
+            "easDeviceHosts" => redact_record_entries(v, ["token", "apiToken"]),
+            "simlockDeviceHosts" => redact_record_entries(v, ["agentToken", "token"]),
+            "mcpServers" => redact_mcp_servers(v),
+            _ => jval_clone(v),
+        }
+        out.push(JEntry { key: k, val: rv })
+    }
+    .Obj(out)
+}
+
+priv fn redact_obj_fields(val: JVal, secret_keys: [str]) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key.clone()
+        let v: JVal = entries[i].val
+        let is_sec: bool = contains_str(secret_keys, k.clone())
+        let rv: JVal = if is_sec {
+            redact_secret_value(v)
+        } else {
+            jval_clone(v)
+        }
+        out.push(JEntry { key: k, val: rv })
+    }
+    .Obj(out)
+}
+
+priv fn redact_secret_value(v: JVal) -> JVal {
+    match v {
+        .Str(s) => if s.is_empty() { .Str("") } else { .Str(SECRET_REDACTED) },
+        .Obj(entries) => {
+            // Keep `{provider, reference}` secret references unredacted.
+            if jval_obj_has(entries, "provider") && jval_obj_has(entries, "reference") {
+                return jval_clone(v)
+            }
+            let out: Vec<JEntry> = []
+            for i in 0u64..entries.len() {
+                out.push(JEntry { key: entries[i].key.clone(), val: redact_secret_value(entries[i].val) })
+            }
+            .Obj(out)
+        },
+        other => jval_clone(other),
+    }
+}
+
+priv fn redact_record_entries(val: JVal, secret_keys: [str]) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key.clone()
+        let v: JVal = entries[i].val
+        let rv: JVal = match v {
+            .Obj(inner) => {
+                let inner_out: Vec<JEntry> = []
+                for j in 0u64..inner.len() {
+                    let ik: str = inner[j].key.clone()
+                    let iv: JVal = inner[j].val
+                    let r_iv: JVal = if contains_str(secret_keys, ik.clone()) {
+                        redact_secret_value(iv)
+                    } else if ik == "config" {
+                        redact_obj_fields(iv, secret_keys)
+                    } else if ik == "environment" {
+                        redact_env_vars(iv)
+                    } else {
+                        jval_clone(iv)
+                    }
+                    inner_out.push(JEntry { key: ik, val: r_iv })
+                }
+                .Obj(inner_out)
+            },
+            other => jval_clone(other),
+        }
+        out.push(JEntry { key: k, val: rv })
+    }
+    .Obj(out)
+}
+
+priv fn redact_env_vars(val: JVal) -> JVal {
+    let .Arr(items) = val else { return jval_clone(val) }
+    let out: Vec<JVal> = []
+    for i in 0u64..items.len() {
+        let it: JVal = items[i]
+        let r_it: JVal = match it {
+            .Obj(entries) => {
+                let sens: bool = match jval_obj_get(entries.clone(), "sensitive") {
+                    .Some(.Bool(true)) => true,
+                    _ => false,
+                }
+                let val_str_nonempty: bool = match jval_obj_get(entries.clone(), "value") {
+                    .Some(.Str(s)) => !s.is_empty(),
+                    _ => false,
+                }
+                if sens && val_str_nonempty {
+                    let e_out: Vec<JEntry> = []
+                    for j in 0u64..entries.len() {
+                        if entries[j].key == "value" {
+                            e_out.push(JEntry { key: "value", val: .Str("") })
+                        } else if entries[j].key == "valueRedacted" {
+                            continue
+                        } else {
+                            e_out.push(JEntry { key: entries[j].key.clone(), val: jval_clone(entries[j].val) })
+                        }
+                    }
+                    e_out.push(JEntry { key: "valueRedacted", val: .Bool(true) })
+                    .Obj(e_out)
+                } else {
+                    jval_clone(it)
+                }
+            },
+            other => jval_clone(other),
+        }
+        out.push(r_it)
+    }
+    .Arr(out)
+}
+
+priv fn redact_mcp_servers(val: JVal) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let rv: JVal = match entries[i].val {
+            .Obj(srv) => {
+                let s_out: Vec<JEntry> = []
+                for j in 0u64..srv.len() {
+                    let sk: str = srv[j].key.clone()
+                    let sv: JVal = if sk == "transport" { redact_mcp_transport(srv[j].val) } else { jval_clone(srv[j].val) }
+                    s_out.push(JEntry { key: sk, val: sv })
+                }
+                .Obj(s_out)
+            },
+            other => jval_clone(other),
+        }
+        out.push(JEntry { key: entries[i].key.clone(), val: rv })
+    }
+    .Obj(out)
+}
+
+priv fn redact_mcp_transport(val: JVal) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key.clone()
+        let v: JVal = if k == "headers" {
+            redact_env_vars(entries[i].val)
+        } else if k == "oauth" {
+            redact_obj_fields(entries[i].val, ["clientSecret"])
+        } else {
+            jval_clone(entries[i].val)
+        }
+        out.push(JEntry { key: k, val: v })
+    }
+    .Obj(out)
+}
+
+priv fn redact_observability(val: JVal) -> JVal {
+    let .Obj(entries) = val else { return jval_clone(val) }
+    let out: Vec<JEntry> = []
+    for i in 0u64..entries.len() {
+        let k: str = entries[i].key.clone()
+        let v: JVal = match entries[i].val {
+            .Str(s) if (k == "otlpTracesUrl" || k == "otlpMetricsUrl" || k == "otlpLogsUrl") => .Str(redact_url(s)),
+            other => jval_clone(other),
+        }
+        out.push(JEntry { key: k, val: v })
+    }
+    .Obj(out)
+}
+
+priv fn redact_url(url: str) -> str {
+    if url.is_empty() { return "" }
+    let scheme_end: Option<u64> = find_str(url.clone(), "://")
+    let .Some(se) = scheme_end else { return url.clone() }
+    let rest_start: u64 = se + 3u64
+    let path_start: u64 = url.len()
+    for i in rest_start..url.len() {
+        let ch: u8 = url.byte(i)
+        if ch == '/' || ch == '?' || ch == '#' {
+            path_start = i
+            break
+        }
+    }
+    let at_pos: Option<u64> = .None
+    for i in rest_start..path_start {
+        if url.byte(i) == '@' { at_pos = .Some(i) }
+    }
+    let q_pos: Option<u64> = .None
+    for i in path_start..url.len() {
+        if url.byte(i) == '?' { q_pos = .Some(i); break }
+    }
+    let prefix: str = url[0u64..rest_start].clone()
+    let host_part: str = match at_pos {
+        .Some(ap) => "$SECRET_REDACTED@${url[(ap + 1u64)..path_start]}",
+        .None => url[rest_start..path_start].clone(),
+    }
+    let tail: str = match q_pos {
+        .Some(qp) => "${url[path_start..qp]}?$SECRET_REDACTED",
+        .None => url[path_start..url.len()].clone(),
+    }
+    "$prefix$host_part$tail"
+}
+
+priv fn contains_str(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn find_str(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return .None }
+    let limit: u64 = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        if hay[i..(i + needle.len())] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}

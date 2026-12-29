@@ -1,0 +1,218 @@
+/// UTF-8 boundary splitting, bounded 1 MiB terminal history ring, and T3 Code labels.
+namespace term
+
+/// Maximum retained output history per terminal (1 MiB).
+pub const MAX_HISTORY_BYTES: u64 = 1_048_576u64
+
+/// Maximum terminal label length matching T3 Code's `MAX_TERMINAL_LABEL_LENGTH`.
+priv const MAX_LABEL_LEN: u64 = 128u64
+
+/// Returns the number of trailing bytes (0..=3) that form a valid incomplete UTF-8 sequence.
+/// Complete sequences and genuinely invalid bytes return 0 so callers only hold real split chars.
+pub fn utf8_incomplete_tail_len(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 { return 0u64 }
+    let max_back: u64 = if n < 4u64 { n } else { 4u64 }
+    let cont: u64 = 0u64
+    while cont < max_back {
+        let b: u8 = data[n - 1u64 - cont]
+        if (b & 0xC0u8) == 0x80u8 {
+            cont += 1u64
+            continue
+        }
+        let need: u64 = if b >= 0xC2u8 && b <= 0xDFu8 {
+            2u64
+        } else if b >= 0xE0u8 && b <= 0xEFu8 {
+            3u64
+        } else if b >= 0xF0u8 && b <= 0xF4u8 {
+            4u64
+        } else {
+            return 0u64
+        }
+        let trail: u64 = cont + 1u64
+        if trail >= need { return 0u64 }
+        // Reject impossible second bytes (overlongs, surrogates, > U+10FFFF) immediately.
+        if cont >= 1u64 {
+            let b1: u8 = data[n - cont]
+            if b == 0xE0u8 && b1 < 0xA0u8 { return 0u64 }
+            if b == 0xEDu8 && b1 > 0x9Fu8 { return 0u64 }
+            if b == 0xF0u8 && b1 < 0x90u8 { return 0u64 }
+            if b == 0xF4u8 && b1 > 0x8Fu8 { return 0u64 }
+        }
+        return trail
+    }
+    0u64
+}
+
+/// Feeds `chunk` after any leftover `tail` (0..3 bytes), appends complete valid UTF-8 text to
+/// `out`, and keeps any trailing incomplete multi-byte prefix in `tail`.
+/// On `eof`, any leftover bytes are flushed lossily as replacement characters.
+pub fn utf8_push_bytes(mut tail: std.bytes.Bytes, chunk: [u8], mut out: std.bytes.Bytes, eof: bool) {
+    if tail.len() == 0u64 {
+        let hold: u64 = if eof { 0u64 } else { utf8_incomplete_tail_len(chunk) }
+        let take: u64 = chunk.len() - hold
+        if take > 0u64 {
+            let s: str = std.text.from_utf8_lossy(chunk[0u64..take])
+            out.push_str(s)
+        }
+        if hold > 0u64 {
+            tail.push_bytes(chunk[take..chunk.len()])
+        }
+        return
+    }
+    if chunk.len() > 0u64 {
+        tail.push_bytes(chunk)
+    }
+    let all: [u8] = tail.view_of()
+    let hold: u64 = if eof { 0u64 } else { utf8_incomplete_tail_len(all) }
+    let take: u64 = all.len() - hold
+    if take > 0u64 {
+        let s: str = std.text.from_utf8_lossy(all[0u64..take])
+        out.push_str(s)
+    }
+    if hold == 0u64 {
+        tail.clear()
+    } else if take > 0u64 {
+        tail.consume(take)
+    }
+}
+
+/// Bounded UTF-8 chunk queue capped at `max_bytes`. Empty history allocates nothing.
+pub struct History {
+    priv chunks: Vec<str>,
+    priv head: u64,
+    priv bytes: u64,
+    priv max_bytes: u64,
+}
+
+pub fn History.new(max_bytes: u64) -> History {
+    History { chunks: [], head: 0u64, bytes: 0u64, max_bytes }
+}
+
+pub fn History.byte_len(h: History) -> u64 { h.bytes }
+
+pub fn History.clear(mut h: History) {
+    h.chunks = []
+    h.head = 0u64
+    h.bytes = 0u64
+}
+
+/// Advances `at` past any UTF-8 continuation bytes so slicing never splits a code point.
+priv fn ceil_utf8_boundary(s: str, from: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = if from > n { n } else { from }
+    while i < n && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Appends valid UTF-8 `text`, evicting oldest bytes on code-point boundaries to stay <= `max_bytes`.
+pub fn History.push(mut h: History, text: str) {
+    let tlen: u64 = text.len()
+    if tlen == 0u64 || h.max_bytes == 0u64 { return }
+    if tlen >= h.max_bytes {
+        let start: u64 = ceil_utf8_boundary(text, tlen - h.max_bytes)
+        let kept: view str = text[start..tlen]
+        h.chunks = [kept.to_owned()]
+        h.head = 0u64
+        h.bytes = kept.len()
+        return
+    }
+    h.chunks.push(text.clone())
+    h.bytes += tlen
+    while h.bytes > h.max_bytes && h.head < h.chunks.len() {
+        let over: u64 = h.bytes - h.max_bytes
+        let first_len: u64 = h.chunks[h.head].len()
+        if first_len <= over {
+            h.bytes -= first_len
+            h.chunks[h.head] = ""
+            h.head += 1u64
+        } else {
+            let cut: u64 = ceil_utf8_boundary(h.chunks[h.head], over)
+            if cut >= first_len {
+                h.bytes -= first_len
+                h.chunks[h.head] = ""
+                h.head += 1u64
+            } else {
+                let tail: view str = h.chunks[h.head][cut..first_len]
+                h.chunks[h.head] = tail.to_owned()
+                h.bytes -= cut
+            }
+            break
+        }
+    }
+    if h.head == h.chunks.len() {
+        h.chunks = []
+        h.head = 0u64
+    } else if h.head >= 16u64 && h.head * 2u64 >= h.chunks.len() {
+        let kept_list: Vec<str> = Vec.with_capacity(h.chunks.len() - h.head)
+        for i in h.head..h.chunks.len() {
+            kept_list.push(h.chunks[i].clone())
+        }
+        h.chunks = kept_list
+        h.head = 0u64
+    }
+}
+
+/// Joins retained chunks into one UTF-8 string.
+pub fn History.to_str(h: History) -> str {
+    if h.bytes == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(h.bytes)
+    for i in h.head..h.chunks.len() {
+        out.push_str(h.chunks[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Matches T3 Code's `getTerminalLabel(terminalId)` (`term-1` -> `"Terminal 1"`).
+pub fn terminal_label(terminal_id: str) -> str {
+    let prefix_len: u64 = if terminal_id.starts_with("term-") {
+        5u64
+    } else if terminal_id.starts_with("terminal-") {
+        9u64
+    } else {
+        return truncate_label(terminal_id)
+    }
+    let n: u64 = terminal_id.len()
+    let end: u64 = prefix_len
+    while end < n {
+        let b: u8 = terminal_id.byte(end)
+        if b >= '0' && b <= '9' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == prefix_len {
+        return truncate_label(terminal_id)
+    }
+    if end == n || is_uuid_suffix(terminal_id, end) {
+        let digits: view str = terminal_id[prefix_len..end]
+        return truncate_label("Terminal $digits")
+    }
+    truncate_label(terminal_id)
+}
+
+priv fn is_uuid_suffix(s: str, at: u64) -> bool {
+    if s.len() - at != 37u64 || s.byte(at) != '-' { return false }
+    let u: u64 = at + 1u64
+    for i in 0u64..36u64 {
+        let b: u8 = s.byte(u + i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else {
+            let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+/// Truncates `s` to at most `MAX_LABEL_LEN` bytes on a valid UTF-8 code-point boundary.
+pub fn truncate_label(s: str) -> str {
+    if s.len() <= MAX_LABEL_LEN { return s.clone() }
+    let end: u64 = s.floor_char_boundary(MAX_LABEL_LEN)
+    let cut: view str = s[0u64..end]
+    cut.to_owned()
+}

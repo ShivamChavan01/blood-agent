@@ -1,0 +1,628 @@
+/// Tests for `work`: Git state, diffs, files, checkpoints, and filesystem watcher.
+namespace work
+
+priv fn setup_git_repo(dir: str) needs { std.sys.Process } fails { WorkError } {
+    let _ = run_git_write(dir.clone(), "", [], ["init", "-b", "main"], "init repo")?
+    let _ = run_git_write(dir.clone(), "", [], ["config", "user.name", "Test"], "set user.name")?
+    let _ = run_git_write(dir, "", [], ["config", "user.email", "test@example.com"], "set user.email")?
+}
+
+priv fn write_text_file(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full: str = std.path.join(dir, rel)
+    let par_opt: Option<str> = try {
+        Option.Some(std.path.parent(full.clone())?)
+    } catch {
+        NotFound {} => Option.None,
+    }
+    match par_opt {
+        .Some(p) => std.sys.Fs.make_dir_all(p)?,
+        .None => (),
+    }
+    std.sys.Fs.write(full, std.bytes.of_str(content))?
+}
+
+priv fn commit_all(dir: str, msg: str) needs { std.sys.Process } fails { WorkError } {
+    let _ = run_git_write(dir.clone(), "", [], ["add", "-A"], "stage")?
+    let _ = run_git_write(dir, "", [], ["commit", "-m", msg.clone()], "commit")?
+}
+
+test "non-git directory returns sensible shapes" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-nongit")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    write_text_file(dir.clone(), "hello.txt", "world\n")?
+
+    let st: str = status(dir.clone())?
+    assert(st.contains("\"_tag\":\"snapshot\""))
+    assert(st.contains("\"isRepo\":false"))
+    assert(st.contains("\"remote\":null"))
+
+    let rem: str = remote_status(dir.clone())?
+    assert(rem == "{\"_tag\":\"remoteUpdated\",\"remote\":null}")
+
+    let br: str = branch(dir.clone())?
+    assert(br == "{\"refName\":null,\"isRepo\":false}")
+
+    let ref_omit: str = refresh_status(dir.clone(), "{\"omitResult\":true}")?
+    assert(ref_omit == "{\"omitted\":true}")
+
+    let ref_full: str = refresh_status(dir.clone(), "{}")?
+    assert(ref_full.contains("\"isRepo\":false"))
+
+    let refs: str = list_refs(dir.clone(), "{\"cwd\":\"$dir\"}")?
+    assert(refs.contains("\"isRepo\":false"))
+    assert(refs.contains("\"refs\":[]"))
+
+    let dp: str = diff_preview("{\"cwd\":\"$dir\"}")?
+    assert(dp.contains("\"sources\":[]"))
+
+    let rf: str = read_file("{\"cwd\":\"$dir\",\"relativePath\":\"hello.txt\"}")?
+    assert(rf.contains("\"contents\":\"world\\n\""))
+    assert(rf.contains("\"exists\":true"))
+
+    let se: str = search_entries("{\"cwd\":\"$dir\",\"query\":\"hel\",\"limit\":10}")?
+    assert(se.contains("hello.txt"))
+    }
+}
+
+test "one look holds the local, remote and branch state" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-look")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    let outside: std.json.Cursor = std.json.Cursor.new(look(dir)?)
+    assert(!outside.field("local")?.field("isRepo")?.as_bool()?)
+    setup_git_repo(dir)?
+    write_text_file(dir, "a.txt", "1\n")?
+    commit_all(dir, "one")?
+    let seen: std.json.Cursor = std.json.Cursor.new(look(dir)?)
+    assert(seen.field("local")?.field("refName")?.as_str()? == "main")
+    assert(!seen.field("remote")?.field("hasUpstream")?.as_bool()?)
+    assert(seen.field("branch")?.field("refName")?.as_str()? == "main")
+    }
+}
+
+test "empty repo with no commits" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-empty")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+
+    let br: str = branch(dir.clone())?
+    assert(br == "{\"refName\":\"main\",\"isRepo\":true}")
+
+    let st: str = status(dir.clone())?
+    assert(st.contains("\"isRepo\":true"))
+    assert(st.contains("\"refName\":\"main\""))
+    assert(!st.contains("\"headSha\""))
+    assert(st.contains("\"hasWorkingTreeChanges\":false"))
+
+    let rem: str = remote_status(dir.clone())?
+    assert(rem.contains("\"_tag\":\"remoteUpdated\""))
+    assert(rem.contains("\"hasUpstream\":false"))
+
+    let refs: str = list_refs(dir.clone(), "{}")?
+    assert(refs.contains("\"isRepo\":true"))
+    assert(refs.contains("\"totalCount\":0"))
+
+    let dp: str = diff_preview("{\"cwd\":\"$dir\",\"sourceKind\":\"working-tree\"}")?
+    assert(dp.contains("\"kind\":\"working-tree\""))
+    assert(dp.contains("\"files\":[]"))
+
+    let c0: CaptureResult = capture(dir.clone(), "t-empty", 0u64)?
+    assert(c0.commit.len() == 40u64)
+    assert(c0.files == "[]")
+
+    write_text_file(dir.clone(), "first.txt", "one\ntwo\n")?
+    let c1: CaptureResult = capture(dir.clone(), "t-empty", 1u64)?
+    assert(c1.commit != c0.commit)
+    assert(c1.files.contains("\"path\":\"first.txt\""))
+    assert(c1.files.contains("\"additions\":2"))
+
+    let td: str = turn_diff(dir.clone(), "t-empty", 0u64, 1u64)?
+    assert(td.contains("\"threadId\":\"t-empty\""))
+    assert(td.contains("+one"))
+
+    restore(dir.clone(), "t-empty", 0u64)?
+    assert(!std.sys.Fs.exists(std.path.join(dir, "first.txt"))?)
+    }
+}
+
+test "detached HEAD, renames, untracked, spaces, newlines, non-ASCII, binary" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-rich")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+
+    write_text_file(dir.clone(), "old.txt", "alpha\nbeta\ngamma\n")?
+    write_text_file(dir.clone(), "my file.txt", "hello\n")?
+    write_text_file(dir.clone(), "line\nbreak.txt", "nl\n")?
+    write_text_file(dir.clone(), "café.txt", "unicode\n")?
+    std.sys.Fs.write(std.path.join(dir.clone(), "bin.dat"), [0u8, 1u8, 2u8, 255u8])?
+    commit_all(dir.clone(), "initial")?
+
+    let _ = run_git_write(dir.clone(), "", [], ["checkout", "--detach", "HEAD"], "detach")?
+    let br: str = branch(dir.clone())?
+    assert(br == "{\"refName\":null,\"isRepo\":true}")
+
+    let st0: str = status(dir.clone())?
+    assert(st0.contains("\"refName\":null"))
+    assert(st0.contains("\"headSha\""))
+
+    // Rename, modify weird filenames, add untracked, mutate binary.
+    let _ = run_git_write(dir.clone(), "", [], ["mv", "old.txt", "new.txt"], "rename")?
+    write_text_file(dir.clone(), "my file.txt", "hello\nworld\n")?
+    write_text_file(dir.clone(), "line\nbreak.txt", "nl\nline2\n")?
+    write_text_file(dir.clone(), "café.txt", "unicode\nmore\n")?
+    write_text_file(dir.clone(), "untracked note.txt", "a\nb\nc\n")?
+    std.sys.Fs.write(std.path.join(dir.clone(), "bin.dat"), [0u8, 9u8, 8u8, 7u8, 6u8])?
+
+    let st1: str = status(dir.clone())?
+    assert(st1.contains("\"hasWorkingTreeChanges\":true"))
+    assert(st1.contains("new.txt"))
+    assert(st1.contains("my file.txt"))
+    assert(st1.contains("line\\nbreak.txt"))
+    assert(st1.contains("café.txt"))
+    assert(st1.contains("untracked note.txt"))
+
+    let dp: str = diff_preview("{\"cwd\":\"$dir\",\"sourceKind\":\"working-tree\"}")?
+    assert(dp.contains("\"previousPath\":\"old.txt\""))
+    assert(dp.contains("\"path\":\"new.txt\""))
+    assert(dp.contains("\"changeType\":\"rename-pure\""))
+    assert(dp.contains("untracked note.txt"))
+    assert(dp.contains("+a"))
+    assert(dp.contains("bin.dat"))
+
+    // Binary rejected as text, accepted as base64.
+    let bin_err: Result<str, WorkError> = try {
+        Result.Ok(read_file("{\"cwd\":\"$dir\",\"relativePath\":\"bin.dat\"}")?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match bin_err {
+        .Err(e) => assert(e.kind is ErrorKind.BinaryFile),
+        .Ok(_) => assert(false),
+    }
+    let b64: str = read_file("{\"cwd\":\"$dir\",\"relativePath\":\"bin.dat\",\"encoding\":\"base64\"}")?
+    assert(b64.contains("\"contents\":\"AAkIBwY=\""))
+    }
+}
+
+test "refresh_status omitResult and list_refs filtering" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-refs")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), "a.txt", "1\n")?
+    commit_all(dir.clone(), "init")?
+    let _ = run_git_write(dir.clone(), "", [], ["checkout", "-b", "feat/one"], "branch")?
+    write_text_file(dir.clone(), "b.txt", "2\n")?
+    commit_all(dir.clone(), "feat")?
+
+    let r1: str = refresh_status(dir.clone(), "{\"omitResult\":true}")?
+    assert(r1.contains("\"omitted\":true"))
+    assert(r1.contains("\"refsDigest\":\""))
+
+    let r2: str = refresh_status(dir.clone(), "{}")?
+    assert(r2.contains("\"isRepo\":true"))
+    assert(r2.contains("\"refName\":\"feat/one\""))
+    assert(r2.contains("\"refsDigest\":\""))
+
+    let all_refs: str = list_refs(dir.clone(), "{\"limit\":1}")?
+    assert(all_refs.contains("\"totalCount\":2"))
+    assert(all_refs.contains("\"nextCursor\":1"))
+
+    let filtered: str = list_refs(dir.clone(), "{\"query\":\"FEAT\"}")?
+    assert(filtered.contains("\"totalCount\":1"))
+    assert(filtered.contains("feat/one"))
+    }
+}
+
+test "read_file allowMissing, truncation, and symlink escape refusal" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-sec")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let outer: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-outer")?
+    defer { let _ = try { std.r#test.TempDir.close(move outer)? } catch { _ => () } }
+
+    let dir: str = tmp.path()
+    let secret: str = std.path.join(outer.path(), "secret.txt")
+    std.sys.Fs.write(secret.clone(), std.bytes.of_str("top-secret"))?
+
+    let miss: str = read_file("{\"cwd\":\"$dir\",\"relativePath\":\"nope.txt\",\"allowMissing\":true}")?
+    assert(miss.contains("\"exists\":false"))
+    assert(miss.contains("\"contents\":\"\""))
+
+    // `..` escape refused
+    let esc1: Result<str, WorkError> = try {
+        Result.Ok(read_file("{\"cwd\":\"$dir\",\"relativePath\":\"../secret.txt\"}")?)
+    } catch { e => Result.Err(e) }
+    assert(esc1 is .Err)
+
+    // Absolute path outside cwd refused
+    let esc2: Result<str, WorkError> = try {
+        Result.Ok(read_file("{\"cwd\":\"$dir\",\"relativePath\":\"$secret\"}")?)
+    } catch { e => Result.Err(e) }
+    match esc2 {
+        .Err(e) => assert(e.kind is ErrorKind.OutsideRoot),
+        .Ok(_) => assert(false),
+    }
+
+    // Symlink pointing outside cwd refused
+    let link_path: str = std.path.join(dir.clone(), "evil-link")
+    std.sys.Fs.symlink(secret, link_path)?
+    let esc3: Result<str, WorkError> = try {
+        Result.Ok(read_file("{\"cwd\":\"$dir\",\"relativePath\":\"evil-link\"}")?)
+    } catch { e => Result.Err(e) }
+    match esc3 {
+        .Err(e) => assert(e.kind is ErrorKind.OutsideRoot),
+        .Ok(_) => assert(false),
+    }
+
+    // Dangling symlink pointing outside cwd refused even with allowMissing
+    let dlink: str = std.path.join(dir.clone(), "dangling-out")
+    std.sys.Fs.symlink(std.path.join(outer.path(), "missing.txt"), dlink)?
+    let esc4: Result<str, WorkError> = try {
+        Result.Ok(read_file("{\"cwd\":\"$dir\",\"relativePath\":\"dangling-out\",\"allowMissing\":true}")?)
+    } catch { e => Result.Err(e) }
+    match esc4 {
+        .Err(e) => assert(e.kind is ErrorKind.OutsideRoot),
+        .Ok(_) => assert(false),
+    }
+
+    // list_entries refuses escape
+    let list_esc: Result<str, WorkError> = try {
+        Result.Ok(list_entries("{\"cwd\":\"$dir\",\"directoryPath\":\"..\"}")?)
+    } catch { e => Result.Err(e) }
+    assert(list_esc is .Err)
+
+    // Large file is capped and sets truncated=true
+    let big: Vec<u8> = Vec.filled(1_100_000u64, 'x')
+    std.sys.Fs.write(std.path.join(dir.clone(), "big.txt"), big)?
+    let rf_big: str = read_file("{\"cwd\":\"$dir\",\"relativePath\":\"big.txt\"}")?
+    assert(rf_big.contains("\"truncated\":true"))
+    assert(rf_big.contains("\"byteLength\":1100000"))
+    }
+}
+
+test "list_entries and search_entries respect .gitignore" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-ign")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), ".gitignore", "node_modules/\n*.log\n")?
+    write_text_file(dir.clone(), "src/app.ts", "export const x = 1\n")?
+    write_text_file(dir.clone(), "node_modules/pkg/index.js", "ignored\n")?
+    write_text_file(dir.clone(), "debug.log", "ignored\n")?
+    commit_all(dir.clone(), "init")?
+
+    let le: str = list_entries("{\"cwd\":\"$dir\"}")?
+    assert(le.contains("\"path\":\"node_modules\",\"kind\":\"directory\",\"ignored\":true"))
+    assert(le.contains("\"path\":\"debug.log\",\"kind\":\"file\",\"ignored\":true"))
+    assert(!le.contains("\".git\""))
+
+    let se: str = search_entries("{\"cwd\":\"$dir\",\"query\":\"\",\"limit\":50}")?
+    assert(se.contains("src/app.ts"))
+    assert(!se.contains("node_modules"))
+    assert(!se.contains("debug.log"))
+    }
+}
+
+test "capture preserves user index, skips unchanged commits, restores and keeps ignored files" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-ckpt")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), ".gitignore", "secret.ignored\n")?
+    write_text_file(dir.clone(), "keep.txt", "v1\n")?
+    write_text_file(dir.clone(), "secret.ignored", "must survive\n")?
+    commit_all(dir.clone(), "base")?
+
+    // Stage a change in the user's index to prove capture never touches it.
+    write_text_file(dir.clone(), "staged.txt", "user staged\n")?
+    let _ = run_git_write(dir.clone(), "", [], ["add", "staged.txt"], "stage user file")?
+    let user_idx_path: str = std.path.join(dir.clone(), ".git/index")
+    let idx_before: Vec<u8> = std.sys.Fs.read(user_idx_path.clone())?
+
+    let c0: CaptureResult = capture(dir.clone(), "thread-1", 0u64)?
+    assert(c0.commit.len() == 40u64)
+    let idx_after_0: Vec<u8> = std.sys.Fs.read(user_idx_path.clone())?
+    assert(idx_before == idx_after_0)
+
+    // Fast path: nothing changed returns same commit and empty files array.
+    let c1: CaptureResult = capture(dir.clone(), "thread-1", 1u64)?
+    assert(c1.commit == c0.commit)
+    assert(c1.files == "[]")
+
+    // Modify, create new file, modify ignored file.
+    write_text_file(dir.clone(), "keep.txt", "v1\nv2\n")?
+    write_text_file(dir.clone(), "created.txt", "later\n")?
+    write_text_file(dir.clone(), "secret.ignored", "still here\n")?
+    let c2: CaptureResult = capture(dir.clone(), "thread-1", 2u64)?
+    assert(c2.commit != c1.commit)
+    assert(c2.files.contains("\"path\":\"created.txt\""))
+    assert(c2.files.contains("\"path\":\"keep.txt\""))
+    assert(!c2.files.contains("secret.ignored"))
+
+    let idx_after_2: Vec<u8> = std.sys.Fs.read(user_idx_path)?
+    assert(idx_before == idx_after_2)
+
+    let td_same: str = turn_diff(dir.clone(), "thread-1", 1u64, 1u64)?
+    assert(td_same == "{\"threadId\":\"thread-1\",\"fromTurnCount\":1,\"toTurnCount\":1,\"diff\":\"\"}")
+
+    let td: str = turn_diff(dir.clone(), "thread-1", 0u64, 2u64)?
+    assert(td.contains("+v2"))
+    assert(td.contains("+later"))
+
+    // Restore to turn 0 removes created.txt, restores keep.txt, keeps secret.ignored.
+    restore(dir.clone(), "thread-1", 0u64)?
+    assert(std.sys.Fs.read_text(std.path.join(dir.clone(), "keep.txt"))? == "v1\n")
+    assert(!std.sys.Fs.exists(std.path.join(dir.clone(), "created.txt"))?)
+    assert(std.sys.Fs.read_text(std.path.join(dir, "secret.ignored"))? == "still here\n")
+
+    // What was there just before the restore can still be recovered.
+    let undone: str = run_git_write(tmp.path(), "", [], ["show", "refs/blood-core/thread-1/undo:created.txt"], "read undo")?
+    assert(undone == "later\n")
+    }
+}
+
+test "ignored files are marked when the project is a subfolder of the repository" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-sub")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir)?
+    write_text_file(dir, "app/.gitignore", "out.log\n")?
+    write_text_file(dir, "app/out.log", "x\n")?
+    write_text_file(dir, "app/main.txt", "x\n")?
+    let got: str = list_entries("{\"cwd\":\"$dir/app\"}")?
+    assert(got.contains("{\"path\":\"out.log\",\"kind\":\"file\",\"ignored\":true}"))
+    assert(got.contains("{\"path\":\"main.txt\",\"kind\":\"file\"}"))
+    }
+}
+
+linear struct WatchJob {
+    w: Watcher,
+    sink: std.sync.Sink<shape.Event>,
+}
+
+priv fn drop_job(move j: WatchJob) needs { std.sys.Fs } {
+    let WatchJob { w, sink } = move j
+    w.close()
+    std.sync.Sink.release(move sink)
+}
+
+/// Counts `Changed` events that arrive within `ms`.
+priv fn count_changes(ch: std.sync.Channel<shape.Event>, ms: i64) -> u64 needs { std.tasks.Tasks } {
+    let _ = try { std.tasks.sleep(std.time.millis(ms))? } catch { _ => () }
+    let n: u64 = 0u64
+    loop {
+        match ch.try_recv() {
+            .Ok(_) => n += 1u64,
+            _ => return n,
+        }
+    }
+}
+
+test "watcher sees worktree commits, replaced folders and constant writes, not our snapshots" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-watch2")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    let main_dir: str = "$dir/main"
+    let tree_dir: str = "$dir/tree"
+    std.sys.Fs.make_dir_all(main_dir)?
+    setup_git_repo(main_dir)?
+    write_text_file(main_dir, "src/a.txt", "1\n")?
+    commit_all(main_dir, "init")?
+    let _ = run_git_write(main_dir, "", [], ["worktree", "add", tree_dir.clone()], "add worktree")?
+    write_text_file(tree_dir, "src/a.txt", "2\n")?
+
+    let ch: std.sync.Channel<shape.Event> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.release(move ch)
+    let w: Watcher = Watcher.open(tree_dir)?
+    let stopper: StopHandle = w.stop_handle()
+    let jobs: std.sync.Channel<WatchJob> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
+    match jobs.try_send(WatchJob { w: move w, sink: ch.sink() }) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => drop_job(move item),
+        .Err(.Closed { item }) => drop_job(move item),
+    }
+    let counts: Vec<u64> = []
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let got: Result<WatchJob, std.sync.ChannelClosed> = try { Result.Ok(jobs.recv()?) } catch { e => Result.Err(e) }
+                match got {
+                    .Ok(job) => {
+                        let WatchJob { w: mine, sink } = move job
+                        mine.run(move sink)
+                    },
+                    .Err(_) => (),
+                }
+            }
+            let _ = try { capture(tree_dir, "t", 0u64)? } catch { _ => CaptureResult { commit: "", files: "" } }
+            counts.push(count_changes(ch, 400i64))
+            let _ = try { commit_all(tree_dir, "in worktree")? } catch { _ => () }
+            counts.push(count_changes(ch, 400i64))
+            let _ = try {
+                std.sys.Fs.rename("$tree_dir/src", "$tree_dir/old")?
+                std.sys.Fs.make_dir_all("$tree_dir/src")?
+            } catch { _ => () }
+            counts.push(count_changes(ch, 400i64))
+            let _ = try { write_text_file(tree_dir, "src/new.txt", "x\n")? } catch { _ => () }
+            counts.push(count_changes(ch, 400i64))
+            for i in 0u64..30u64 {
+                let _ = try { write_text_file(tree_dir, "src/new.txt", "$i\n")? } catch { _ => () }
+                let _ = try { std.tasks.sleep(std.time.millis(50))? } catch { _ => () }
+            }
+            counts.push(count_changes(ch, 0i64))
+            stopper.stop()
+            t.join_ok()
+        }
+    }
+    stopper.release()
+    assert(counts[0] == 0u64)
+    assert(counts[1] == 1u64)
+    assert(counts[2] == 1u64)
+    assert(counts[3] == 1u64)
+    assert(counts[4] >= 1u64)
+    }
+}
+
+test "submodule folder handled by status and capture" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-sub")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), "root.txt", "hi\n")?
+    let sub: str = std.path.join(dir.clone(), "sub")
+    std.sys.Fs.make_dir_all(sub.clone())?
+    setup_git_repo(sub.clone())?
+    write_text_file(sub, "inner.txt", "sub\n")?
+    commit_all(std.path.join(dir.clone(), "sub"), "sub init")?
+    commit_all(dir.clone(), "root init")?
+
+    let st: str = status(dir.clone())?
+    assert(st.contains("\"isRepo\":true"))
+    let c0: CaptureResult = capture(dir, "sub-thread", 0u64)?
+    assert(c0.commit.len() == 40u64)
+    }
+}
+
+test "watcher coalesces burst into one event and stops cleanly" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-watch")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), ".gitignore", "node_modules/\n")?
+    write_text_file(dir.clone(), "a.txt", "start\n")?
+    std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "node_modules"))?
+    commit_all(dir.clone(), "init")?
+
+    let ch: std.sync.Channel<shape.Event> = std.sync.Channel.new(16u64)
+    let sink_ch: std.sync.Channel<std.sync.Sink<shape.Event>> = std.sync.Channel.new(1u64)
+    let stop_ch: std.sync.Channel<StopHandle> = std.sync.Channel.new(1u64)
+    let err_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.close_drain(move sink_ch) { move s => std.sync.Sink.release(move s) }
+    defer std.sync.Channel.close_drain(move stop_ch) { move h => h.release() }
+    defer std.sync.Channel.release(move err_ch)
+    defer std.sync.Channel.release(move ch)
+
+    match sink_ch.try_send(ch.sink()) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => std.sync.Sink.release(move item),
+        .Err(.Closed { item }) => std.sync.Sink.release(move item),
+    }
+    let dir_for_task: str = dir.clone()
+
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s_res: Result<std.sync.Sink<shape.Event>, std.sync.ChannelClosed> = try {
+                    Result.Ok(sink_ch.recv()?)
+                } catch { e => Result.Err(e) }
+                match s_res {
+                    .Ok(sink) => {
+                        let w_res: Result<Watcher, WorkError> = try {
+                            Result.Ok(Watcher.open(dir_for_task.clone())?)
+                        } catch { e => Result.Err(e) }
+                        match w_res {
+                            .Ok(w) => {
+                                let _ = err_ch.try_send(w.limit_hit)
+                                match stop_ch.try_send(w.stop_handle()) {
+                                    .Ok(()) => (),
+                                    .Err(.Full { item }) => item.release(),
+                                    .Err(.Closed { item }) => item.release(),
+                                }
+                                w.run(move sink)
+                            },
+                            .Err(_) => {
+                                let _ = err_ch.try_send(true)
+                                std.sync.Sink.release(move sink)
+                            },
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+            let limit_res: Result<bool, std.sync.ChannelClosed> = try {
+                Result.Ok(err_ch.recv()?)
+            } catch { e => Result.Err(e) }
+            let limit_hit: bool = match limit_res { .Ok(v) => v, .Err(_) => true }
+            let stop_res: Result<StopHandle, std.sync.ChannelClosed> = try {
+                Result.Ok(stop_ch.recv()?)
+            } catch { e => Result.Err(e) }
+            // Wait briefly for the watcher loop to enter epoll_wait.
+            let _ = try { std.tasks.sleep(std.time.millis(30))? } catch { _ => () }
+            // Burst of 5 writes should coalesce into 1 Changed event after 150 ms.
+            let _ = try { write_text_file(dir.clone(), "a.txt", "1\n")? } catch { _ => () }
+            let _ = try { write_text_file(dir.clone(), "a.txt", "2\n")? } catch { _ => () }
+            let _ = try { write_text_file(dir.clone(), "b.txt", "3\n")? } catch { _ => () }
+            let _ = try { write_text_file(dir.clone(), "c.txt", "4\n")? } catch { _ => () }
+            let _ = try { write_text_file(dir.clone(), "d.txt", "5\n")? } catch { _ => () }
+            // Ignored directory write should not emit another event after settling.
+            let _ = try { std.tasks.sleep(std.time.millis(300))? } catch { _ => () }
+            let _ = try { write_text_file(dir.clone(), "node_modules/noise.js", "x\n")? } catch { _ => () }
+            let _ = try { std.tasks.sleep(std.time.millis(250))? } catch { _ => () }
+
+            match stop_res {
+                .Ok(stopper) => {
+                    stopper.stop()
+                    stopper.release()
+                },
+                .Err(_) => (),
+            }
+            t.join_ok()
+            assert(!limit_hit)
+        }
+    }
+
+    let events: u64 = 0u64
+    let saw_cwd: bool = false
+    let expected_cwd: str = std.sys.Fs.resolve(dir.clone())?
+    loop {
+        match ch.try_recv() {
+            .Ok(ev) => {
+                events += 1u64
+                if ev is shape.Event.Changed { cwd } {
+                    saw_cwd = cwd == expected_cwd
+                }
+            },
+            _ => break,
+        }
+    }
+    assert(events == 1u64)
+    assert(saw_cwd)
+    }
+}
+
+test "a thread gets a separate branch and cannot replace another checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("work-isolated")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let repo = std.path.join(tmp.path(), "repo")
+        let root = std.path.join(tmp.path(), "threads")
+        std.sys.Fs.make_dir_all(repo)?
+        setup_git_repo(repo)?
+        write_text_file(repo, "readme", "base")?
+        commit_all(repo, "base")?
+        write_text_file(repo, "readme", "unsaved")?
+        let path = create_worktree(repo, root, "t1", "main", "feature/one")?
+        assert(std.sys.Fs.read_text(std.path.join(path, "readme"))? == "base")
+        assert(branch(path)?.contains("feature/one"))
+        assert((try create_worktree(repo, root, "../outside", "main", "two")).is_err())
+        assert((try create_worktree(repo, root, "t2", "--detach", "two")).is_err())
+        assert((try create_worktree(repo, root, "t2", "main", "feature/one")).is_err())
+        assert(std.sys.Fs.read_text(std.path.join(repo, "readme"))? == "unsaved")
+    }
+}

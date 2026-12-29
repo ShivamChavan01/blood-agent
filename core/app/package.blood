@@ -1,0 +1,20 @@
+/// The core as one program: joins link, chat, agent and work.
+Package {
+    name: "coreapp"
+    src: "src"
+    entry: "coreapp.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "shape", caps: [] }
+        Dep { name: "link", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env] }
+        Dep { name: "chat", caps: [.Clock, .Fs, .Random, .Stdio, .Env] }
+        Dep { name: "attach", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "settings", caps: [.Clock, .Fs] }
+        Dep { name: "acp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] },
+        Dep { name: "codex", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "term", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true, caps: [] }
+        Dep { name: "work", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+    ]
+}

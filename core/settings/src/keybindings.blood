@@ -1,0 +1,638 @@
+/// Keybindings persistence, shortcut/when-expression parsing, upsert, and remove.
+namespace settings
+
+const MAX_KEYBINDINGS_COUNT: u64 = 256u64
+const MAX_KEYBINDING_VALUE_LENGTH: u64 = 64u64
+const MAX_KEYBINDING_WHEN_LENGTH: u64 = 256u64
+const MAX_WHEN_EXPRESSION_DEPTH: u64 = 64u64
+const MAX_SCRIPT_ID_LENGTH: u64 = 24u64
+
+pub struct Shortcut {
+    pub key: str,
+    pub meta_key: bool,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub mod_key: bool,
+}
+
+pub struct KeybindingRule {
+    pub key: str,
+    pub command: str,
+    pub when: Option<str>,
+}
+
+/// Returns the resolved keybindings array JSON (defaults merged with custom overrides).
+pub fn Settings.keybindings_json(s: Settings) -> str {
+    let merged: Vec<ResolvedRule> = merge_with_defaults(s.default_keybindings, s.custom_keybindings)
+    encode_resolved_array(merged)
+}
+
+/// Implements `server.upsertKeybinding`, persisting `keybindings.json` atomically.
+pub fn Settings.upsert_keybinding(mut s: Settings, payload_json: str) -> str needs { std.sys.Fs } fails { SettingsError } {
+    let payload: JVal = jval_parse(payload_json)?
+    let .Obj(entries) = payload else {
+        fail make_err(.Keybindings, "Unable to parse keybindings config at ${s.keybindings_path}: payload must be a JSON object")
+    }
+    let rule: KeybindingRule = parse_rule_input(entries.clone(), s.keybindings_path.clone())?
+    let replace_target: Option<KeybindingRule> = match jval_obj_get(entries, "replace") {
+        .Some(.Obj(rep_entries)) => .Some(parse_rule_input(rep_entries, s.keybindings_path.clone())?),
+        .Some(.Null) | .None => .None,
+        _ => fail make_err(.Keybindings, "Unable to parse keybindings config at ${s.keybindings_path}: invalid replace target"),
+    }
+
+    let has_command: bool = false
+    for i in 0u64..s.custom_keybindings.len() {
+        if s.custom_keybindings[i].command == rule.command {
+            has_command = true
+            break
+        }
+    }
+    let siblings: Vec<KeybindingRule> = []
+    if !has_command {
+        let rep_id: Option<str> = match replace_target.clone() {
+            .Some(rt) => .Some(rule_identity(rt)),
+            .None => .None,
+        }
+        let rule_id: str = rule_identity(rule.clone())
+        for i in 0u64..s.default_keybindings.len() {
+            let def_r: KeybindingRule = s.default_keybindings[i]
+            if def_r.command != rule.command { continue }
+            let did: str = rule_identity(def_r.clone())
+            if did == rule_id { continue }
+            match rep_id.clone() {
+                .Some(ri) if did == ri => continue,
+                _ => (),
+            }
+            siblings.push(def_r.clone())
+        }
+    }
+
+    let rule_id: str = rule_identity(rule.clone())
+    let rep_id: Option<str> = match replace_target {
+        .Some(rt) => .Some(rule_identity(rt)),
+        .None => .None,
+    }
+    let retained: Vec<KeybindingRule> = []
+    for i in 0u64..s.custom_keybindings.len() {
+        let cur: KeybindingRule = s.custom_keybindings[i]
+        let cid: str = rule_identity(cur.clone())
+        if cid == rule_id { continue }
+        match rep_id.clone() {
+            .Some(ri) if cid == ri => continue,
+            _ => (),
+        }
+        retained.push(cur.clone())
+    }
+
+    let available: u64 = MAX_KEYBINDINGS_COUNT - 1u64
+    if siblings.len() > 0u64 && retained.len() + siblings.len() > available {
+        fail make_err(
+            .Keybindings,
+            "Unable to parse keybindings config at ${s.keybindings_path}: Not enough room to save this shortcut and its inherited shortcuts.",
+        )
+    }
+
+    let next: Vec<KeybindingRule> = []
+    for i in 0u64..siblings.len() { next.push(siblings[i].clone()) }
+    let start: u64 = if retained.len() > available { retained.len() - available } else { 0u64 }
+    for i in start..retained.len() { next.push(retained[i].clone()) }
+    next.push(rule)
+
+    let encoded: str = encode_rules_file(next.clone())
+    atomic_write_file(s.keybindings_path.clone(), std.bytes.of_str("$encoded\n").view_of())?
+    s.custom_keybindings = next
+    let resolved_json: str = s.keybindings_json()
+    "{\"keybindings\":$resolved_json,\"issues\":[]}"
+}
+
+/// Implements `server.removeKeybinding`, persisting `keybindings.json` atomically.
+pub fn Settings.remove_keybinding(mut s: Settings, payload_json: str) -> str needs { std.sys.Fs } fails { SettingsError } {
+    let payload: JVal = jval_parse(payload_json)?
+    let .Obj(entries) = payload else {
+        fail make_err(.Keybindings, "Unable to parse keybindings config at ${s.keybindings_path}: payload must be a JSON object")
+    }
+    let target: KeybindingRule = parse_rule_input(entries, s.keybindings_path.clone())?
+    let target_id: str = rule_identity(target)
+    let next: Vec<KeybindingRule> = []
+    for i in 0u64..s.custom_keybindings.len() {
+        let cur: KeybindingRule = s.custom_keybindings[i]
+        if rule_identity(cur.clone()) != target_id {
+            next.push(cur.clone())
+        }
+    }
+    let encoded: str = encode_rules_file(next.clone())
+    atomic_write_file(s.keybindings_path.clone(), std.bytes.of_str("$encoded\n").view_of())?
+    s.custom_keybindings = next
+    let resolved_json: str = s.keybindings_json()
+    "{\"keybindings\":$resolved_json,\"issues\":[]}"
+}
+
+priv struct ResolvedRule {
+    command: str,
+    shortcut: Shortcut,
+    when_ast: Option<str>,
+}
+
+priv fn load_keybindings_file(path: str) -> (Vec<KeybindingRule>, Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { SettingsError } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if !exists { return ([], .None) }
+    let raw_res: Result<str, str> = try {
+        Result.Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(std.text.show(kind)),
+        std.Malformed { .. } => Result.Err("invalid UTF-8"),
+    }
+    let raw: str = match raw_res {
+        .Ok(t) => t,
+        .Err(_) => {
+            let bak: str = backup_damaged_file(path)?
+            return ([], .Some(bak))
+        },
+    }
+    let parsed_res: Result<JVal, SettingsError> = try {
+        Result.Ok(jval_parse(raw)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let .Ok(.Arr(items)) = parsed_res else {
+        let bak: str = backup_damaged_file(path)?
+        return ([], .Some(bak))
+    }
+    let rules: Vec<KeybindingRule> = []
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Obj(entries) => {
+                let r_opt: Option<KeybindingRule> = try {
+                    Option.Some(parse_rule_input(entries, path.clone())?)
+                } catch {
+                    _ => Option.None,
+                }
+                match r_opt {
+                    .Some(r) => rules.push(r),
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    (rules, .None)
+}
+
+priv fn parse_default_resolved_keybindings(items: Vec<JVal>) -> Vec<KeybindingRule> {
+    let out: Vec<KeybindingRule> = []
+    for i in 0u64..items.len() {
+        let .Obj(entries) = items[i] else { continue }
+        let .Some(.Str(cmd)) = jval_obj_get(entries.clone(), "command") else { continue }
+        let .Some(.Obj(sc)) = jval_obj_get(entries.clone(), "shortcut") else { continue }
+        let .Some(.Str(key)) = jval_obj_get(sc.clone(), "key") else { continue }
+        let meta: bool = match jval_obj_get(sc.clone(), "metaKey") { .Some(.Bool(b)) => b, _ => false }
+        let ctrl: bool = match jval_obj_get(sc.clone(), "ctrlKey") { .Some(.Bool(b)) => b, _ => false }
+        let shift: bool = match jval_obj_get(sc.clone(), "shiftKey") { .Some(.Bool(b)) => b, _ => false }
+        let alt: bool = match jval_obj_get(sc.clone(), "altKey") { .Some(.Bool(b)) => b, _ => false }
+        let mod_k: bool = match jval_obj_get(sc, "modKey") { .Some(.Bool(b)) => b, _ => false }
+        let encoded_key: str = encode_shortcut(Shortcut {
+            key, meta_key: meta, ctrl_key: ctrl, shift_key: shift, alt_key: alt, mod_key: mod_k,
+        })
+        let when_opt: Option<str> = match jval_obj_get(entries, "whenAst") {
+            .Some(ast) => encode_when_from_json(ast),
+            .None => .None,
+        }
+        out.push(KeybindingRule { key: encoded_key, command: cmd, when: when_opt })
+    }
+    out
+}
+
+priv fn parse_rule_input(entries: Vec<JEntry>, kb_path: str) -> KeybindingRule fails { SettingsError } {
+    let raw_key: str = match jval_obj_get(entries.clone(), "key") {
+        .Some(.Str(s)) => s.trim(),
+        _ => fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: missing string field 'key'"),
+    }
+    if raw_key.is_empty() || raw_key.len() > MAX_KEYBINDING_VALUE_LENGTH {
+        fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: invalid keybinding 'key'")
+    }
+    if parse_shortcut(raw_key.clone()).is_none() {
+        fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: invalid shortcut '$raw_key'")
+    }
+    let command: str = match jval_obj_get(entries.clone(), "command") {
+        .Some(.Str(s)) => s,
+        _ => fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: missing string field 'command'"),
+    }
+    if !is_valid_command(command.clone()) {
+        fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: unknown command '$command'")
+    }
+    let when_opt: Option<str> = match jval_obj_get(entries, "when") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str(ws)) => {
+            let wt: str = ws.trim()
+            if wt.is_empty() || wt.len() > MAX_KEYBINDING_WHEN_LENGTH {
+                fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: invalid 'when' expression")
+            }
+            if parse_when_ast(wt.clone()).is_none() {
+                fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: invalid 'when' expression '$wt'")
+            }
+            .Some(wt)
+        },
+        _ => fail make_err(.Keybindings, "Unable to parse keybindings config at $kb_path: 'when' must be a string"),
+    }
+    KeybindingRule { key: raw_key, command, when: when_opt }
+}
+
+priv fn rule_identity(r: KeybindingRule) -> str {
+    let norm_key: str = match parse_shortcut(r.key.clone()) {
+        .Some(sc) => encode_shortcut(sc),
+        .None => r.key,
+    }
+    let norm_when: str = match r.when {
+        .Some(w) => parse_when_ast(w.clone()) ?? w,
+        .None => "",
+    }
+    "${r.command}\0$norm_key\0$norm_when"
+}
+
+priv fn merge_with_defaults(defaults: Vec<KeybindingRule>, custom: Vec<KeybindingRule>) -> Vec<ResolvedRule> {
+    let overridden: Vec<str> = []
+    for i in 0u64..custom.len() { overridden.push(custom[i].command.clone()) }
+    let merged: Vec<ResolvedRule> = []
+    for i in 0u64..defaults.len() {
+        let d: KeybindingRule = defaults[i]
+        if contains_str(overridden.view_of(), d.command.clone()) { continue }
+        match compile_rule(d) {
+            .Some(rr) => merged.push(rr),
+            .None => (),
+        }
+    }
+    for i in 0u64..custom.len() {
+        match compile_rule(custom[i]) {
+            .Some(rr) => merged.push(rr),
+            .None => (),
+        }
+    }
+    if merged.len() > MAX_KEYBINDINGS_COUNT {
+        let out: Vec<ResolvedRule> = []
+        let start: u64 = merged.len() - MAX_KEYBINDINGS_COUNT
+        for i in start..merged.len() { out.push(merged[i].clone()) }
+        return out
+    }
+    merged
+}
+
+priv fn compile_rule(r: KeybindingRule) -> Option<ResolvedRule> {
+    let .Some(sc) = parse_shortcut(r.key) else { return .None }
+    let when_ast: Option<str> = match r.when {
+        .Some(w) => {
+            let .Some(ast) = parse_when_ast(w) else { return .None }
+            .Some(ast)
+        },
+        .None => .None,
+    }
+    .Some(ResolvedRule { command: r.command.clone(), shortcut: sc, when_ast })
+}
+
+priv fn encode_rules_file(rules: Vec<KeybindingRule>) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rules.len() * 64u64 + 16u64)
+    buf.push_byte('[')
+    for i in 0u64..rules.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str("\n  {\"key\":")
+        std.json.push_str(mut buf, rules[i].key)
+        buf.push_str(",\"command\":")
+        std.json.push_str(mut buf, rules[i].command)
+        match rules[i].when {
+            .Some(w) => {
+                buf.push_str(",\"when\":")
+                std.json.push_str(mut buf, w)
+            },
+            .None => (),
+        }
+        buf.push_byte('}')
+    }
+    if rules.len() > 0u64 { buf.push_byte('\n') }
+    buf.push_byte(']')
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn encode_resolved_array(rules: Vec<ResolvedRule>) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rules.len() * 128u64 + 16u64)
+    buf.push_byte('[')
+    for i in 0u64..rules.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let r: ResolvedRule = rules[i]
+        let sc: Shortcut = r.shortcut
+        buf.push_str("{\"command\":")
+        std.json.push_str(mut buf, r.command)
+        buf.push_str(",\"shortcut\":{\"key\":")
+        std.json.push_str(mut buf, sc.key)
+        buf.push_str(",\"metaKey\":")
+        buf.push_str(if sc.meta_key { "true" } else { "false" })
+        buf.push_str(",\"ctrlKey\":")
+        buf.push_str(if sc.ctrl_key { "true" } else { "false" })
+        buf.push_str(",\"shiftKey\":")
+        buf.push_str(if sc.shift_key { "true" } else { "false" })
+        buf.push_str(",\"altKey\":")
+        buf.push_str(if sc.alt_key { "true" } else { "false" })
+        buf.push_str(",\"modKey\":")
+        buf.push_str(if sc.mod_key { "true" } else { "false" })
+        buf.push_byte('}')
+        match r.when_ast {
+            .Some(ast) => {
+                buf.push_str(",\"whenAst\":")
+                buf.push_str(ast)
+            },
+            .None => (),
+        }
+        buf.push_byte('}')
+    }
+    buf.push_byte(']')
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn encode_shortcut(sc: Shortcut) -> str {
+    let parts: Vec<str> = []
+    if sc.mod_key { parts.push("mod") }
+    if sc.ctrl_key { parts.push("ctrl") }
+    if sc.alt_key { parts.push("alt") }
+    if sc.shift_key { parts.push("shift") }
+    if sc.meta_key { parts.push("meta") }
+    let key_tok: str = if sc.key == " " { "space" } else { sc.key.clone() }
+    parts.push(key_tok)
+    std.text.join(parts, "+")
+}
+
+priv fn encode_when_from_json(ast: JVal) -> Option<str> {
+    let .Obj(entries) = ast else { return .None }
+    let .Some(.Str(typ)) = jval_obj_get(entries.clone(), "type") else { return .None }
+    match typ {
+        "identifier" => match jval_obj_get(entries, "name") { .Some(.Str(n)) => .Some(n), _ => .None },
+        "not" => match jval_obj_get(entries, "node") {
+            .Some(n) => {
+                let .Some(s) = encode_when_from_json(n) else { return .None }
+                .Some("!($s)")
+            },
+            _ => .None,
+        },
+        "and" => match (jval_obj_get(entries.clone(), "left"), jval_obj_get(entries, "right")) {
+            (.Some(l), .Some(r)) => {
+                let .Some(ls) = encode_when_from_json(l) else { return .None }
+                let .Some(rs) = encode_when_from_json(r) else { return .None }
+                .Some("($ls) && ($rs)")
+            },
+            _ => .None,
+        },
+        "or" => match (jval_obj_get(entries.clone(), "left"), jval_obj_get(entries, "right")) {
+            (.Some(l), .Some(r)) => {
+                let .Some(ls) = encode_when_from_json(l) else { return .None }
+                let .Some(rs) = encode_when_from_json(r) else { return .None }
+                .Some("($ls) || ($rs)")
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_shortcut(value: str) -> Option<Shortcut> {
+    let lower: str = ascii_lower(value)
+    let raw_tokens: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..lower.len() {
+        if lower.byte(i) == '+' {
+            raw_tokens.push(lower[start..i].clone().trim())
+            start = i + 1u64
+        }
+    }
+    raw_tokens.push(lower[start..lower.len()].clone().trim())
+
+    let trailing_empty: u64 = 0u64
+    while raw_tokens.len() > 0u64 && raw_tokens[raw_tokens.len() - 1u64].is_empty() {
+        trailing_empty += 1u64
+        let _ = try { raw_tokens.pop()? } catch { _ => break }
+    }
+    if trailing_empty == 2u64 {
+        raw_tokens.push("+")
+    } else if trailing_empty != 0u64 {
+        return .None
+    }
+    if raw_tokens.len() == 0u64 { return .None }
+    for i in 0u64..raw_tokens.len() {
+        if raw_tokens[i].is_empty() { return .None }
+    }
+
+    let key: Option<str> = .None
+    let meta_key: bool = false
+    let ctrl_key: bool = false
+    let shift_key: bool = false
+    let alt_key: bool = false
+    let mod_key: bool = false
+    for i in 0u64..raw_tokens.len() {
+        let tok: str = raw_tokens[i]
+        match tok {
+            "cmd" | "meta" => meta_key = true,
+            "ctrl" | "control" => ctrl_key = true,
+            "shift" => shift_key = true,
+            "alt" | "option" => alt_key = true,
+            "mod" => mod_key = true,
+            _ => {
+                if key.is_some() { return .None }
+                for k in 0u64..tok.len() {
+                    let ch: u8 = tok.byte(k)
+                    if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { return .None }
+                }
+                let norm: str = if tok == "space" { " " } else if tok == "esc" { "escape" } else { tok.clone() }
+                key = .Some(norm)
+            },
+        }
+    }
+    let .Some(k) = key else { return .None }
+    .Some(Shortcut { key: k, meta_key, ctrl_key, shift_key, alt_key, mod_key })
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch >= 'A' && ch <= 'Z' { b[i] = ch + 32u8 }
+    }
+    std.sys.decode_utf8_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// When-expression parser producing canonical AST JSON
+// ---------------------------------------------------------------------------
+
+priv enum WTok { Ident(str), Not, And, Or, LParen, RParen }
+
+priv fn tokenize_when(expr: str) -> Option<Vec<WTok>> {
+    let toks: Vec<WTok> = []
+    let i: u64 = 0u64
+    let n: u64 = expr.len()
+    while i < n {
+        let ch: u8 = expr.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            i += 1u64
+        } else if ch == '&' && i + 1u64 < n && expr.byte(i + 1u64) == '&' {
+            toks.push(.And)
+            i += 2u64
+        } else if ch == '|' && i + 1u64 < n && expr.byte(i + 1u64) == '|' {
+            toks.push(.Or)
+            i += 2u64
+        } else if ch == '!' {
+            toks.push(.Not)
+            i += 1u64
+        } else if ch == '(' {
+            toks.push(.LParen)
+            i += 1u64
+        } else if ch == ')' {
+            toks.push(.RParen)
+            i += 1u64
+        } else if is_ident_start(ch) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(expr.byte(i)) { i += 1u64 }
+            toks.push(.Ident(expr[start..i].clone()))
+        } else {
+            return .None
+        }
+    }
+    if toks.len() == 0u64 { .None } else { .Some(toks) }
+}
+
+priv fn is_ident_start(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+priv fn is_ident_cont(ch: u8) -> bool {
+    is_ident_start(ch) || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'
+}
+
+priv fn parse_when_ast(expr: str) -> Option<str> {
+    let .Some(toks) = tokenize_when(expr) else { return .None }
+    let pos: u64 = 0u64
+    let .Some(ast) = parse_or(toks, mut pos, 0u64) else { return .None }
+    if pos != toks.len() { return .None }
+    .Some(ast)
+}
+
+priv fn parse_or(toks: Vec<WTok>, mut pos: u64, depth: u64) -> Option<str> {
+    let .Some(left) = parse_and(toks, mut pos, depth) else { return .None }
+    while pos < toks.len() {
+        match toks[pos] {
+            .Or => {
+                pos += 1u64
+                let .Some(right) = parse_and(toks, mut pos, depth) else { return .None }
+                left = "{\"type\":\"or\",\"left\":$left,\"right\":$right}"
+            },
+            _ => break,
+        }
+    }
+    .Some(left)
+}
+
+priv fn parse_and(toks: Vec<WTok>, mut pos: u64, depth: u64) -> Option<str> {
+    let .Some(left) = parse_unary(toks, mut pos, depth) else { return .None }
+    while pos < toks.len() {
+        match toks[pos] {
+            .And => {
+                pos += 1u64
+                let .Some(right) = parse_unary(toks, mut pos, depth) else { return .None }
+                left = "{\"type\":\"and\",\"left\":$left,\"right\":$right}"
+            },
+            _ => break,
+        }
+    }
+    .Some(left)
+}
+
+priv fn parse_unary(toks: Vec<WTok>, mut pos: u64, depth: u64) -> Option<str> {
+    let nots: u64 = 0u64
+    while pos < toks.len() {
+        match toks[pos] {
+            .Not => {
+                pos += 1u64
+                nots += 1u64
+                if nots > MAX_WHEN_EXPRESSION_DEPTH { return .None }
+            },
+            _ => break,
+        }
+    }
+    let .Some(node) = parse_primary(toks, mut pos, depth) else { return .None }
+    while nots > 0u64 {
+        node = "{\"type\":\"not\",\"node\":$node}"
+        nots -= 1u64
+    }
+    .Some(node)
+}
+
+priv fn parse_primary(toks: Vec<WTok>, mut pos: u64, depth: u64) -> Option<str> {
+    if depth > MAX_WHEN_EXPRESSION_DEPTH || pos >= toks.len() { return .None }
+    match toks[pos] {
+        .Ident(name) => {
+            pos += 1u64
+            let q: str = std.json.encode(name)
+            .Some("{\"type\":\"identifier\",\"name\":$q}")
+        },
+        .LParen => {
+            pos += 1u64
+            let .Some(inner) = parse_or(toks, mut pos, depth + 1u64) else { return .None }
+            if pos >= toks.len() { return .None }
+            match toks[pos] {
+                .RParen => {
+                    pos += 1u64
+                    .Some(inner)
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_valid_command(cmd: str) -> bool {
+    if cmd.starts_with("script.") && cmd.ends_with(".run") && cmd.len() > 11u64 {
+        let id: str = cmd[7u64..(cmd.len() - 4u64)].clone()
+        if id.len() == 0u64 || id.len() > MAX_SCRIPT_ID_LENGTH { return false }
+        let first: u8 = id.byte(0u64)
+        if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+        for i in 1u64..id.len() {
+            let ch: u8 = id.byte(i)
+            let ok: bool = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-'
+            if !ok { return false }
+        }
+        return true
+    }
+    match cmd {
+        "workspace.focusNext" | "workspace.focusPrevious" | "sidebar.toggle"
+        | "navigation.back" | "navigation.forward" | "terminal.toggle"
+        | "terminal.split" | "terminal.splitVertical" | "terminal.new"
+        | "terminal.close" | "terminal.previous" | "terminal.next"
+        | "rightPanel.toggle" | "rightPanel.new" | "threadPanel.toggle"
+        | "rightPanel.toggleMaximized" | "rightPanel.close" | "view.reopenClosed"
+        | "pullRequest.copyNumber" | "diff.toggle" | "preview.toggle"
+        | "preview.refresh" | "preview.focusUrl" | "preview.zoomIn"
+        | "preview.zoomOut" | "preview.resetZoom" | "preview.find"
+        | "commandPalette.toggle" | "filePicker.toggle" | "projectSearch.toggle"
+        | "usage.open" | "theme.select" | "appearance.cycle" | "themeEditor.toggle"
+        | "composer.stash" | "composer.sendAlternate" | "composer.sendBackground"
+        | "composer.sendAndNewThread" | "composer.sendAndNextThread" | "composer.dictation"
+        | "composer.host" | "composer.cycleHost" | "composer.effort"
+        | "composer.increaseEffort" | "composer.decreaseEffort" | "composer.mode"
+        | "composer.workspace" | "composer.previousWorktree" | "composer.branch"
+        | "chat.new" | "chat.newLocal" | "chat.newWithoutProject" | "chat.find"
+        | "chat.citeSelection" | "editor.openFavorite" | "usage.cost"
+        | "usage.tokens" | "usage.limits" | "usage.period.day" | "usage.period.week"
+        | "usage.period.month" | "usage.period.quarter" | "modelPicker.toggle"
+        | "modelPicker.previousProvider" | "modelPicker.nextProvider"
+        | "modelPicker.jump.1" | "modelPicker.jump.2" | "modelPicker.jump.3"
+        | "modelPicker.jump.4" | "modelPicker.jump.5" | "modelPicker.jump.6"
+        | "modelPicker.jump.7" | "modelPicker.jump.8" | "modelPicker.jump.9"
+        | "thread.stop" | "thread.steerQueuedMessage" | "thread.editQueuedMessage"
+        | "thread.previous" | "thread.next" | "thread.previousTurn" | "thread.nextTurn"
+        | "thread.recent.next" | "thread.recent.previous" | "thread.copyReference"
+        | "thread.toggleRead" | "thread.settle" | "thread.pin" | "thread.popout"
+        | "thread.regenerateTitle" | "thread.undo"
+        | "thread.jump.1" | "thread.jump.2" | "thread.jump.3"
+        | "thread.jump.4" | "thread.jump.5" | "thread.jump.6"
+        | "thread.jump.7" | "thread.jump.8" | "thread.jump.9" => true,
+        _ => false,
+    }
+}

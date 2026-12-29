@@ -1,0 +1,389 @@
+/// `thread.fork` and `orchestration.getThreadFamily`: branch a chat at a completed run or checkpoint
+/// with its history up to there. The agent's own conversation is only copied by the first message sent
+/// in the new chat, so nothing has to wait for it and a fork nobody uses costs nothing.
+namespace chat
+
+priv fn is_forkable_run_status(status: str) -> bool {
+    status == "completed" || status == "waiting" || status == "failed" || status == "interrupted" || status == "cancelled"
+}
+
+priv fn decode_fork_run(json: str) -> Option<Run> {
+    (try { Option.Some(std.json.decode<Run>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_fork_checkpoint(json: str) -> Option<Checkpoint> {
+    (try { Option.Some(std.json.decode<Checkpoint>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_fork_provider_thread(json: str) -> Option<ProviderThread> {
+    (try { Option.Some(std.json.decode<ProviderThread>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn decode_fork_turn(json: str) -> Option<ProviderTurn> {
+    (try { Option.Some(std.json.decode<ProviderTurn>(json)?) }).ok().unwrap_or(.None)
+}
+
+priv fn resolve_source_run(records: [(str, str)], source_point: str) -> (Option<Run>, str) fails { Refused } {
+    let sp_type = field(source_point, "type")
+    if sp_type == "latest_stable" || sp_type.len() == 0 {
+        let best: Option<Run> = .None
+        for (kind, json) in records {
+            if kind != "run" { continue }
+            let .Some(run) = decode_fork_run(json) else { continue }
+            if !is_forkable_run_status(run.status) { continue }
+            let newer = match best {
+                .Some(old) => run.ordinal > old.ordinal,
+                .None => true,
+            }
+            if newer { best = .Some(move run) }
+        }
+        return (best, "")
+    }
+    if sp_type == "run" {
+        let wanted = field(source_point, "runId")
+        if wanted.len() == 0 { fail refuse("Fork source point requires a runId.") }
+        for (kind, json) in records {
+            if kind != "run" { continue }
+            let .Some(run) = decode_fork_run(json) else { continue }
+            if run.id == wanted {
+                if !is_forkable_run_status(run.status) {
+                    fail refuse("Fork source run ${run.id} is ${run.status}; in-progress and rolled-back runs cannot be forked.")
+                }
+                return (.Some(move run), "")
+            }
+        }
+        fail refuse("Fork source run ${wanted} was not found.")
+    }
+    if sp_type == "checkpoint" {
+        let wanted_cp = field(source_point, "checkpointId")
+        if wanted_cp.len() == 0 { fail refuse("Fork source point requires a checkpointId.") }
+        for (kind, json) in records {
+            if kind != "checkpoint" { continue }
+            let .Some(cp) = decode_fork_checkpoint(json) else { continue }
+            if cp.id != wanted_cp { continue }
+            let wanted_run = cp.run_id ?? ""
+            if wanted_run.len() == 0 {
+                fail refuse("Checkpoint ${wanted_cp} is not linked to a forkable run.")
+            }
+            for (rk, rjson) in records {
+                if rk != "run" { continue }
+                let .Some(run) = decode_fork_run(rjson) else { continue }
+                if run.id == wanted_run {
+                    if !is_forkable_run_status(run.status) {
+                        fail refuse("Fork source run ${run.id} is ${run.status}; in-progress and rolled-back runs cannot be forked.")
+                    }
+                    return (.Some(move run), wanted_cp)
+                }
+            }
+            fail refuse("Fork source run ${wanted_run} was not found.")
+        }
+        fail refuse("Checkpoint ${wanted_cp} was not found.")
+    }
+    fail refuse("Unknown fork source point type: ${sp_type}.")
+}
+
+priv fn has_run(records: [(str, str)], wanted: str) -> bool {
+    for (kind, json) in records {
+        if kind == "run" && field(json, "id") == wanted { return true }
+    }
+    false
+}
+
+priv fn find_provider_thread(records: [(str, str)], provider_id: str) -> Option<ProviderThread> {
+    if provider_id.len() == 0 { return .None }
+    for (kind, json) in records {
+        if kind != "providerThread" { continue }
+        let .Some(pt) = decode_fork_provider_thread(json) else { continue }
+        if pt.id == provider_id { return .Some(move pt) }
+    }
+    .None
+}
+
+priv fn find_provider_turn_for_run(records: [(str, str)], provider_id: str, ordinal: u64) -> Option<ProviderTurn> {
+    if provider_id.len() == 0 { return .None }
+    for (kind, json) in records {
+        if kind != "providerTurn" { continue }
+        let .Some(turn) = decode_fork_turn(json) else { continue }
+        if turn.provider_thread_id == provider_id && turn.ordinal == ordinal {
+            return .Some(move turn)
+        }
+    }
+    .None
+}
+
+/// Rewrite `"threadId":"<old>"` and `"id"` stays unchanged so the fork carries the same history.
+priv fn copy_json_for_fork(json: str, old_thread: str, new_thread: str) -> str {
+    json.replace("\"threadId\":${quote(old_thread)}", "\"threadId\":${quote(new_thread)}")
+}
+
+/// Handle `thread.fork`.
+fn fork_command(mut chat: Chat, payload: str, now: i64) needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let source_id = field(payload, "sourceThreadId")
+    let target_id = field(payload, "targetThreadId")
+    if source_id.len() == 0 { fail refuse("The command has no sourceThreadId.") }
+    if target_id.len() == 0 { fail refuse("The command has no targetThreadId.") }
+    if target_id == source_id || chat.rows.contains(target_id) {
+        fail refuse("Thread ${target_id} already exists.")
+    }
+    let side_chat = raw_field(payload, "sideChat") == "true"
+    let source_point = raw_field(payload, "sourcePoint")
+    if source_point.len() == 0 || source_point == "null" {
+        source_point = "{\"type\":\"latest_stable\"}"
+    }
+    let sp_type = field(source_point, "type")
+    save_now(mut chat)?
+    // A fork of a fork may start from a turn that only the older chat has. The history up to it is the same.
+    let records = saved_entities(mut chat, source_id)?
+    while sp_type == "run" && !has_run(records.view_of(), field(source_point, "runId")) {
+        let older = match chat.rows.get_view(source_id) {
+            .Some(row) => field(row.thread.forked_from, "threadId"),
+            .None => "",
+        }
+        if older.len() == 0 { break }
+        if !chat.rows.contains(older) { fail refuse("The chat this part came from was deleted, so it can't be forked again.") }
+        source_id = older
+        records = saved_entities(mut chat, source_id)?
+    }
+
+    let .Some(source_row) = chat.rows.get_view(source_id) else {
+        fail refuse("Thread ${source_id} does not exist.")
+    }
+    let source_thread = source_row.thread.clone()
+    let source_cwd = cwd_of(chat, source_row)
+    let source_agents: Vec<Away> = source_row.away.clone()
+    if source_row.provider is .Some(current) {
+        source_agents.push(Away { driver: current.provider_instance_id.clone(), provider: .Some(current.clone()), knows: knows_of(source_row) })
+    }
+    if source_thread.deleted_at.is_some() {
+        fail refuse("Thread ${source_id} was deleted.")
+    }
+    if side_chat {
+        if source_thread.lineage.side_chat == .Some(true) {
+            fail refuse("A side chat cannot start another side chat.")
+        }
+        if source_thread.lineage.relationship_to_parent == .Some("subagent") {
+            fail refuse("A subagent cannot start a side chat.")
+        }
+    }
+
+    let (source_run_opt, cp_id) = resolve_source_run(records.view_of(), source_point)?
+    if source_run_opt.is_none() && !(side_chat && (sp_type == "latest_stable" || sp_type.len() == 0)) {
+        fail refuse("No stable source run was found for fork source ${sp_type}.")
+    }
+
+    let at = iso(now)
+    let created_by = or_else(field(payload, "createdBy"), "user")
+    let creation_source = or_else(field(payload, "creationSource"), "web")
+    let custom_title = field(payload, "title").trim()
+    let title = if custom_title.len() != 0 { custom_title } else { "${source_thread.title} fork" }
+    let context_thread: Option<str> = if side_chat {
+        .None
+    } else if source_thread.lineage.side_chat_context_thread_id is .Some(ctx) {
+        .Some(ctx.clone())
+    } else {
+        .Some(source_thread.lineage.root_thread_id.clone())
+    }
+    let forked_from_json = match source_run_opt {
+        .Some(sr) => "{\"type\":\"run\",\"threadId\":${quote(source_id)},\"runId\":${quote(sr.id)}}",
+        .None => "null",
+    }
+    let max_ordinal: u64 = match source_run_opt {
+        .Some(sr) => sr.ordinal,
+        .None => 0,
+    }
+    let source_provider_id = match source_run_opt {
+        .Some(sr) => sr.provider_thread_id.clone() ?? "",
+        .None => source_thread.active_provider_thread_id.clone() ?? "",
+    }
+    let source_driver = match source_run_opt {
+        .Some(sr) => sr.provider_instance_id.clone(),
+        .None => source_thread.provider_instance_id.clone(),
+    }
+    let source_pt = find_provider_thread(records.view_of(), source_provider_id)
+    let source_turn = find_provider_turn_for_run(records.view_of(), source_provider_id, max_ordinal)
+    let source_session = ""
+    let source_pt_ref_json = ""
+    if source_pt is .Some(pt) {
+        if pt.native_thread_ref is .Some(nr) {
+            if nr.strength == "strong" {
+                source_session = nr.native_id.clone()
+                source_pt_ref_json = std.json.encode(nr)
+            }
+        }
+    }
+    let source_turn_ref_json = ""
+    if source_turn is .Some(st) {
+        if st.native_turn_ref is .Some(tr) {
+            if tr.strength == "strong" {
+                source_turn_ref_json = std.json.encode(tr)
+            }
+        }
+    }
+
+    // Build target thread inheriting conversation settings while resetting transient state.
+    let target_thread = Thread {
+        created_by: created_by.clone(),
+        creation_source: creation_source.clone(),
+        id: target_id.clone(),
+        project_id: source_thread.project_id.clone(),
+        title,
+        provider_instance_id: source_thread.provider_instance_id.clone(),
+        model_selection: source_thread.model_selection.clone(),
+        runtime_mode: source_thread.runtime_mode.clone(),
+        interaction_mode: source_thread.interaction_mode.clone(),
+        branch: source_thread.branch.clone(),
+        worktree_path: source_thread.worktree_path.clone(),
+        pull_requests: source_thread.pull_requests.clone(),
+        active_provider_thread_id: .None,
+        lineage: Lineage {
+            parent_thread_id: .Some(source_id.clone()),
+            relationship_to_parent: .Some("fork"),
+            root_thread_id: source_thread.lineage.root_thread_id.clone(),
+            side_chat: if side_chat { .Some(true) } else { .None },
+            side_chat_context_thread_id: context_thread,
+        },
+        forked_from: forked_from_json,
+        created_at: at.clone(),
+        updated_at: at.clone(),
+        archived_at: .None,
+        settled_override: .None,
+        settled_at: .None,
+        snoozed_until: .None,
+        snoozed_at: .None,
+        last_visited_at: .None,
+        deleted_at: .None,
+        unsettled_at: .None,
+        pinned_at: .None,
+        pin_order_key: .None,
+        active_order_key: .None,
+        active_order_at: .None,
+        auto_settle_disabled_at: .None,
+        issues: source_thread.issues.clone(),
+        group: "",
+        tool_overrides: source_thread.tool_overrides.clone(),
+        title_regeneration: "null",
+        last_title_regeneration: "null",
+        title_renamed: .Some(false),
+        rollback_request_id: .None,
+        rollback_failure: "null",
+    }
+
+    // Collect run ids up to `max_ordinal` so we copy only history at or before the fork point.
+    let included_runs: Set<str> = Set.new()
+    let own_runs: Set<str> = Set.new()
+    for (kind, json) in records {
+        if kind != "run" { continue }
+        let .Some(run) = decode_fork_run(json) else { continue }
+        let _ = own_runs.insert(run.id.clone())
+        if max_ordinal != 0 && run.ordinal <= max_ordinal && run.status != "rolled_back" && run.status != "queued" {
+            let _ = included_runs.insert(run.id.clone())
+        }
+    }
+    let copied_items: u64 = 0
+    for (kind, json) in records {
+        if kind != "message" && kind != "item" { continue }
+        let run_id = field(json, "runId")
+        if run_id.len() == 0 { continue }
+        // What the source itself got from an older chat is all before the fork point.
+        if own_runs.contains(run_id) && !included_runs.contains(run_id) { continue }
+        let eid = field(json, "id")
+        if eid.len() == 0 { continue }
+        let copied = copy_json_for_fork(json, source_id, target_id)
+        stage(mut chat, target_id, kind, eid, copied)
+        if kind == "message" {
+            for att in attachment_ids_of(raw_field(copied, "attachments")) {
+                chat.attachment_refs.push((target_id.clone(), att.clone()))
+            }
+            // A search finds the original, not this copy.
+        } else {
+            copied_items += 1
+        }
+    }
+
+    // Claude and Codex can copy a conversation up to a turn they named. Any other agent is told.
+    let (source_cursor, reached) = anchor_of(records, source_provider_id, max_ordinal)
+    let copies = source_session.len() != 0 && source_cursor.len() != 0 && (source_driver == "claudeAgent" || source_driver == "codex")
+    let knows: u64 = if copies { reached } else { 0 }
+    // The other agents of the chat can be copied too, for when one of them is chosen in the fork.
+    let others: Vec<Away> = []
+    for other in source_agents {
+        if other.driver == source_driver || (other.driver != "claudeAgent" && other.driver != "codex") { continue }
+        let .Some(known) = other.provider else { continue }
+        let .Some(native) = known.native_thread_ref else { continue }
+        let (point, last) = anchor_of(records, known.id, max_ordinal)
+        if point.len() == 0 || native.strength != "strong" { continue }
+        others.push(Away {
+            driver: other.driver.clone(), fork_of: "${native.native_id}@${point}",
+            knows: if last < other.knows { last } else { other.knows }, aside: side_chat,
+        })
+    }
+    let target_row = Row {
+        thread: target_thread,
+        provider: .None,
+        session: .None,
+        latest: .None,
+        live: .None,
+        queue: [],
+        capturing: .None,
+        pending: .None,
+        user_message_at: .None,
+        last_error: .None,
+        stop_requested: false,
+        items: copied_items,
+        // New turns come after the copied ones.
+        runs: max_ordinal,
+        started: max_ordinal,
+        baseline: false,
+        completed_ms: 0,
+        fork_of: if copies { "${source_session}@${source_cursor}" } else { "" },
+        fork_driver: source_driver.clone(),
+        untold: copied_items != 0 && knows < max_ordinal,
+        knows,
+        since: max_ordinal,
+        away: others,
+        aside: side_chat,
+    }
+    put_thread(mut chat, target_row, "thread.created", now)
+    chat.rows.insert(target_id.clone(), move target_row)
+
+    let transfer_id = "context-transfer:fork:${next_id(mut chat)}"
+    let sp_json = "{\"threadId\":${quote(source_id)}"
+    if source_run_opt is .Some(sr) { sp_json.push(",\"runId\":${quote(sr.id)}") }
+    if cp_id.len() != 0 { sp_json.push(",\"checkpointId\":${quote(cp_id)}") }
+    if source_pt_ref_json.len() != 0 { sp_json.push(",\"providerThreadRef\":${source_pt_ref_json}") }
+    if source_turn_ref_json.len() != 0 { sp_json.push(",\"providerTurnRef\":${source_turn_ref_json}") }
+    sp_json.push("}")
+    let transfer_json = "{\"id\":${quote(transfer_id)},\"type\":\"fork\",\"sourceThreadId\":${quote(source_id)},\"targetThreadId\":${quote(target_id)},\"sourcePoint\":${sp_json},\"basePoint\":null,\"sourceProviderInstanceId\":${quote(source_driver)},\"targetProviderInstanceId\":null,\"targetRunId\":null,\"status\":\"consumed\",\"resolution\":null,\"createdBy\":${quote(created_by)},\"error\":null,\"createdAt\":\"${at}\",\"updatedAt\":\"${at}\",\"consumedAt\":\"${at}\"}"
+    stage(mut chat, target_id, "contextTransfer", transfer_id, transfer_json.clone())
+    emit(mut chat, origin(target_id, "", ""), "context-transfer.created", now, transfer_json)
+}
+
+/// Answer `orchestration.getThreadFamily`: all active threads sharing `threadId`'s
+/// `lineage.rootThreadId`. Unknown thread returns an empty list; a deleted thread still names
+/// its surviving family if deleted during this run.
+pub fn Chat.thread_family(chat: Chat, payload: str) -> str {
+    let tid = field(payload, "threadId")
+    let root_id = match chat.rows.get_view(tid) {
+        .Some(row) => row.thread.lineage.root_thread_id.clone(),
+        .None => chat.deleted_roots.lookup(tid) ?? "",
+    }
+    if root_id.len() == 0 {
+        return "{\"snapshotSequence\":${chat.seq},\"threads\":[]}"
+    }
+    let order: Vec<(str, str)> = []
+    chat.rows.for_each { id, row =>
+        if row.thread.deleted_at.is_none() && row.thread.lineage.root_thread_id == root_id {
+            order.push((row.thread.created_at.clone(), id.clone()))
+        }
+    }
+    order.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c == .Equal { a.1.cmp(b.1) } else { c }
+    }
+    let parts: Vec<str> = []
+    for (_, id) in order {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        parts.push(std.json.encode(shell_of(row)))
+    }
+    "{\"snapshotSequence\":${chat.seq},\"threads\":[${std.text.join(parts, ",")}]}"
+}

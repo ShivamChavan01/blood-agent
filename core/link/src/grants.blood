@@ -1,0 +1,102 @@
+/// What a signed-in browser may do. A pairing link carries a list of permissions, the browser that
+/// uses it keeps them, and every request is checked against them. A list is names joined by commas.
+/// The names and the needs of each request are T3 Code's (MIT).
+namespace link
+
+/// Everything, as the link printed at the start gives.
+const ALL_GRANTS: str = "orchestration:read,orchestration:operate,settings:write,providers:manage,environment:maintain,preview:operate,diagnostics:read,terminal:read,terminal:operate,source-control:write,filesystem:read,filesystem:write,relay:read,access:read,access:write,relay:write,relay:configure"
+
+/// The names older screens know.
+priv const OLD_NAMES: str = "orchestration:read,orchestration:operate,terminal:operate,access:read,access:write,relay:read,relay:write"
+
+fn has_grant(grants: str, name: str) -> bool {
+    for part in grants.split(",") { if part == name { return true } }
+    false
+}
+
+/// The parts of `asked` that exist, or nothing when `own` lacks one: nobody gives more than they have.
+fn granted(own: str, asked: Vec<str>) -> Option<str> {
+    let out: Vec<str> = []
+    for name in asked {
+        if !has_grant(own, name) { return .None }
+        if !out.contains(name) { out.push(name.clone()) }
+    }
+    .Some(std.text.join(out, ","))
+}
+
+/// `"scopes":[...],"permissions":[...]` as the screen reads them.
+fn grants_json(grants: str) -> str {
+    let all: Vec<str> = []
+    let old: Vec<str> = []
+    for name in grants.split(",") {
+        if name.is_empty() { continue }
+        all.push(std.json.encode(name))
+        if has_grant(OLD_NAMES, name) { old.push(std.json.encode(name)) }
+    }
+    "\"scopes\":[${std.text.join(old, ",")}],\"permissions\":[${std.text.join(all, ",")}]"
+}
+
+/// Permissions request `tag` needs. One this core doesn't know needs the right to act.
+priv fn needs_of(tag: str, payload: str) -> Vec<str> {
+    match tag {
+        "orchestration.dispatchCommand" | "orchestration.launchThread" => return ["orchestration:operate"],
+        "projects.readFile" | "projects.listEntries" | "projects.listIgnoredFiles" | "projects.searchEntries" | "projects.searchContents" => return ["filesystem:read"],
+        "projects.writeFile" => return ["filesystem:write"],
+        // Looking at a sent picture is part of reading the chat. Anything else is a file on the disk.
+        "assets.createUrl" => {
+            let sent = try { std.json.Cursor.new(payload).field("resource")?.str_or("_tag", "")? == "attachment" } catch { _ => false }
+            return [if sent { "orchestration:read" } else { "filesystem:read" }]
+        },
+        "vcs.refreshStatus" | "vcs.refreshBranch" | "vcs.listRefs" | "git.resolvePullRequest" => return ["orchestration:read"],
+        "terminal.observe" | "subscribeTerminalMetadata" => return ["terminal:read"],
+        "server.updateSettings" => return ["settings:write", "providers:manage"],
+        "server.upsertKeybinding" | "server.removeKeybinding" => return ["settings:write"],
+        "server.probe" | "server.getConfig" | "server.getSettings" | "server.refreshProviders" | "server.discoverSourceControl" => return ["orchestration:read"],
+        "server.reportClientActivity" | "server.reportClientError" => return ["orchestration:read"],
+        "subscribeAuthAccess" => return ["access:read"],
+        _ => (),
+    }
+    if tag.starts_with("orchestration.get") || tag.starts_with("orchestration.search") || tag.starts_with("orchestration.subscribe") || tag.starts_with("subscribe") {
+        return ["orchestration:read"]
+    }
+    if tag.starts_with("filesystem.") || tag.starts_with("review.") { return ["filesystem:read"] }
+    if tag.starts_with("vcs.") || tag.starts_with("git.") { return ["source-control:write"] }
+    if tag.starts_with("terminal.") { return ["terminal:operate"] }
+    if tag.starts_with("server.") { return ["environment:maintain"] }
+    ["orchestration:operate"]
+}
+
+/// The first permission `grants` lacks for this request, or "".
+fn missing_grant(grants: str, tag: str, payload: str) -> str {
+    for name in needs_of(tag, payload) { if !has_grant(grants, name) { return name.clone() } }
+    ""
+}
+
+/// The error body of a refused request.
+fn lacking_json(name: str) -> str {
+    let known = if has_grant(OLD_NAMES, name) { name.clone() } else if name == "filesystem:read" || name == "diagnostics:read" { "orchestration:read" } else if name == "terminal:read" { "terminal:operate" } else { "orchestration:operate" }
+    "{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":${std.json.encode("The authenticated token is missing required scope: ${name}.")},\"requiredScope\":${std.json.encode(known)},\"requiredPermission\":${std.json.encode(name)}}"
+}
+
+/// What a browser says it is: its kind of device, its system and its name.
+fn device_of(user_agent: str) -> (str, str, str) {
+    let ua = lower_ascii(user_agent)
+    let kind = if any_in(ua, ["bot", "crawler", "spider", "curl", "wget"]) { "bot" } else if any_in(ua, ["ipad", "tablet"]) { "tablet" } else if any_in(ua, ["iphone", "mobile"]) { "mobile" } else { "desktop" }
+    let os = if any_in(ua, ["iphone", "ipad", "ipod"]) { "iOS" } else if any_in(ua, ["android"]) { "Android" } else if any_in(ua, ["mac os x", "macintosh"]) { "macOS" } else if any_in(ua, ["windows nt"]) { "Windows" } else if any_in(ua, ["linux"]) { "Linux" } else { "" }
+    let browser = if any_in(ua, ["edg/", "edge/", "edga/", "edgios/"]) { "Edge" } else if any_in(ua, ["opr/", "opios/"]) { "Opera" } else if any_in(ua, ["firefox/", "fxios/"]) { "Firefox" } else if any_in(ua, ["electron/"]) { "Electron" } else if any_in(ua, ["chrome/", "crios/"]) { "Chrome" } else if any_in(ua, ["safari/"]) { "Safari" } else { "" }
+    (kind, os, browser)
+}
+
+priv fn any_in(text: str, words: Vec<str>) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+priv fn lower_ascii(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

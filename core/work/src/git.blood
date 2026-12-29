@@ -1,0 +1,397 @@
+/// Repository discovery via `.git` files and safe Git subprocess execution.
+namespace work
+
+/// Well-known SHA-1 empty tree object ID, used to diff unborn HEAD repos cleanly.
+pub const EMPTY_TREE_OID: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+/// Metadata discovered directly from `.git` without spawning a subprocess.
+pub struct RepoInfo {
+    /// Absolute worktree root (directory containing `.git`).
+    pub root: str,
+    /// Absolute per-worktree git directory (`.git` or target of `gitdir:`).
+    pub git_dir: str,
+    /// Absolute common git directory (`commondir` target or `git_dir`).
+    pub common_dir: str,
+    /// Current branch name if HEAD is symbolic (`refs/heads/...`), else `None` (detached).
+    pub branch: Option<str>,
+    /// Commit OID from HEAD when detached (or `None` when unborn/symbolic).
+    pub head_oid: Option<str>,
+    /// Whether HEAD is unborn (points at a branch with no commits yet).
+    pub is_repo_at_root: bool,
+    /// Whether at least one `[remote "..."]` section exists in config.
+    pub has_primary_remote: bool,
+    /// Primary remote name (`origin` if present, else first remote configured).
+    pub primary_remote: Option<str>,
+    /// Default branch name if known from `refs/remotes/<primary>/HEAD` or `packed-refs`.
+    pub default_branch: Option<str>,
+    /// Base ref string for branch comparisons (e.g. `origin/main` or `main`), if known.
+    pub default_base_ref: Option<str>,
+}
+
+/// Checks whether `name` is safe to place in a git ref segment (`refs/blood-core/<thread>/...`).
+pub fn validate_ref_segment(name: str, label: str) fails { WorkError } {
+    if name.is_empty() {
+        fail make_error(.BadInput, "$label cannot be empty")
+    }
+    if name.starts_with(".") || name.ends_with(".") || name.ends_with(".lock") {
+        fail make_error(.BadInput, "invalid $label for git ref")
+    }
+    if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains("@{") {
+        fail make_error(.BadInput, "invalid $label for git ref")
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' {
+            fail make_error(.BadInput, "invalid character in $label")
+        }
+    }
+}
+
+/// Checks whether a caller-supplied ref or revision string is safe to pass to Git.
+pub fn validate_git_ref(name: str) fails { WorkError } {
+    if name.is_empty() || name.starts_with("-") || name.contains("..") || name.contains("@{") {
+        fail make_error(.BadInput, "invalid git ref '$name'")
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b <= 31u8 || b == 127u8 || b == ' ' || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            fail make_error(.BadInput, "invalid character in git ref '$name'")
+        }
+    }
+}
+
+/// Validates a commit/merge-base OID (40 or 64 lowercase hex chars) or `"HEAD"`.
+pub fn validate_merge_base(value: str) -> bool {
+    if value == "HEAD" { return true }
+    let n: u64 = value.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for i in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Finds the enclosing Git repository by walking upward for `.git`. Zero subprocesses.
+pub fn find_repo(cwd: str) -> Option<RepoInfo> needs { std.sys.Fs } fails { WorkError } {
+    let start: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        e => fail io_error("resolve '$cwd'", e),
+    }
+    let cur: str = start.clone()
+    loop {
+        let dot_git: str = std.path.join(cur, ".git")
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(dot_git)?)
+        } catch {
+            e => {
+                if e.kind is std.sys.IoKind.NotFound || e.kind is std.sys.IoKind.NotDir {
+                    Option.None
+                } else {
+                    fail io_error("stat '$dot_git'", e)
+                }
+            },
+        }
+        match st_opt {
+            .Some(st) => {
+                let git_dir: str = if st.kind is std.sys.FileKind.Dir {
+                    dot_git
+                } else if st.kind is std.sys.FileKind.File {
+                    let text: str = try {
+                        std.sys.Fs.read_text(dot_git)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail make_error(.IoFailed, "read '$path': ${std.text.show(kind)}"),
+                        std.Malformed { .. } => return .None,
+                    }
+                    let t: str = text.trim()
+                    if !t.starts_with("gitdir:") { return .None }
+                    let raw_target: str = t[7u64..t.len()].clone().trim()
+                    if raw_target.is_empty() { return .None }
+                    let joined: str = if raw_target.starts_with("/") {
+                        raw_target
+                    } else {
+                        std.path.join(cur, raw_target)
+                    }
+                    try {
+                        std.sys.Fs.resolve(joined)?
+                    } catch {
+                        e => fail io_error("resolve gitdir '$joined'", e),
+                    }
+                } else if st.kind is std.sys.FileKind.Symlink {
+                    try {
+                        std.sys.Fs.resolve(dot_git)?
+                    } catch {
+                        std.sys.IoError { .. } => return .None,
+                    }
+                } else {
+                    return .None
+                }
+                let common_dir: str = resolve_common_dir(git_dir)
+                let (branch, head_oid) = read_head_file(git_dir)
+                let (has_remote, primary_remote) = read_primary_remote(common_dir)
+                let (default_branch, default_base_ref) = read_default_branch(common_dir, primary_remote.clone())
+                return .Some(RepoInfo {
+                    root: cur.clone(),
+                    git_dir,
+                    common_dir,
+                    branch,
+                    head_oid,
+                    is_repo_at_root: cur == start,
+                    has_primary_remote: has_remote,
+                    primary_remote,
+                    default_branch,
+                    default_base_ref,
+                })
+            },
+            .None => (),
+        }
+        let parent: str = try {
+            std.path.parent(cur)?
+        } catch {
+            NotFound {} => return .None,
+        }
+        if parent == cur { return .None }
+        cur = parent
+    }
+}
+
+priv fn resolve_common_dir(git_dir: str) -> str needs { std.sys.Fs } {
+    let cd_path: str = std.path.join(git_dir, "commondir")
+    let text: str = try {
+        std.sys.Fs.read_text(cd_path)?
+    } catch {
+        std.sys.IoError { .. } => return git_dir.clone(),
+        std.Malformed { .. } => return git_dir.clone(),
+    }
+    let rel: str = text.trim()
+    if rel.is_empty() { return git_dir.clone() }
+    let full: str = if rel.starts_with("/") { rel } else { std.path.join(git_dir, rel) }
+    try {
+        std.sys.Fs.resolve(full)?
+    } catch {
+        std.sys.IoError { .. } => git_dir.clone(),
+    }
+}
+
+priv fn read_head_file(git_dir: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let head_path: str = std.path.join(git_dir, "HEAD")
+    let text: str = try {
+        std.sys.Fs.read_text(head_path)?
+    } catch {
+        std.sys.IoError { .. } => return (.None, .None),
+        std.Malformed { .. } => return (.None, .None),
+    }
+    let line: str = text.trim()
+    if line.starts_with("ref:") {
+        let target: str = line[4u64..line.len()].clone().trim()
+        if target.starts_with("refs/heads/") {
+            return (.Some(target[11u64..target.len()].clone()), .None)
+        }
+        return (.None, .None)
+    }
+    if line.len() >= 40u64 {
+        return (.None, .Some(line))
+    }
+    (.None, .None)
+}
+
+/// Parses `[remote "name"]` sections from `.git/config` without spawning git.
+priv fn read_primary_remote(common_dir: str) -> (bool, Option<str>) needs { std.sys.Fs } {
+    let cfg_path: str = std.path.join(common_dir, "config")
+    let text: str = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => return (false, .None),
+        std.Malformed { .. } => return (false, .None),
+    }
+    let first: Option<str> = .None
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if t.starts_with("[remote \"") && t.ends_with("\"]") && t.len() > 11u64 {
+            let name: str = t[9u64..(t.len() - 2u64)].clone()
+            if name == "origin" {
+                return (true, .Some("origin"))
+            }
+            if first.is_none() && !name.is_empty() {
+                first = .Some(name)
+            }
+        }
+    }
+    match first {
+        .Some(name) => (true, .Some(name)),
+        .None => (false, .None),
+    }
+}
+
+priv fn read_default_branch(common_dir: str, primary_remote: Option<str>) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    match primary_remote {
+        .Some(remote) => {
+            let sym_path: str = std.path.join(common_dir, "refs/remotes/$remote/HEAD")
+            let text_opt: Option<str> = try {
+                Option.Some(std.sys.Fs.read_text(sym_path)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+            match text_opt {
+                .Some(text) => {
+                    let line: str = text.trim()
+                    let prefix: str = "ref: refs/remotes/$remote/"
+                    if line.starts_with(prefix) {
+                        let br: str = line[prefix.len()..line.len()].clone()
+                        if !br.is_empty() {
+                            return (.Some(br.clone()), .Some("$remote/$br"))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    // Fall back to local `main` or `master` only when unambiguous and no remote HEAD symref exists.
+    let has_main: bool = ref_exists_on_disk(common_dir, "refs/heads/main")
+    let has_master: bool = ref_exists_on_disk(common_dir, "refs/heads/master")
+    if has_main && !has_master {
+        return (.Some("main"), .None)
+    }
+    if has_master && !has_main {
+        return (.Some("master"), .None)
+    }
+    (.None, .None)
+}
+
+priv fn ref_exists_on_disk(common_dir: str, ref_name: str) -> bool needs { std.sys.Fs } {
+    let loose: str = std.path.join(common_dir, ref_name)
+    let loose_ok: bool = try {
+        std.sys.Fs.exists(loose)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if loose_ok { return true }
+    let packed: str = std.path.join(common_dir, "packed-refs")
+    let text: str = try {
+        std.sys.Fs.read_text(packed)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    text.contains(" $ref_name\n") || text.ends_with(" $ref_name")
+}
+
+/// Checks whether a local or remote ref exists using loose ref files or `packed-refs`.
+pub fn ref_exists_fast(common_dir: str, ref_name: str) -> bool needs { std.sys.Fs } {
+    ref_exists_on_disk(common_dir, ref_name)
+}
+
+/// Builds a Git command with repo-redirecting env vars stripped and hooks disabled.
+pub fn git_command(dir: str, index_file: str, optional_locks_off: bool, extra_env: [str], args: [str]) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"] {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, name)
+    }
+    std.sys.arg(mut cmd, "LC_ALL=C")
+    std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
+    if !index_file.is_empty() {
+        std.sys.arg(mut cmd, "GIT_INDEX_FILE=$index_file")
+    }
+    for i in 0u64..extra_env.len {
+        std.sys.arg(mut cmd, extra_env[i])
+    }
+    std.sys.arg(mut cmd, "git")
+    if optional_locks_off {
+        std.sys.arg(mut cmd, "--no-optional-locks")
+    }
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.splitIndex=false")
+    for i in 0u64..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, dir)
+    cmd
+}
+
+/// Runs Git and returns raw stdout/stderr/exit/truncated without failing on non-zero exit.
+pub fn run_git_raw(dir: str, index_file: str, optional_locks_off: bool, extra_env: [str], args: [str], limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { WorkError } {
+    let cmd: std.sys.Command = git_command(dir, index_file, optional_locks_off, extra_env, args)
+    try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        e => fail io_error("run git", e),
+    }
+}
+
+/// Runs Git for a read-only command (`--no-optional-locks`) and fails on non-zero exit.
+pub fn run_git_read_bytes(dir: str, args: [str], limit: u64, what: str) -> (Vec<u8>, bool) needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(dir, "", true, [], args, limit)?
+    if !out.truncated && !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure(what, out.status, why)
+    }
+    (out.stdout, out.truncated)
+}
+
+/// Runs Git for a mutating/plumbing command and fails on non-zero exit.
+pub fn run_git_write(dir: str, index_file: str, extra_env: [str], args: [str], what: str) -> str needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(dir, index_file, false, extra_env, args, 0u64)?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure(what, out.status, why)
+    }
+    std.sys.decode_utf8_lossy(out.stdout)
+}
+
+pub fn is_not_repo_stderr(stderr: [u8]) -> bool {
+    let s: str = std.text.from_utf8_lossy(stderr)
+    s.contains("not a git repository")
+}
+
+pub fn git_failure(what: str, status: std.sys.Exit, why: str) -> WorkError {
+    if status is .Code(127) {
+        return make_error(.GitFailed, "git is not installed")
+    }
+    let trimmed: str = why.trim()
+    if trimmed.contains("not a git repository") {
+        return make_error(.NotARepo, "not a git repository")
+    }
+    make_error(.GitFailed, "git couldn't $what: $trimmed")
+}
+
+/// Splits `data` on NUL bytes (`0u8`), dropping a trailing empty record after the last NUL.
+pub fn split_nul(data: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let start: u64 = 0u64
+    for i in 0u64..data.len {
+        if data[i] == 0u8 {
+            parts.push(data[start..i].to_vec())
+            start = i + 1u64
+        }
+    }
+    if start < data.len {
+        parts.push(data[start..data.len].to_vec())
+    }
+    parts
+}
+
+/// Parses a decimal unsigned integer from ASCII bytes; returns `None` for `-` (binary) or invalid input.
+pub fn parse_u64_ascii(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        v = v.saturating_mul(10u64).saturating_add((b - '0').to_u64())
+    }
+    .Some(v)
+}
+
+/// Formats bytes as lowercase hexadecimal.
+pub fn hex_lower(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}

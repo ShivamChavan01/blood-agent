@@ -1,0 +1,265 @@
+/// Starts the core: `core --client DIR [--port N] [--data DIR] [--templates DIR] [--cwd DIR]`.
+/// `--cwd` is a project folder to start with.
+namespace coreapp
+
+/// Enough for Git work to overlap. They sleep while there is nothing to do.
+const WORKERS: u64 = 3u64
+const LONG_WORKERS: u64 = 2u64
+
+struct Options {
+    port: u16,
+    client: str,
+    data: str,
+    templates: str,
+    cwd: str,
+    claude: str,
+    codex: str,
+    agy: str,
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let options: Options = read_options()
+    if options.client.is_empty() {
+        std.sys.Stdio.eprintln("usage: core --client DIR [--port N] [--data DIR] [--templates DIR] [--cwd DIR]")
+        return 2u8
+    }
+    try {
+        provide { pty.PtySys, std.os.Libc } { start(options)? }
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => failed("$path: ${std.text.show(kind)}"),
+        std.Malformed { .. } => failed("a file in the templates folder isn't valid text"),
+        std.os.Errno { code } => failed("system error $code"),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("The core couldn't start: $why")
+    1u8
+}
+
+priv fn read_options() -> Options needs { std.sys.Host, std.sys.Threads } {
+    let home: str = std.sys.Env.var("HOME") ?? "/"
+    let o: Options = Options { port: 4890u16, client: "", data: std.path.join(home, ".blood-core"), templates: "app/data", cwd: home, claude: "claude", codex: "codex", agy: "agy" }
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        let value: str = args[i + 1u64].clone()
+        match args[i] {
+            "--port" => o.port = (std.num.parse_u64(value) ?? 4890u64).to_u16(),
+            "--client" => o.client = value,
+            "--data" => o.data = value,
+            "--templates" => o.templates = value,
+            "--codex" => o.codex = value,
+            "--agy" => o.agy = value,
+            "--claude" => o.claude = value,
+            "--cwd" => o.cwd = value,
+            _ => (),
+        }
+        i += 2u64
+    }
+    o
+}
+
+priv fn start(options: Options) needs { std.sys.Host, std.sys.Threads, pty.PtySys, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    // First, so every thread started below leaves these signals to the watcher.
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Term, .Int, .Hup])?
+    let own: Options = options.clone()
+    let ready: Ready = try {
+        prepare(mut own)?
+    } catch {
+        e => {
+            let _ = try std.sys.Signals.close(move signals)
+            fail e
+        },
+    }
+    run(move ready, move signals)?
+}
+
+/// Everything set up and listening, but not serving yet.
+linear struct Ready {
+    owner: Owner,
+    events: std.sync.Channel<shape.Event>,
+    jobs: std.sync.Channel<Job>,
+    long_jobs: std.sync.Channel<Job>,
+    tools: Tools,
+    shelf: Shelf,
+    server: link.BoundLink,
+    handle: http.ServerHandle,
+}
+
+priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Threads, pty.PtySys, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    std.sys.Fs.make_dir_all(options.data)?
+    options.data = std.sys.Fs.resolve(options.data) ?? options.data
+    let id = environment_id(options.data)?
+    // Each takes a moment, so they are asked at the same time.
+    let claude_version = ask_version(options.claude)
+    let codex_version = ask_version(options.codex)
+    let antigravity_version = cli_version(options.agy)
+    let place: Place = Place {
+        data_dir: options.data.clone(),
+        home: std.sys.Env.var("HOME") ?? "/",
+        cwd: options.cwd.clone(),
+        host: "blood-core",
+        environment_id: id,
+        claude_version: told_version(move claude_version),
+        codex_version: told_version(move codex_version),
+        antigravity_version,
+    }
+    let fixed: Fixed = Fixed.load(options.templates, place)?
+    fixed.set_antigravity((try std.sys.Fs.read_text(models_file(options.data))).ok() ?? "", "")
+    fixed.set_editors(work.available_editors())
+    let chosen: settings.Settings = try { settings.Settings.open(options.data, fixed.defaults)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            fail std.sys.IoError { kind: .Invalid, path: std.path.join(options.data, "settings.json") }
+        },
+    }
+
+    let store: chat.Chat = open_chats(options)?
+    let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
+    let hub: link.Hub = link.Hub.new()
+    let config: link.Config = link.Config { port: options.port, client_dir: options.client.clone(), environment_json: fixed.environment.clone(), data_dir: options.data.clone() }
+    let (server, handle) = try {
+        link.bind(config, events.sink(), hub.share())?
+    } catch {
+        e => {
+            store.close()
+            std.sync.Channel.release(move events)
+            hub.release()
+            fail e
+        },
+    }
+    fixed.set_cookie(hub.cookie_name())
+    let _ = try std.sys.Stdio.write_out("http://127.0.0.1:${handle.port()}/pair#token=${hub.pairing_token()}\n")
+
+    let attachments: str = std.path.join(options.data, "attachments")
+    let agents: agent.Config = agent.Config.new()
+    agents.attachments_dir = attachments.clone()
+    // An agent that changes over is pointed to these.
+    agents.readable = [attachments.clone(), std.path.join(options.data, "earlier")]
+    if !options.claude.is_empty() { agents.command = [options.claude.clone()] }
+    let fleet: agent.Fleet = try {
+        agent.Fleet.new(move agents, events.sink())?
+    } catch {
+        e => {
+            store.close()
+            std.sync.Channel.release(move events)
+            hub.release()
+            server.close()
+            handle.release()
+            fail e
+        },
+    }
+    let config = codex.Config.new()
+    config.command = [options.codex.clone()]
+    config.attachments_dir = attachments.clone()
+    let codex_fleet = try {
+        codex.Fleet.new(move config, events.sink())?
+    } catch {
+        e => {
+            store.close()
+            fleet.close()
+            events.release()
+            hub.release()
+            server.close()
+            handle.release()
+            fail e
+        },
+    }
+    let others = acp.Config.new()
+    others.command = [options.agy.clone()]
+    others.attachments_dir = attachments
+    let acp_fleet = try {
+        acp.Fleet.new(move others, events.sink())?
+    } catch {
+        e => {
+            store.close()
+            fleet.close()
+            codex_fleet.close()
+            events.release()
+            hub.release()
+            server.close()
+            handle.release()
+            fail e
+        },
+    }
+    let terms: term.Terms = try {
+        term.Terms.new(events.sink())?
+    } catch {
+        e => {
+            store.close()
+            fleet.close()
+            codex_fleet.close()
+            acp_fleet.close()
+            std.sync.Channel.release(move events)
+            hub.release()
+            server.close()
+            handle.release()
+            fail e
+        },
+    }
+    let files: attach.Store = server.files()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let long_jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let worktrees: str = std.path.join(options.data, "worktrees")
+    let tools: Tools = Tools { claude: if options.claude.is_empty() { "claude" } else { options.claude.clone() }, worktrees: worktrees.clone(), data: options.data.clone(), env: known_env() }
+    let shelf: Shelf = Shelf.new(files)
+    let owner: Owner = Owner {
+        hub, fixed, config: Config.new(move chosen), folders: Folders.new(), chats: Chats.new(move store, move fleet, move codex_fleet, move acp_fleet, worktrees, move files, long_jobs.sink()),
+        terms, jobs: jobs.sink(), long_jobs: long_jobs.sink(), making: [], events: events.sink(),
+    }
+    Ready { owner, events, jobs, long_jobs, tools, shelf, server, handle }
+}
+
+priv fn open_chats(options: Options) -> chat.Chat needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path: str = std.path.join(options.data, "core.db")
+    let store: chat.Chat = try {
+        chat.Chat.open(path, wall_ms())?
+    } catch {
+        _ => fail std.sys.IoError { kind: .Invalid, path },
+    }
+    store.attachments_dir = std.path.join(options.data, "attachments")
+    store.earlier_dir = std.path.join(options.data, "earlier")
+    if !options.cwd.is_empty() {
+        let _ = try { store.add_project(options.cwd, std.path.file_name(options.cwd) ?? options.cwd, wall_ms())? } catch { _ => "" }
+    }
+    store
+}
+
+priv fn environment_id(data: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path: str = std.path.join(data, "environment-id")
+    let saved: str = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if saved.trim().len() == 36u64 { return saved.trim() }
+    let id: str = std.text.show(std.Uuid.v4()?)
+    std.sys.Fs.write(path, std.bytes.of_str(id))?
+    id
+}
+
+/// The version, or the thread finding it.
+priv fn ask_version(program: str) -> Result<std.sys.Thread<str>, str> needs { std.sys.Process, std.sys.Threads } {
+    match std.sys.Thread.spawn(program.clone(), { move p => cli_version(p) }) {
+        .Ok(thread) => .Ok(move thread),
+        .Err(failure) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failure
+            .Err(cli_version(arg))
+        },
+    }
+}
+
+priv fn told_version(move asked: Result<std.sys.Thread<str>, str>) -> str {
+    match move asked {
+        .Ok(thread) => std.sys.Thread.join(move thread),
+        .Err(version) => version,
+    }
+}
+
+priv fn cli_version(program: str) -> str needs { std.sys.Process } {
+    let command: std.sys.Command = std.sys.command(program)
+    std.sys.arg(mut command, "--version")
+    let out: Option<std.sys.BytesOutput> = try std.sys.run_bytes(command, 4096u64)
+    match out {
+        .Some(o) if o.status is .Code(0) => std.sys.decode_utf8_lossy(o.stdout).trim().replace("codex-cli ", "").split(" ")[0].trim(),
+        _ => "unknown",
+    }
+}

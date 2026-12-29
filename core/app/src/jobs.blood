@@ -1,0 +1,218 @@
+/// Slow work (Git, files) done away from the owner thread. A few workers take jobs from one
+/// channel, sleep while there are none, and send the result back to the owner as an event.
+namespace coreapp
+
+/// What jobs need besides their own fields.
+pub struct Tools {
+    /// The program that writes commit messages.
+    pub claude: str,
+    /// Where worktrees go when the screen names no folder.
+    pub worktrees: str,
+    /// Where the core keeps its own files.
+    pub data: str,
+    /// The environment variables that matter for finding and opening programs.
+    pub env: Vec<(str, str)>,
+}
+
+/// Only the main thread may read the environment, so workers get a copy of what they need.
+priv layer KnownEnv(known: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..known.len() { if known[i].0 == name { return .Some(known[i].1.clone()) } }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..known.len() { if known[i].0 == name { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(known[i].1))) } }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "blood-core" }
+}
+
+pub fn known_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let found: Vec<(str, str)> = []
+    for name in ["HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY"] {
+        if std.sys.Env.var(name) is .Some(value) { found.push((name.clone(), value)) }
+    }
+    found
+}
+
+/// What the workers share.
+pub struct Shelf {
+    pub files: attach.Store,
+    /// Held while saving a file, so two saves made from the same text can't both replace it.
+    pub saving: std.sync.Shared<std.sync.Mutex<u8>>,
+}
+
+pub fn Shelf.new(files: attach.Store) -> Shelf { Shelf { files: files.share(), saving: std.sync.Shared.new_mutex(0u8) } }
+
+pub fn Shelf.share(s: Shelf) -> Shelf { Shelf { files: s.files.share(), saving: s.saving.share() } }
+
+pub fn Shelf.release(move s: Shelf) {
+    let Shelf { files, saving } = move s
+    files.release()
+    std.sync.Shared.release_mutex(move saving)
+}
+
+pub enum Job {
+    /// Answer a client's request.
+    Ask { conn: u64, id: u64, tag: str, payload: str },
+    /// Read the Git state of a folder. The result comes back with `conn` 0, which no client has.
+    Look { cwd: str, token: u64 },
+    /// Answer a request for the changes between two snapshots of a thread.
+    Diff { conn: u64, id: u64, cwd: str, thread: str, from: u64, to: u64 },
+    Worktree { thread: str, cwd: str, base: str, branch: str, root: str },
+    Restore { thread: str, cwd: str, ordinal: u64 },
+    Reject { thread: str, reason: str },
+    /// Ask the AI for a better name than `old`.
+    Title { thread: str, request: str, cwd: str, old: str, text: str },
+    /// Save a snapshot of the project after a turn.
+    Snapshot { thread: str, cwd: str, ordinal: u64 },
+}
+
+/// Whether a request is answered by a worker.
+pub fn is_slow(tag: str) -> bool {
+    match tag {
+        "projects.readFile" | "projects.listEntries" | "projects.searchEntries" | "review.getDiffPreview" | "vcs.refreshStatus" | "vcs.listRefs" => true,
+        "projects.writeFile" | "projects.searchContents" | "projects.listIgnoredFiles" | "projects.createNew" | "projects.ensureScratch" => true,
+        "filesystem.browse" | "filesystem.getMetadata" | "shell.openInEditor" => true,
+        "attachments.createUploadUrl" | "attachments.delete" | "assets.persistChatAttachments" | "assets.createUrl" => true,
+        "vcs.createRef" | "vcs.switchRef" | "vcs.init" | "vcs.createWorktree" | "vcs.removeWorktree" => true,
+        _ => is_long(tag),
+    }
+}
+
+/// Work that waits for the network, a hook or an AI. It has its own workers, so it can never hold
+/// up the snapshot that ends a turn.
+pub fn is_long(tag: str) -> bool {
+    match tag {
+        "git.runStackedAction" | "git.resolvePullRequest" | "git.preparePullRequestThread" | "vcs.pull" => true,
+        _ => false,
+    }
+}
+
+priv fn answer(tag: str, payload: str, tools: Tools) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
+    match tag {
+        "projects.readFile" => work.read_file(payload)?,
+        "projects.listEntries" => work.list_entries(payload)?,
+        "projects.searchEntries" => work.search_entries(payload)?,
+        "projects.searchContents" => work.search_contents(payload)?,
+        "projects.listIgnoredFiles" => work.list_ignored_files(payload)?,
+        "projects.createNew" => work.create_new_project(with_field(payload, "projectsRoot", std.path.join(tools.data, "projects")))?,
+        "projects.ensureScratch" => work.ensure_scratch(with_field(payload, "dataDir", tools.data))?,
+        "filesystem.browse" => work.browse(payload)?,
+        "filesystem.getMetadata" => work.metadata(payload)?,
+        "shell.openInEditor" => work.open_in_editor(payload)?,
+        "review.getDiffPreview" => work.diff_preview(payload)?,
+        "vcs.refreshStatus" => work.refresh_status(text_field(payload, "cwd"), payload)?,
+        "vcs.listRefs" => work.list_refs(text_field(payload, "cwd"), payload)?,
+        "vcs.createRef" => work.create_ref(payload)?,
+        "vcs.switchRef" => work.switch_ref(payload)?,
+        "vcs.pull" => work.pull(payload)?,
+        "vcs.createWorktree" => work.add_worktree(payload, tools.worktrees)?,
+        "vcs.init" => { let _ = work.init(payload)?; "null" },
+        "vcs.removeWorktree" => { let _ = work.remove_worktree(payload)?; "null" },
+        "git.resolvePullRequest" => work.resolve_pull_request(payload)?,
+        "git.preparePullRequestThread" => work.prepare_pull_request_thread(payload, tools.worktrees)?,
+        _ => fail work.WorkError { kind: .BadInput, message: "'$tag' isn't available yet" },
+    }
+}
+
+/// A text field of a JSON object, or "" when it is missing.
+pub fn text_field(payload: str, name: str) -> str {
+    let found: Option<str> = try { std.json.Cursor.new(payload).opt_str(name)? } catch { _ => .None }
+    found ?? ""
+}
+
+/// The JSON object `payload` with one more text field in front.
+priv fn with_field(payload: str, name: str, value: str) -> str {
+    let rest: str = payload.trim()
+    let inside: str = if rest.starts_with("{") { rest[1u64..rest.len()].trim() } else { "}" }
+    "{\"$name\":${std.json.encode(value)}${if inside.starts_with("}") { "" } else { "," }}$inside"
+}
+
+/// Requests about images and other attached files. Nothing when `tag` is about something else.
+priv fn attached(tag: str, payload: str, files: attach.Store) -> Option<attach.RpcReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match tag {
+        "attachments.createUploadUrl" => .Some(files.create_upload_url(payload, wall_ms(), false)),
+        "attachments.delete" => .Some(files.delete_pending(payload)),
+        "assets.persistChatAttachments" => .Some(files.persist_chat_attachments(payload)),
+        "assets.createUrl" => files.create_asset_url(payload, wall_ms()),
+        _ => .None,
+    }
+}
+
+/// Answers one request that needs a worker.
+priv fn ask(conn: u64, id: u64, tag: str, payload: str, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Event>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
+    if tag == "git.runStackedAction" {
+        // Its steps are shown as they happen. The last one holds the result.
+        let _ = work.run_action(payload, work.Writer.new([tools.claude.clone()])) { step =>
+            let _ = sink.send(shape.Event.Stream { conn, id, values: "[$step]" })
+        }?
+        return "null"
+    }
+    if tag == "projects.writeFile" {
+        let saved: Result<str, work.WorkError> = std.sync.Shared.with_mutex(shelf.saving) { mut _held =>
+            try { Result.Ok(work.write_file(payload)?) } catch { e => Result.Err(e) }
+        }
+        return saved?
+    }
+    answer(tag, payload, tools)?
+}
+
+pub fn number_field(payload: str, name: str) -> u64 {
+    let found: Option<u64> = try { Option.Some(std.json.Cursor.new(payload).field(name)?.as_u64()?) } catch { _ => .None }
+    found ?? 0u64
+}
+
+/// One job, start to finish. Every job sends exactly one event, also when it fails.
+pub fn do_job(job: Job, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let event: shape.Event = match job {
+        .Ask { conn, id, tag, payload } => match attached(tag, payload, shelf.files) {
+            .Some(reply) => shape.Event.Done { conn, id, body: reply.body, failed: !reply.ok },
+            .None => try {
+                shape.Event.Done { conn, id, body: ask(conn, id, tag, payload, tools, shelf, sink)?, failed: false }
+            } catch {
+                e => shape.Event.Done { conn, id, body: failure(tag, payload, e), failed: true },
+            },
+        },
+        .Diff { conn, id, cwd, thread, from, to } => try {
+            shape.Event.Done { conn, id, body: work.turn_diff(cwd, thread, from, to)?, failed: false }
+        } catch {
+            e => shape.Event.Done { conn, id, body: e.message, failed: true },
+        },
+        .Look { cwd, token } => try {
+            shape.Event.Done { conn: 0u64, id: token, body: work.look(cwd)?, failed: false }
+        } catch {
+            e => shape.Event.Done { conn: 0u64, id: token, body: e.message, failed: true },
+        },
+        .Reject { thread, reason } => shape.Event.Agent {
+            thread: thread.clone(), driver: "", event: .Finished { outcome: .Failed, error: reason.clone(), input_tokens: 0, output_tokens: 0 },
+        },
+        .Title { thread, request, cwd, old, text } => shape.Event.Titled {
+            thread: thread.clone(), request: request.clone(),
+            title: work.generate_title(work.Writer.new([tools.claude.clone(), "--model", "haiku"]), cwd, old, text) ?? "",
+        },
+        .Worktree { thread, cwd, base, branch, root } => try {
+            let path = work.create_worktree(cwd, root, thread, base, branch)?
+            shape.Event.WorktreeReady { thread: thread.clone(), path, branch: branch.clone(), error: "" }
+        } catch {
+            e => shape.Event.WorktreeReady { thread: thread.clone(), path: "", branch: branch.clone(), error: e.message },
+        },
+        .Restore { thread, cwd, ordinal } => try {
+            work.restore(cwd, thread, ordinal)?
+            shape.Event.Restored { thread: thread.clone(), ordinal, error: "" }
+        } catch {
+            e => shape.Event.Restored { thread: thread.clone(), ordinal, error: e.message },
+        },
+        .Snapshot { thread, cwd, ordinal } => try {
+            let got: work.CaptureResult = work.capture(cwd, thread.clone(), ordinal)?
+            shape.Event.Captured { thread: thread.clone(), ordinal, commit: got.commit, files: got.files }
+        } catch {
+            // Projects without Git have no snapshots. The turn still has to be closed.
+            _ => shape.Event.Captured { thread: thread.clone(), ordinal, commit: "", files: "[]" },
+        },
+    }
+    let _ = sink.send(event)
+}

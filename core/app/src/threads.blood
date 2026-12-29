@@ -1,0 +1,147 @@
+/// Which thread does what: the caller's runs the network, one is the owner, and a few do slow work.
+namespace coreapp
+
+linear struct OwnerArg {
+    owner: Owner,
+    events: std.sync.Channel<shape.Event>,
+}
+
+struct WorkerArg {
+    jobs: std.sync.Shared<std.sync.Channel<Job>>,
+    tools: Tools,
+    shelf: Shelf,
+    events: std.sync.Sink<shape.Event>,
+}
+
+linear struct StopArg {
+    signals: std.sys.SignalWatcher,
+    handle: http.ServerHandle,
+}
+
+/// Runs until the server ends or someone asks the program to stop (Ctrl-C, `kill`, a closed
+/// terminal), so chats are saved and no agent is left behind.
+priv fn run(move ready: Ready, move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let Ready { owner, events, jobs, long_jobs, tools, shelf, server, handle } = move ready
+    match std.sys.Thread.spawn(move StopArg { signals, handle }, { move a => stop_thread(move a) }) {
+        .Ok(t) => {
+            let ran = try run_threads(move owner, move events, move jobs, move long_jobs, tools, move shelf, move server)
+            // Wakes the thread if the server ended by itself. It reads the signal, so nothing dies.
+            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(.Term))
+            let _ = try std.sys.Signals.close(std.sys.Thread.join(move t))
+            ran?
+        },
+        .Err(e) => {
+            let StopArg { signals: w, handle: h } = move e.arg
+            h.release()
+            let _ = try std.sys.Signals.close(move w)
+            owner.close()
+            events.release()
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move long_jobs)
+            shelf.release()
+            server.close()
+            fail e.error
+        },
+    }
+}
+
+/// Gives the watcher back, so it is closed only when no other thread is left.
+priv fn stop_thread(move a: StopArg) -> std.sys.SignalWatcher needs { std.sys.Process } {
+    let StopArg { signals, handle } = move a
+    provide { std.sys.Signals.Live } {
+        loop {
+            match try std.sys.Signals.wait(signals, .None) {
+                .Ok(.None) => continue,
+                _ => break,
+            }
+        }
+    }
+    handle.shutdown()
+    handle.release()
+    signals
+}
+
+/// Runs until the server is shut down, then ends every thread in order.
+priv fn run_threads(move owner: Owner, move events: std.sync.Channel<shape.Event>, move jobs: std.sync.Channel<Job>, move long_jobs: std.sync.Channel<Job>, tools: Tools, move shelf: Shelf, move server: link.BoundLink) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let to_owner: std.sync.Sink<shape.Event> = events.sink()
+    let queue: std.sync.Shared<std.sync.Channel<Job>> = std.sync.Shared.new(move jobs)
+    let long_queue: std.sync.Shared<std.sync.Channel<Job>> = std.sync.Shared.new(move long_jobs)
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let long_threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for i in 0u64..WORKERS + LONG_WORKERS {
+        let long: bool = i >= WORKERS
+        let arg: WorkerArg = WorkerArg { jobs: if long { long_queue.share() } else { queue.share() }, tools: tools.clone(), shelf: shelf.share(), events: to_owner.share() }
+        match std.sys.Thread.spawn(move arg, { move a => worker(move a) }) {
+            .Ok(t) => if long { long_threads.push_linear(move t) } else { threads.push_linear(move t) },
+            .Err(e) => release_worker(move e.arg),
+        }
+    }
+    shelf.release()
+    let ran: Result<(), std.sys.IoError> = match std.sys.Thread.spawn(move OwnerArg { owner, events }, { move a => owner_thread(move a) }) {
+        .Ok(t) => {
+            threads.push_linear(move t)
+            provide { std.tasks.PoolTasks } { serve(move server) }
+        },
+        .Err(e) => {
+            let OwnerArg { owner: o, events: ev } = move e.arg
+            o.close()
+            ev.release()
+            server.close()
+            Result.Err(e.error)
+        },
+    }
+    let _ = to_owner.send(shape.Event.Stop)
+    to_owner.release()
+    std.Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    end_long_threads(move long_threads)
+    std.sync.Shared.release_with(move queue) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Shared.release_with(move long_queue) { move ch => std.sync.Channel.release(move ch) }
+    ran?
+}
+
+/// Waits a moment for work such as a push. A push can hang for ever, and by now all chats are saved,
+/// so after that the program just ends.
+priv fn end_long_threads(move threads: Vec<std.sys.Thread<()>>) needs { std.sys.Process, std.sys.Clock } {
+    for _i in 0u64..20u64 {
+        let waiting: bool = false
+        for t in 0u64..threads.len() { if !threads[t].is_finished() { waiting = true } }
+        if !waiting { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.Vec.drain_with(move threads) { move t =>
+        if !t.is_finished() { std.sys.Process.exit(0u8) }
+        std.sys.Thread.join(move t)
+    }
+}
+
+priv fn serve(move server: link.BoundLink) -> Result<(), std.sys.IoError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        server.run()?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+        _ => Result.Ok(()),
+    }
+}
+
+priv fn owner_thread(move a: OwnerArg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let OwnerArg { owner, events } = move a
+    owner.run(events)
+    std.sync.Channel.release(move events)
+}
+
+priv fn worker(move a: WorkerArg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    loop {
+        let got: Option<Job> = std.sync.Shared.with(a.jobs) { ch => (try ch.recv()).ok() }
+        let .Some(job) = got else { break }
+        provide { KnownEnv(a.tools.env) } { do_job(job, a.tools, a.shelf, a.events) }
+    }
+    release_worker(move a)
+}
+
+priv fn release_worker(move a: WorkerArg) {
+    let WorkerArg { jobs, shelf, events, .. } = move a
+    shelf.release()
+    std.sync.Shared.release_with(move jobs) { move ch => std.sync.Channel.release(move ch) }
+    events.release()
+}

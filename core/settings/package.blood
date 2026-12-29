@@ -1,0 +1,8 @@
+/// Server settings and keybindings persisted to `settings.json` and `keybindings.json`.
+Package {
+    name: "settings"
+    src: "src"
+    caps: [.Clock, .Fs]
+    test_caps: [.Env]
+    deps: []
+}

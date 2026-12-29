@@ -1,0 +1,274 @@
+/// Streaming asset serving (`GET`/`HEAD /api/assets/<token>/<name>`) using `http.Outcome.Pull`.
+/// Sends files from disk in 64 KiB pieces, honoring `Range`, `If-None-Match`, `If-Range`,
+/// `nosniff`, and strict Content-Security-Policy headers so SVG/HTML cannot run script on our origin.
+namespace link
+
+priv const ASSET_PULL_CHUNK: u64 = 65_536u64
+
+/// Open file descriptor being streamed by `Outcome.Pull`.
+priv linear struct PullFile {
+    priv id: u64,
+    priv req_id: u64,
+    priv fd: std.os.Fd,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+priv linear struct PullMap {
+    priv next_id: u64,
+    priv files: Vec<PullFile>,
+}
+
+/// Shareable registry of active streaming asset reads, keyed by `http.FlightId`.
+pub struct AssetPulls {
+    priv inner: std.sync.Shared<std.sync.Mutex<PullMap>>,
+}
+
+pub fn AssetPulls.new() -> AssetPulls {
+    let st = PullMap { next_id: 1u64, files: Vec.new_linear<PullFile>() }
+    AssetPulls { inner: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn AssetPulls.share(p: AssetPulls) -> AssetPulls {
+    AssetPulls { inner: std.sync.Shared.share(p.inner) }
+}
+
+pub fn AssetPulls.release(move p: AssetPulls) needs { std.sys.Fs } {
+    let AssetPulls { inner } = move p
+    std.sync.Shared.release_with(move inner) { move mtx =>
+        let st = std.sync.Mutex.into_inner(move mtx)
+        let PullMap { files, .. } = move st
+        std.Vec.drain_with(move files) { move pf =>
+            let PullFile { fd, .. } = move pf
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn take_pull_at(mut files: Vec<PullFile>, idx: u64) -> PullFile fails { std.NotFound } {
+    let last = files.len() - 1u64
+    let tail = files.pop_linear()?
+    if idx < last {
+        std.mem.replace(mut files[idx], move tail)
+    } else {
+        move tail
+    }
+}
+
+priv fn AssetPulls.insert(p: AssetPulls, req_id: u64, move fd: std.os.Fd, pos: u64, remaining: u64) -> http.FlightId {
+    let id = std.sync.Shared.with_mutex(p.inner) { mut st =>
+        let fid = st.next_id
+        st.next_id += 1u64
+        st.files.push_linear(PullFile { id: fid, req_id, fd, pos, remaining })
+        fid
+    }
+    http.FlightId.new(id)
+}
+
+/// Reads the next chunk (up to 64 KiB) for `flight`, closing the fd when finished.
+pub fn AssetPulls.pull(p: AssetPulls, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let fid = flight.raw()
+    let pf_opt: Option<PullFile> = std.sync.Shared.with_mutex(p.inner) { mut st =>
+        let found: i64 = -1i64
+        for i in 0u64..st.files.len() {
+            if st.files[i].id == fid { found = i.to_i64(); break }
+        }
+        if found < 0i64 { return Option.None }
+        (try take_pull_at(mut st.files, found.to_u64())).ok()
+    }
+    let .Some(pf) = pf_opt else { return .Done }
+    if pf.remaining == 0u64 {
+        let PullFile { fd, .. } = move pf
+        std.sys.Fs.close_quiet(move fd)
+        return .Done
+    }
+    let take = if pf.remaining > ASSET_PULL_CHUNK { ASSET_PULL_CHUNK } else { pf.remaining }
+    let PullFile { id, req_id, fd, pos, remaining } = move pf
+    let res = try std.sys.Fs.read_at(fd, pos, take, mut out)
+    match res {
+        .Ok(n) => {
+            if n == 0u64 || n >= remaining {
+                std.sys.Fs.close_quiet(move fd)
+                return if n > 0u64 { .More } else { .Done }
+            }
+            let next_pf = PullFile { id, req_id, fd, pos: pos + n, remaining: remaining - n }
+            std.sync.Shared.with_mutex(p.inner) { mut st =>
+                st.files.push_linear(move next_pf)
+            }
+            .More
+        },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Abort
+        },
+    }
+}
+
+/// Closes any open file handle associated with `req_id` if the client disconnects early.
+pub fn AssetPulls.close_request(p: AssetPulls, req_id: u64) needs { std.sys.Fs } {
+    let pf_opt: Option<PullFile> = std.sync.Shared.with_mutex(p.inner) { mut st =>
+        let found: i64 = -1i64
+        for i in 0u64..st.files.len() {
+            if st.files[i].req_id == req_id { found = i.to_i64(); break }
+        }
+        if found < 0i64 { return Option.None }
+        (try take_pull_at(mut st.files, found.to_u64())).ok()
+    }
+    if move pf_opt is .Some(pf) {
+        let PullFile { fd, .. } = move pf
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn weak_etag(size: u64, modified_ms: i64) -> str {
+    let ms = if modified_ms < 0i64 { 0u64 } else { modified_ms.to_u64() }
+    "W/\"$size-$ms\""
+}
+
+priv fn matches_if_none_match(header: Option<str>, etag: str) -> bool {
+    let .Some(raw) = header else { return false }
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p == "*" || p == etag { return true }
+    }
+    false
+}
+
+priv fn set_head_header(mut head: http.ResponseHead, name: str, value: str) {
+    if value.is_empty() { return }
+    let _ = try head.headers.set(name, value)
+}
+
+priv fn apply_asset_headers(
+    mut head: http.ResponseHead,
+    ah: attach.AssetHeaders,
+    etag: str,
+    last_mod: str,
+    accept_ranges: bool,
+) {
+    set_head_header(mut head, "Content-Type", ah.content_type)
+    set_head_header(mut head, "Cache-Control", ah.cache_control)
+    if ah.nosniff {
+        set_head_header(mut head, "X-Content-Type-Options", "nosniff")
+    }
+    set_head_header(mut head, "Content-Security-Policy", ah.content_security_policy)
+    set_head_header(mut head, "Content-Disposition", ah.content_disposition)
+    set_head_header(mut head, "ETag", etag)
+    set_head_header(mut head, "Last-Modified", last_mod)
+    if accept_ranges {
+        set_head_header(mut head, "Accept-Ranges", "bytes")
+    }
+}
+
+priv fn response_with_asset_headers(
+    status: u16,
+    ah: attach.AssetHeaders,
+    etag: str,
+    last_mod: str,
+    content_range: str,
+    move body: http.Body,
+) -> http.Response {
+    let r = http.Response {
+        status,
+        content_type: ah.content_type.clone(),
+        headers: "",
+        body,
+    }
+    if !ah.cache_control.is_empty() { r = r.with_header("Cache-Control", ah.cache_control) }
+    if ah.nosniff { r = r.with_header("X-Content-Type-Options", "nosniff") }
+    if !ah.content_security_policy.is_empty() { r = r.with_header("Content-Security-Policy", ah.content_security_policy) }
+    if !ah.content_disposition.is_empty() { r = r.with_header("Content-Disposition", ah.content_disposition) }
+    if !etag.is_empty() { r = r.with_header("ETag", etag) }
+    if !last_mod.is_empty() { r = r.with_header("Last-Modified", last_mod) }
+    if !content_range.is_empty() { r = r.with_header("Content-Range", content_range) }
+    r.with_header("Accept-Ranges", "bytes")
+}
+
+/// Extracts `<token>` from `/api/assets/<token>/<name>`.
+pub fn parse_asset_token(raw_path: str) -> Option<str> {
+    let prefix = "${attach.ASSET_ROUTE_PREFIX}/"
+    if !raw_path.starts_with(prefix) { return .None }
+    let rest: view str = raw_path[prefix.len()..]
+    let slash = (try rest.find("/")).ok() ?? return .None
+    if slash == 0u64 || slash + 1u64 >= rest.len() { return .None }
+    let tok: view str = rest[0..slash]
+    .Some(tok.to_owned())
+}
+
+/// Serves `GET`/`HEAD /api/assets/<token>/<name>` streaming from disk in 64 KiB pieces.
+pub fn handle_asset_request(
+    store: attach.Store,
+    pulls: AssetPulls,
+    req_id: u64,
+    req: http.Request,
+    head_only: bool,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let raw_path = std.text.from_utf8_slice(req.path()) ?? {
+        return .Reply(http.Response.status(400u16))
+    }
+    let token = parse_asset_token(raw_path) ?? {
+        return .Reply(http.Response.status(404u16))
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let asset = store.resolve_asset(token, now_ms) ?? {
+        return .Reply(http.Response.status(404u16))
+    }
+    let ah = attach.asset_headers(asset.path, asset.mime_type, asset.download, asset.file_name)
+    let is_media = attach.base_mime_type(asset.mime_type).starts_with("audio/")
+        || attach.base_mime_type(asset.mime_type).starts_with("video/")
+    let etag = if is_media { "" } else { weak_etag(asset.size_bytes, asset.modified_ms) }
+    let last_mod = if is_media {
+        ""
+    } else {
+        http.format_date(std.time.Timestamp { ns: asset.modified_ms * 1_000_000i64 })
+    }
+    if !etag.is_empty() && matches_if_none_match(req.header("if-none-match"), etag) {
+        return .Reply(response_with_asset_headers(304u16, ah, etag, last_mod, "", move http.Body.Empty))
+    }
+    let status: u16 = 200u16
+    let offset: u64 = 0u64
+    let length: u64 = asset.size_bytes
+    let content_range = ""
+    if !head_only && req.header("if-range") is .None {
+        if req.header("range") is .Some(range_hdr) {
+            match attach.parse_byte_range(range_hdr, asset.size_bytes) {
+                .Unsatisfiable => {
+                    return .Reply(response_with_asset_headers(
+                        416u16, ah, etag, last_mod, "bytes */${asset.size_bytes}", move http.Body.Empty,
+                    ))
+                },
+                .Range { offset: ro, len: rl, content_range: cr } => {
+                    status = 206u16
+                    offset = ro
+                    length = rl
+                    content_range = cr
+                },
+                .Full => {},
+            }
+        }
+    }
+    if head_only || length == 0u64 {
+        return .Reply(response_with_asset_headers(
+            status, ah, etag, last_mod, content_range, move http.Body.SizedEmpty(length),
+        ))
+    }
+    let fd = match (try std.sys.Fs.open(asset.path, std.sys.OpenHow.ReadNonBlockNoFollow)) {
+        .Ok(f) => f,
+        .Err(_) => return .Reply(http.Response.status(404u16)),
+    }
+    // Verify opened descriptor matches a regular file (TOCTOU symlink defense).
+    let ok_file = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+    if !ok_file {
+        std.sys.Fs.close_quiet(move fd)
+        return .Reply(http.Response.status(404u16))
+    }
+    let head = http.ResponseHead.new(status)
+    apply_asset_headers(mut head, ah, etag, last_mod, true)
+    set_head_header(mut head, "Content-Range", content_range)
+    let flight = pulls.insert(req_id, move fd, offset, length)
+    .Pull { head, flight }
+}

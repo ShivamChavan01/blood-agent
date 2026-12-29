@@ -1,0 +1,173 @@
+/// The one thread that decides. It takes events in order, never waits for anything slow, and is
+/// the only one that touches the state below.
+namespace coreapp
+
+pub linear struct Owner {
+    pub hub: link.Hub,
+    pub fixed: Fixed,
+    pub config: Config,
+    pub folders: Folders,
+    pub chats: Chats,
+    pub terms: term.Terms,
+    pub jobs: std.sync.Sink<Job>,
+    /// For work that can take minutes.
+    pub long_jobs: std.sync.Sink<Job>,
+    /// Requests that make a folder. When it is there, it still has to become a project.
+    pub making: Vec<(u64, u64)>,
+    /// Given to the threads this owner starts.
+    pub events: std.sync.Sink<shape.Event>,
+}
+
+/// Handles events until `Stop`.
+pub fn Owner.run(move o: Owner, events: std.sync.Channel<shape.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    loop {
+        let got: Option<shape.Event> = if o.chats.deadline() == 0u64 {
+            try { Option.Some(events.recv()?) } catch { _ => break }
+        } else {
+            let now: u64 = std.sys.Clock.now()
+            events.recv_timeout(if o.chats.deadline() > now { o.chats.deadline() - now } else { 0u64 }).ok()
+        }
+        if o.chats.deadline() > 0u64 { o.chats.on_time(std.sys.Clock.now()) }
+        let .Some(event) = got else { continue }
+        if event is .Stop { break }
+        o.take(event)
+    }
+    o.close()
+}
+
+pub fn Owner.close(move o: Owner) needs { std.sys.Fs } {
+    let Owner { hub, folders, chats, terms, jobs, long_jobs, events: own, .. } = move o
+    chats.close()
+    terms.close()
+    folders.close()
+    hub.release()
+    jobs.close()
+    jobs.release()
+    long_jobs.close()
+    long_jobs.release()
+    own.release()
+}
+
+priv fn Owner.take(mut o: Owner, event: shape.Event) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    match event {
+        .Request { conn, id, tag, payload } => o.request(conn, id, tag, payload),
+        .Cancelled { conn, id } => {
+            o.config.leave(conn, id)
+            o.folders.leave(conn, id)
+            o.chats.leave(conn, id)
+            o.terms.leave(conn, id)
+        },
+        .Closed { conn } => {
+            o.config.leave_all(conn)
+            o.folders.leave_all(conn)
+            o.chats.leave_all(conn)
+            o.terms.leave_all(conn)
+        },
+        .Agent { thread, driver, event: said } => if o.chats.is_working(thread, driver) { o.chats.agent_event(thread, said, o.hub, o.jobs) },
+        .Models { options, problem, .. } => o.config.antigravity_models(mut o.fixed, options, problem, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub),
+        .Captured { thread, ordinal, commit, files } => o.chats.captured(thread, ordinal, commit, files, o.hub, o.jobs),
+        .WorktreeReady { thread, path, branch, error } => o.chats.worktree_ready(thread, path, branch, error, o.hub, o.jobs),
+        .Titled { thread, request, title } => o.chats.titled(thread, request, title, o.hub),
+        .Restored { thread, ordinal, error } => o.chats.restored(thread, ordinal, error, o.hub, o.jobs),
+        .Done { conn, id, body, failed } => {
+            let made: bool = conn != 0u64 && o.is_making(conn, id)
+            if made && !failed {
+                o.chats.add_made(conn, id, body, o.hub)
+            } else if conn == 0u64 {
+                o.folders.looked(id, body, failed, o.hub, o.jobs)
+            } else if failed {
+                if body.starts_with("{\"_tag\":") { o.hub.fail(conn, id, body) } else { o.hub.die(conn, id, body) }
+            } else {
+                o.hub.succeed(conn, id, body)
+            }
+        },
+        .Acked { conn, id } => o.terms.acked(conn, id),
+        .Stream { conn, id, values } => o.hub.chunk(conn, id, values),
+        .Changed { cwd } => o.folders.changed(cwd, o.jobs),
+        _ => (),
+    }
+}
+
+/// Whether this request was to make a project folder. It is forgotten here, as it is over.
+priv fn Owner.is_making(mut o: Owner, conn: u64, id: u64) -> bool {
+    let before: u64 = o.making.len()
+    o.making.retain { m => m.0 != conn || m.1 != id }
+    o.making.len() != before
+}
+
+priv fn Owner.request(mut o: Owner, conn: u64, id: u64, tag: str, payload: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    if o.chats.request(conn, id, tag, payload, o.hub, o.jobs) { return }
+    if o.config.request(conn, id, tag, payload, o.fixed, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub) { return }
+    if tag.starts_with("terminal.") || tag == "subscribeTerminalMetadata" {
+        match o.terms.request(conn, id, tag, payload) {
+            .Now(json) => o.hub.succeed(conn, id, json),
+            .Open => (),
+            .Failed(json) => o.hub.fail(conn, id, json),
+        }
+        return
+    }
+    if is_slow(tag) {
+        if tag == "projects.createNew" || tag == "projects.ensureScratch" { o.making.push((conn, id)) }
+        let job: Job = Job.Ask { conn, id, tag: tag.clone(), payload: payload.clone() }
+        let _ = if is_long(tag) { o.long_jobs.send(job) } else { o.jobs.send(job) }
+        return
+    }
+    if tag == "vcs.refreshBranch" {
+        o.folders.changed(text_field(payload, "cwd"), o.jobs)
+        o.hub.succeed(conn, id, "null")
+        return
+    }
+    if tag == "subscribeVcsStatus" || tag == "subscribeVcsBranch" {
+        let cwd: str = text_field(payload, "cwd")
+        let wants: Wants = if tag == "subscribeVcsBranch" { .Branch } else { .Status }
+        match o.folders.follow(conn, id, cwd, wants, o.hub, o.jobs) {
+            .Some(stop) => match watch(cwd, move stop, o.events.share()) {
+                .Some(thread) => o.folders.watching(cwd, move thread),
+                .None => (),
+            },
+            .None => (),
+        }
+        return
+    }
+    if tag == "server.refreshProviders" && o.fixed.ask_antigravity() { o.chats.list_antigravity(o.config.settings.data_dir) }
+    match o.fixed.answer(tag, payload, std.time.format_rfc3339(std.sys.Clock.wall())) {
+        .Value(v) => o.hub.succeed(conn, id, v),
+        .Open(v) => o.hub.chunk(conn, id, v),
+        .Quiet => (),
+        .Unknown => o.hub.die(conn, id, "This core doesn't support '$tag' yet"),
+    }
+}
+
+linear struct WatchArg {
+    cwd: str,
+    stop: work.StopHandle,
+    events: std.sync.Sink<shape.Event>,
+}
+
+/// Starts the watcher thread of a folder. It ends when its stop handle is used.
+priv fn watch(cwd: str, move stop: work.StopHandle, move events: std.sync.Sink<shape.Event>) -> Option<std.sys.Thread<()>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let arg: WatchArg = WatchArg { cwd: cwd.clone(), stop, events }
+    match std.sys.Thread.spawn(move arg, { move a => watch_thread(move a) }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let WatchArg { stop: s, events: ev, .. } = move e.arg
+            s.release()
+            ev.release()
+            .None
+        },
+    }
+}
+
+priv fn watch_thread(move a: WatchArg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let WatchArg { cwd, stop, events } = move a
+    let opened: Result<work.Watcher, work.WorkError> = try { Result.Ok(work.Watcher.open_with(cwd, stop)?) } catch { e => Result.Err(e) }
+    stop.release()
+    match move opened {
+        .Ok(w) => {
+            // Something may have changed between the first look and now.
+            let _ = events.send(shape.Event.Changed { cwd })
+            w.run(move events)
+        },
+        .Err(_) => events.release(),
+    }
+}

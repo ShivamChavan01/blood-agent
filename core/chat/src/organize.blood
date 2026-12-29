@@ -1,0 +1,188 @@
+/// The small thread commands: order, grouping, switches and links. They are stored and shown;
+/// nothing here talks to a git host or an issue tracker.
+namespace chat
+
+/// The elements of a JSON array, each as its own text.
+priv fn elements_of(list: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(list)
+    (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(one) {
+            out.push(std.text.from_utf8_slice(one.raw()?)?)
+        }
+        out
+    }).ok().unwrap_or([])
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The member `name` as a JSON string, refused when missing.
+priv fn required(payload: str, name: str) -> str fails { Refused } {
+    let value = field(payload, name).trim()
+    if value.len() == 0 { fail refuse("The command has no ${name}.") }
+    value
+}
+
+priv fn pull_request_key(json: str) -> str {
+    "${lower(field(json, "host"))}\n${lower(field(json, "repository"))}\n${raw_field(json, "number")}"
+}
+
+priv fn issue_key(json: str) -> str {
+    "${field(json, "tracker")}\n${lower(field(json, "host").trim())}\n${lower(field(json, "scope").trim())}\n${lower(field(json, "key").trim())}"
+}
+
+priv fn saved(mut chat: Chat, mut row: Row, event: str, now: i64) {
+    row.thread.updated_at = iso(now)
+    put_thread(mut chat, row, event, now)
+}
+
+priv fn link_pull_request(mut chat: Chat, mut row: Row, payload: str, now: i64) fails { Refused } {
+    let host = lower(required(payload, "host")?)
+    let repository = lower(required(payload, "repository")?)
+    let number = raw_field(payload, "number")
+    if number.len() == 0 { fail refuse("The command has no number.") }
+    let url = required(payload, "url")?
+    let source = required(payload, "source")?
+    let key = pull_request_key(payload)
+    let kept: Vec<str> = []
+    for link in elements_of(row.thread.pull_requests) {
+        let dismissed = field(link, "source") == "stack-dismissed"
+        if pull_request_key(link) == key {
+            // A link the user dismissed comes back when linked again by hand.
+            if !(dismissed && source != "stack" && source != "stack-dismissed") { return }
+            continue
+        }
+        if !dismissed && field(link, "url") == url { return }
+        kept.push(link.clone())
+    }
+    let web = raw_field(payload, "repositoryWebUrl")
+    let extra = if web.len() == 0 { "" } else { ",\"repositoryWebUrl\":${web}" }
+    kept.push("{\"host\":${quote(host)},\"repository\":${quote(repository)},\"number\":${number},\"url\":${quote(url)}${extra},\"source\":${quote(source)},\"linkedAt\":\"${iso(now)}\",\"snapshot\":null,\"stack\":null}")
+    row.thread.pull_requests = "[${std.text.join(kept, ",")}]"
+    saved(mut chat, mut row, "thread.pull-request-synced", now)
+}
+
+priv fn unlink_pull_request(mut chat: Chat, mut row: Row, payload: str, now: i64) {
+    let key = pull_request_key(payload)
+    let kept: Vec<str> = []
+    let found = false
+    for link in elements_of(row.thread.pull_requests) {
+        if pull_request_key(link) == key {
+            found = true
+            continue
+        }
+        kept.push(link.clone())
+    }
+    if !found { return }
+    row.thread.pull_requests = "[${std.text.join(kept, ",")}]"
+    saved(mut chat, mut row, "thread.pull-request-synced", now)
+}
+
+priv fn link_issue(mut chat: Chat, mut row: Row, payload: str, now: i64) fails { Refused } {
+    let tracker = required(payload, "tracker")?
+    let host = lower(required(payload, "host")?)
+    let scope = required(payload, "scope")?
+    let key = required(payload, "key")?
+    let project = required(payload, "projectId")?
+    let url = required(payload, "url")?
+    let display = required(payload, "displayKey")?
+    let title = required(payload, "title")?
+    let source = required(payload, "source")?
+    let wanted = issue_key(payload)
+    let links = elements_of(row.thread.issues)
+    for link in links {
+        if issue_key(link) == wanted { return }
+    }
+    links.push("{\"tracker\":${quote(tracker)},\"host\":${quote(host)},\"scope\":${quote(scope)},\"key\":${quote(key)},\"projectId\":${quote(project)},\"url\":${quote(url)},\"displayKey\":${quote(display)},\"title\":${quote(title)},\"source\":${quote(source)},\"linkedAt\":\"${iso(now)}\"}")
+    row.thread.issues = "[${std.text.join(links, ",")}]"
+    saved(mut chat, mut row, "thread.issue-synced", now)
+}
+
+priv fn unlink_issue(mut chat: Chat, mut row: Row, payload: str, now: i64) {
+    let wanted = issue_key(payload)
+    let kept: Vec<str> = []
+    let found = false
+    for link in elements_of(row.thread.issues) {
+        if issue_key(link) == wanted {
+            found = true
+            continue
+        }
+        kept.push(link.clone())
+    }
+    if !found { return }
+    row.thread.issues = "[${std.text.join(kept, ",")}]"
+    saved(mut chat, mut row, "thread.issue-synced", now)
+}
+
+/// A group is the same when its id and name are; the icon is left out.
+priv fn group_of(json: str) -> str {
+    if json.len() == 0 || json == "null" { "" } else { "${field(json, "id")}\n${field(json, "name")}" }
+}
+
+/// Carry out `kind`. False when it is none of these.
+fn organize(mut chat: Chat, mut row: Row, kind: str, payload: str, now: i64) -> bool fails { Refused } {
+    let id = row.thread.id.clone()
+    let at = iso(now)
+    if kind == "thread.pin.reorder" {
+        require_unarchived(row)?
+        if row.thread.pinned_at.is_none() { fail refuse("Thread ${id} is not pinned and cannot be reordered.") }
+        row.thread.pin_order_key = .Some(required(payload, "orderKey")?)
+        saved(mut chat, mut row, "thread.pin-reordered", now)
+    } else if kind == "thread.active.reorder" {
+        require_unarchived(row)?
+        if row.thread.pinned_at.is_some() || row.thread.settled_override == .Some("settled") {
+            fail refuse("Thread ${id} is not active and cannot be reordered.")
+        }
+        row.thread.active_order_key = .Some(required(payload, "orderKey")?)
+        row.thread.active_order_at = .Some(at)
+        put_thread(mut chat, row, "thread.active-reordered", now)
+    } else if kind == "thread.group.set" {
+        let expected = raw_field(payload, "expectedGroup")
+        if expected.len() != 0 && group_of(expected) != group_of(row.thread.group) {
+            fail refuse("The thread group changed. Review its membership and try again.")
+        }
+        let group = raw_field(payload, "group")
+        if group.len() == 0 { fail refuse("The command has no group.") }
+        row.thread.group = group
+        put_thread(mut chat, row, "thread.tags-updated", now)
+    } else if kind == "thread.auto-settle.set" {
+        require_unarchived(row)?
+        let enabled = raw_field(payload, "enabled")
+        if enabled.len() == 0 { fail refuse("The command has no enabled.") }
+        if enabled == "true" {
+            row.thread.auto_settle_disabled_at = .None
+        } else if row.thread.auto_settle_disabled_at.is_none() {
+            row.thread.auto_settle_disabled_at = .Some(at)
+        }
+        saved(mut chat, mut row, "thread.auto-settle-set", now)
+    } else if kind == "thread.tool-overrides.set" {
+        let overrides = raw_field(payload, "toolOverrides")
+        if overrides.len() == 0 { fail refuse("The command has no toolOverrides.") }
+        row.thread.tool_overrides = overrides
+        put_thread(mut chat, row, "thread.tool-overrides-updated", now)
+    } else if kind == "thread.pull-request.link" {
+        link_pull_request(mut chat, mut row, payload, now)?
+    } else if kind == "thread.pull-request.unlink" {
+        unlink_pull_request(mut chat, mut row, payload, now)
+    } else if kind == "thread.pull-request.watch" {
+        // Nothing is ever watched here, so there is nothing to stop.
+        if raw_field(payload, "watching") != "false" {
+            fail refuse("This server can't watch pull requests: it has no connection to their host.")
+        }
+    } else if kind == "thread.issue.link" {
+        link_issue(mut chat, mut row, payload, now)?
+    } else if kind == "thread.issue.unlink" {
+        unlink_issue(mut chat, mut row, payload, now)
+    } else {
+        return false
+    }
+    true
+}

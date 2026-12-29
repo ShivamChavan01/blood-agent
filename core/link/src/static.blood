@@ -1,0 +1,105 @@
+/// Safe static file serving from `client_dir` with long caching for `/assets/*`,
+/// `no-cache` for `index.html`, traversal/symlink protection, and SPA fallback.
+namespace link
+
+priv const MAX_STATIC_BYTES: u64 = 16_777_216u64
+
+/// Decodes `%XX` sequences only to inspect for encoded traversal attempts (`.`/`/`/`\`/NUL).
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    -1i32
+}
+
+/// Rejects raw or percent-encoded path traversal (`..`, backslashes, NUL bytes, encoded slashes).
+pub fn is_safe_url_path(raw: str) -> bool {
+    if raw.is_empty() || !raw.starts_with("/") { return false }
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let decoded = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b == 0u8 || b == 92u8 { return false }
+        if b == 37u8 {
+            if i + 2u64 >= n { return false }
+            let hi = hex_val(bytes[i + 1u64])
+            let lo = hex_val(bytes[i + 2u64])
+            if hi < 0i32 || lo < 0i32 { return false }
+            let ch = ((hi << 4) | lo).to_u8()
+            // Reject encoded NUL, '/', '\', or double-encoded '%' tricks.
+            if ch == 0u8 || ch == 47u8 || ch == 92u8 || ch == 37u8 { return false }
+            decoded.push_byte(ch)
+            i += 3u64
+        } else {
+            decoded.push_byte(b)
+            i += 1u64
+        }
+    }
+    let view_bytes = decoded.view_of()
+    let s = std.text.from_utf8_slice(view_bytes) ?? return false
+    let segs = s.split("/")
+    for j in 0u64..segs.len() {
+        if segs[j] == ".." { return false }
+    }
+    true
+}
+
+priv fn is_hashed_asset_path(raw: str) -> bool {
+    raw.starts_with("/assets/")
+}
+
+priv fn is_html_fallback_eligible(raw: str) -> bool {
+    if raw.starts_with("/api/") || raw == "/api" { return false }
+    if raw.starts_with("/assets/") { return false }
+    if raw == "/ws" { return false }
+    // Paths with a file extension (e.g. /missing.png, /favicon.ico) return 404 rather than HTML.
+    let segs = raw.split("/")
+    if segs.len() == 0u64 { return true }
+    let last = segs[segs.len() - 1u64]
+    !last.contains(".")
+}
+
+priv fn cache_control_for(raw: str) -> str {
+    if is_hashed_asset_path(raw) {
+        "public, max-age=31536000, immutable"
+    } else if raw == "/" || raw == "/index.html" || raw.ends_with(".html") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
+/// Serves a static file under `client_dir` for `raw_path`, refusing traversal and symlink escapes.
+/// Falls back to `index.html` (`no-cache`) for SPA app routes such as `/pair`.
+pub fn serve_client_file(client_dir: str, raw_path: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_url_path(raw_path) {
+        return http.Response.status(400u16)
+    }
+    let root = std.path.OsPath.from_str(client_dir)
+    let target = if raw_path == "/" { "/index.html" } else { raw_path }
+    let opts = http.FileOptions {
+        index: .Some("index.html"),
+        cache_control: .Some(cache_control_for(target)),
+        symlinks: .Forbid,
+        redirect_trailing_slash: false,
+        max_buffered_bytes: MAX_STATIC_BYTES,
+        nosniff: true,
+        sniff_content_type: true,
+    }
+    let resp = http.serve_file(root, target, req, opts)
+    if resp.status == 404u16 && is_html_fallback_eligible(raw_path) {
+        let idx_opts = http.FileOptions {
+            index: .Some("index.html"),
+            cache_control: .Some("no-cache"),
+            symlinks: .Forbid,
+            redirect_trailing_slash: false,
+            max_buffered_bytes: MAX_STATIC_BYTES,
+            nosniff: true,
+            sniff_content_type: true,
+        }
+        return http.serve_file(root, "/index.html", req, idx_opts)
+    }
+    resp
+}

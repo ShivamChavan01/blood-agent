@@ -1,0 +1,755 @@
+/// `review.getDiffPreview` implementation for working-tree, branch-range, and commit diffs.
+namespace work
+
+const PREVIEW_MAX_BYTES: u64 = 120_000u64
+const FILE_DIFF_MAX_BYTES: u64 = 1_048_576u64
+const DIFF_META_MAX_BYTES: u64 = 16_777_216u64
+const UNTRACKED_MAX_FILES: u64 = 5_000u64
+
+struct ReviewFileEntry {
+    path: str,
+    previous_path: Option<str>,
+    change_type: str,
+    additions: u64,
+    deletions: u64,
+}
+
+/// Implements `review.getDiffPreview`.
+/// Returns `sources: []` cleanly when `cwd` is not a Git repository.
+pub fn diff_preview(payload_json: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = req_str_field(c, "cwd")?
+    let base_ref_in: Option<str> = opt_str_field(c, "baseRef")?
+    let merge_base_in: Option<str> = opt_str_field(c, "mergeBase")?
+    let commit_sha_in: Option<str> = opt_str_field(c, "commitSha")?
+    let source_kind_in: Option<str> = opt_str_field(c, "sourceKind")?
+    let ignore_ws: bool = bool_field(c, "ignoreWhitespace", false)?
+    let tracked_only: bool = bool_field(c, "trackedOnly", false)?
+    let metadata_only: bool = bool_field(c, "metadataOnly", false)?
+    let path_filter: Vec<str> = parse_diff_file_filter(c)?
+    let has_file_filter: bool = path_filter.len() > 0u64
+    let want_patch: bool = !metadata_only || has_file_filter
+    let patch_limit: u64 = if has_file_filter { FILE_DIFF_MAX_BYTES } else { PREVIEW_MAX_BYTES }
+
+    match base_ref_in.clone() {
+        .Some(br) => validate_git_ref(br)?,
+        .None => (),
+    }
+    match merge_base_in.clone() {
+        .Some(mb) => if !validate_merge_base(mb) {
+            fail make_error(.BadInput, "invalid mergeBase '$mb'")
+        },
+        .None => (),
+    }
+    match commit_sha_in.clone() {
+        .Some(sha) => validate_git_ref(sha)?,
+        .None => (),
+    }
+
+    let generated_at: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let repo_opt: Option<RepoInfo> = find_repo(cwd.clone())?
+    let .Some(repo) = repo_opt else {
+        let j: JsonBuf = JsonBuf.new(128u64)
+        j.raw("{\"cwd\":")
+        j.str_val(cwd)
+        j.raw(",\"generatedAt\":")
+        j.str_val(generated_at)
+        j.raw(",\"sources\":[]}")
+        return j.into_str()
+    }
+
+    let j: JsonBuf = JsonBuf.new(1024u64)
+    j.raw("{\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"generatedAt\":")
+    j.str_val(generated_at)
+    j.raw(",\"sources\":[")
+    let emitted: u64 = 0u64
+
+    match commit_sha_in {
+        .Some(sha) => {
+            write_commit_source(mut j, repo, sha, ignore_ws, want_patch, metadata_only && !has_file_filter, patch_limit, path_filter)?
+            emitted = 1u64
+        },
+        .None => {
+            let want_wt: bool = match source_kind_in.clone() {
+                .Some(sk) => sk == "working-tree",
+                .None => true,
+            }
+            let want_br: bool = match source_kind_in {
+                .Some(sk) => sk == "branch-range",
+                .None => true,
+            }
+            if want_wt {
+                write_working_tree_source(
+                    mut j,
+                    emitted > 0u64,
+                    repo.clone(),
+                    base_ref_in.clone(),
+                    ignore_ws,
+                    tracked_only,
+                    want_patch,
+                    metadata_only && !has_file_filter,
+                    patch_limit,
+                    path_filter.clone(),
+                )?
+                emitted += 1u64
+            }
+            if want_br {
+                write_branch_range_source(
+                    mut j,
+                    emitted > 0u64,
+                    repo,
+                    base_ref_in,
+                    merge_base_in,
+                    ignore_ws,
+                    tracked_only,
+                    want_patch,
+                    metadata_only && !has_file_filter,
+                    patch_limit,
+                    path_filter,
+                )?
+                emitted += 1u64
+            }
+        },
+    }
+
+    j.raw("]}")
+    j.into_str()
+}
+
+priv fn parse_diff_file_filter(c: std.json.Cursor) -> Vec<str> fails { WorkError } {
+    let out: Vec<str> = []
+    let f_opt: Option<std.json.Cursor> = try {
+        c.opt_field("file")?
+    } catch {
+        e => fail json_error("invalid 'file' field", e),
+    }
+    match f_opt {
+        .Some(fc) => {
+            add_file_input_paths(fc, mut out)?
+            return out
+        },
+        .None => (),
+    }
+    let fs_opt: Option<std.json.Cursor> = try {
+        c.opt_field("files")?
+    } catch {
+        e => fail json_error("invalid 'files' field", e),
+    }
+    match fs_opt {
+        .Some(arr) => {
+            let cur: std.json.Cursor = arr
+            loop {
+                let next_opt: Option<std.json.Cursor> = try {
+                    cur.next_elem()?
+                } catch {
+                    e => fail json_error("invalid 'files' entry", e),
+                }
+                let .Some(item) = next_opt else { break }
+                add_file_input_paths(item, mut out)?
+                if out.len() >= 64u64 { break }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn add_file_input_paths(fc: std.json.Cursor, mut out: Vec<str>) fails { WorkError } {
+    let path: str = req_str_field(fc, "path")?
+    if path.contains("\0") { fail make_error(.BadInput, "path contains NUL byte") }
+    out.push(path)
+    match opt_str_field(fc, "previousPath")? {
+        .Some(prev) => {
+            if prev.contains("\0") { fail make_error(.BadInput, "previousPath contains NUL byte") }
+            if !prev.is_empty() { out.push(prev) }
+        },
+        .None => (),
+    }
+}
+
+priv fn write_working_tree_source(
+    mut j: JsonBuf,
+    comma: bool,
+    repo: RepoInfo,
+    base_ref_in: Option<str>,
+    ignore_ws: bool,
+    tracked_only: bool,
+    want_patch: bool,
+    deferred: bool,
+    patch_limit: u64,
+    path_filter: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let target_ref: str = if repo.branch.is_some() || repo.head_oid.is_some() {
+        "HEAD"
+    } else {
+        EMPTY_TREE_OID
+    }
+    let (files, patch, truncated) = collect_diff_against_worktree(
+        repo,
+        target_ref,
+        ignore_ws,
+        tracked_only,
+        want_patch,
+        patch_limit,
+        path_filter,
+    )?
+    let hash: str = compute_diff_hash(patch.clone(), files.view_of())
+    write_source_json(
+        mut j,
+        comma,
+        "working-tree",
+        "working-tree",
+        "Working Tree",
+        .None,
+        base_ref_in,
+        repo.branch,
+        .None,
+        patch,
+        hash,
+        truncated,
+        deferred,
+        files,
+    )
+}
+
+priv fn write_branch_range_source(
+    mut j: JsonBuf,
+    comma: bool,
+    repo: RepoInfo,
+    base_ref_in: Option<str>,
+    merge_base_in: Option<str>,
+    ignore_ws: bool,
+    tracked_only: bool,
+    want_patch: bool,
+    deferred: bool,
+    patch_limit: u64,
+    path_filter: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let base_ref: Option<str> = match base_ref_in {
+        .Some(b) => .Some(b.clone()),
+        .None => repo.default_base_ref.clone(),
+    }
+    let head_exists: bool = match repo.head_oid {
+        .Some(_) => true,
+        .None => match repo.branch {
+            .Some(b) => ref_exists_fast(repo.common_dir, "refs/heads/$b"),
+            .None => false,
+        },
+    }
+    let merge_base: str = match merge_base_in {
+        .Some(mb) => mb,
+        .None => {
+            if !head_exists {
+                EMPTY_TREE_OID
+            } else {
+                match base_ref.clone() {
+                    .Some(br) => {
+                        let out: std.sys.BytesOutput = run_git_raw(
+                            repo.root.clone(),
+                            "",
+                            true,
+                            [],
+                            ["merge-base", "--", br, "HEAD"],
+                            65_536u64,
+                        )?
+                        if out.status is .Code(0) {
+                            let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+                            if validate_merge_base(s.clone()) { s } else { "HEAD" }
+                        } else {
+                            "HEAD"
+                        }
+                    },
+                    .None => "HEAD",
+                }
+            }
+        },
+    }
+    let wire_merge_base: str = if merge_base == EMPTY_TREE_OID { "HEAD" } else { merge_base.clone() }
+    let (files, patch, truncated) = collect_diff_against_worktree(
+        repo.clone(),
+        merge_base,
+        ignore_ws,
+        tracked_only,
+        want_patch,
+        patch_limit,
+        path_filter,
+    )?
+    let hash: str = compute_diff_hash(patch.clone(), files.view_of())
+    write_source_json(
+        mut j,
+        comma,
+        "branch-range",
+        "branch-range",
+        "Changes",
+        .None,
+        base_ref,
+        repo.branch,
+        .Some(wire_merge_base),
+        patch,
+        hash,
+        truncated,
+        deferred,
+        files,
+    )
+}
+
+priv fn write_commit_source(
+    mut j: JsonBuf,
+    repo: RepoInfo,
+    commit_sha: str,
+    ignore_ws: bool,
+    want_patch: bool,
+    deferred: bool,
+    patch_limit: u64,
+    path_filter: Vec<str>,
+) needs { std.sys.Process } fails { WorkError } {
+    // Resolve commit, parent, and subject in one call.
+    let meta_out: std.sys.BytesOutput = run_git_raw(
+        repo.root.clone(),
+        "",
+        true,
+        [],
+        ["show", "-s", "--format=%H%n%P%n%s", commit_sha.clone()],
+        65_536u64,
+    )?
+    if !(meta_out.status is .Code(0)) {
+        fail git_failure("resolve commit '$commit_sha'", meta_out.status, std.sys.decode_utf8_lossy(meta_out.stderr))
+    }
+    let lines: Vec<str> = std.sys.decode_utf8_lossy(meta_out.stdout).lines()
+    let full_sha: str = if lines.len() > 0u64 { lines[0].trim() } else { commit_sha }
+    let parents_line: str = if lines.len() > 1u64 { lines[1].trim() } else { "" }
+    let subject: Option<str> = if lines.len() > 2u64 && !lines[2].trim().is_empty() {
+        .Some(lines[2].trim())
+    } else { .None }
+    let parent: str = if parents_line.is_empty() {
+        EMPTY_TREE_OID
+    } else {
+        parents_line.split(" ")[0].clone()
+    }
+
+    let stat_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--raw", "--no-abbrev", "--numstat", "-z"]
+    if ignore_ws { stat_args.push("--ignore-all-space") }
+    stat_args.push(parent.clone())
+    stat_args.push(full_sha.clone())
+    stat_args.push("--")
+    for i in 0u64..path_filter.len() { stat_args.push(path_filter[i].clone()) }
+    let (stat_raw, _st_trunc) = run_git_read_bytes(repo.root.clone(), stat_args.view_of(), DIFF_META_MAX_BYTES, "diff commit stats")?
+    let files: Vec<ReviewFileEntry> = parse_raw_and_numstat_z(stat_raw.view_of())
+
+    let patch: str = ""
+    let truncated: bool = false
+    if want_patch && files.len() > 0u64 {
+        let p_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--patch"]
+        if ignore_ws { p_args.push("--ignore-all-space") }
+        p_args.push(parent.clone())
+        p_args.push(full_sha.clone())
+        p_args.push("--")
+        for i in 0u64..path_filter.len() { p_args.push(path_filter[i].clone()) }
+        let (p_raw, p_trunc) = run_git_read_bytes(repo.root, p_args.view_of(), patch_limit, "diff commit patch")?
+        patch = decode_utf8_safe_trunc(p_raw, p_trunc)
+        truncated = p_trunc
+    }
+
+    let short_len: u64 = if full_sha.len() >= 7u64 { 7u64 } else { full_sha.len() }
+    let title: str = "Commit ${full_sha[0u64..short_len]}"
+    let hash: str = compute_diff_hash(patch.clone(), files.view_of())
+    write_source_json(
+        mut j,
+        false,
+        full_sha.clone(),
+        "commit",
+        title,
+        subject,
+        .Some(parent),
+        .Some(full_sha),
+        .None,
+        patch,
+        hash,
+        truncated,
+        deferred,
+        files,
+    )
+}
+
+priv fn collect_diff_against_worktree(
+    repo: RepoInfo,
+    from_ref: str,
+    ignore_ws: bool,
+    tracked_only: bool,
+    want_patch: bool,
+    patch_limit: u64,
+    path_filter: Vec<str>,
+) -> (Vec<ReviewFileEntry>, str, bool) needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let (stat_raw, _st_trunc, used_ref) = run_diff_stats_worktree(repo.root, from_ref, ignore_ws, path_filter)?
+    let files: Vec<ReviewFileEntry> = parse_raw_and_numstat_z(stat_raw.view_of())
+
+    let patch_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let truncated: bool = false
+    if want_patch && files.len() > 0u64 {
+        let p_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--patch"]
+        if ignore_ws { p_args.push("--ignore-all-space") }
+        p_args.push(used_ref)
+        p_args.push("--")
+        for i in 0u64..path_filter.len() { p_args.push(path_filter[i].clone()) }
+        let (p_raw, p_trunc) = run_git_read_bytes(repo.root, p_args.view_of(), patch_limit, "diff patch")?
+        let decoded: str = decode_utf8_safe_trunc(p_raw, p_trunc)
+        patch_buf.push_str(decoded)
+        truncated = p_trunc
+    }
+
+    if !tracked_only {
+        let ls_args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+        for i in 0u64..path_filter.len() { ls_args.push(path_filter[i].clone()) }
+        let (u_raw, _u_trunc) = run_git_read_bytes(repo.root.clone(), ls_args.view_of(), DIFF_META_MAX_BYTES, "list untracked files")?
+        let parts: Vec<Vec<u8>> = split_nul(u_raw.view_of())
+        let seen: u64 = 0u64
+        for i in 0u64..parts.len() {
+            if seen >= UNTRACKED_MAX_FILES { break }
+            let pb: [u8] = parts[i].view_of()
+            if pb.len == 0u64 { continue }
+            let rel: str = std.text.from_utf8_lossy(pb)
+            seen += 1u64
+            let full: str = std.path.join(repo.root, rel)
+            let (adds, is_bin, content_opt) = inspect_untracked_file(full, want_patch && !truncated)
+            files.push(ReviewFileEntry {
+                path: rel.clone(),
+                previous_path: .None,
+                change_type: "new",
+                additions: if is_bin { 0u64 } else { adds },
+                deletions: 0u64,
+            })
+            if want_patch && !truncated {
+                let rem: u64 = if patch_buf.len() < patch_limit { patch_limit - patch_buf.len() } else { 0u64 }
+                if rem == 0u64 {
+                    truncated = true
+                } else {
+                    let synth: str = format_untracked_patch(rel, adds, is_bin, content_opt)
+                    if synth.len() > rem {
+                        let cut: str = truncate_utf8_str(synth, rem)
+                        patch_buf.push_str(cut)
+                        truncated = true
+                    } else {
+                        patch_buf.push_str(synth)
+                    }
+                }
+            }
+        }
+    }
+
+    let patch: str = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move patch_buf))
+    (files, patch, truncated)
+}
+
+priv fn inspect_untracked_file(path: str, keep_text: bool) -> (u64, bool, Option<str>) needs { std.sys.Fs } {
+    let max_read: u64 = if keep_text { 262_144u64 } else { 1_048_576u64 }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_read)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, true, .None),
+    }
+    let slice: [u8] = bytes.view_of()
+    let is_bin: bool = false
+    let newlines: u64 = 0u64
+    for i in 0u64..slice.len {
+        let b: u8 = slice[i]
+        if b == 0u8 {
+            is_bin = true
+            break
+        }
+        if b == '\n' { newlines += 1u64 }
+    }
+    if is_bin { return (0u64, true, .None) }
+    let lines: u64 = if slice.len == 0u64 {
+        0u64
+    } else if slice[slice.len - 1u64] == '\n' {
+        newlines
+    } else {
+        newlines + 1u64
+    }
+    if !keep_text { return (lines, false, .None) }
+    let text_opt: Option<str> = try {
+        Option.Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match text_opt {
+        .Some(t) => (lines, false, .Some(t)),
+        .None => (0u64, true, .None),
+    }
+}
+
+priv fn format_untracked_patch(rel: str, lines: u64, is_bin: bool, content_opt: Option<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("diff --git a/")
+    out.push_str(rel)
+    out.push_str(" b/")
+    out.push_str(rel)
+    out.push_str("\nnew file mode 100644\n")
+    if is_bin {
+        out.push_str("Binary files /dev/null and b/")
+        out.push_str(rel)
+        out.push_str(" differ\n")
+        return out.to_str() ?? ""
+    }
+    let content: str = match content_opt {
+        .Some(t) => t,
+        .None => "",
+    }
+    out.push_str("--- /dev/null\n+++ b/")
+    out.push_str(rel)
+    out.push_byte('\n')
+    if lines == 0u64 {
+        return out.to_str() ?? ""
+    }
+    out.push_str("@@ -0,0 +1,")
+    out.push_u64(lines)
+    out.push_str(" @@\n")
+    let cb_vec: Vec<u8> = std.bytes.of_str(content)
+    let cb: [u8] = cb_vec.view_of()
+    let start: u64 = 0u64
+    for i in 0u64..cb.len {
+        if cb[i] == '\n' {
+            out.push_byte('+')
+            out.push_bytes(cb[start..i])
+            out.push_byte('\n')
+            start = i + 1u64
+        }
+    }
+    if start < cb.len {
+        out.push_byte('+')
+        out.push_bytes(cb[start..cb.len])
+        out.push_str("\n\\ No newline at end of file\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_diff_stats_worktree(root: str, from_ref: str, ignore_ws: bool, path_filter: Vec<str>) -> (Vec<u8>, bool, str) needs { std.sys.Process } fails { WorkError } {
+    let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--raw", "--no-abbrev", "--numstat", "-z"]
+    if ignore_ws { args.push("--ignore-all-space") }
+    args.push(from_ref.clone())
+    args.push("--")
+    for i in 0u64..path_filter.len() { args.push(path_filter[i].clone()) }
+    let out: std.sys.BytesOutput = run_git_raw(root, "", true, [], args.view_of(), DIFF_META_MAX_BYTES)?
+    if !out.truncated && !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        if from_ref == "HEAD" && (why.contains("bad revision 'HEAD'") || why.contains("ambiguous argument 'HEAD'") || why.contains("unknown revision") || why.contains("Needed a single revision")) {
+            let retry_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--raw", "--no-abbrev", "--numstat", "-z"]
+            if ignore_ws { retry_args.push("--ignore-all-space") }
+            retry_args.push(EMPTY_TREE_OID.clone())
+            retry_args.push("--")
+            for i in 0u64..path_filter.len() { retry_args.push(path_filter[i].clone()) }
+            let (raw, trunc) = run_git_read_bytes(root, retry_args.view_of(), DIFF_META_MAX_BYTES, "diff stats")?
+            return (raw, trunc, EMPTY_TREE_OID)
+        }
+        fail git_failure("diff stats", out.status, why)
+    }
+    (out.stdout, out.truncated, from_ref.clone())
+}
+
+/// Parses combined `--raw --no-abbrev --numstat -z` output from Git.
+priv fn parse_raw_and_numstat_z(data: [u8]) -> Vec<ReviewFileEntry> {
+    let parts: Vec<Vec<u8>> = split_nul(data)
+    let change_by_path: Map<str, (str, Option<str>)> = Map.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let rec: [u8] = parts[i].view_of()
+        if rec.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        if rec[0] != ':' {
+            // End of `--raw` section; remainder is `--numstat -z`.
+            break
+        }
+        let header: str = std.text.from_utf8_lossy(rec)
+        let toks: Vec<str> = header.split(" ")
+        let status_tok: str = if toks.len() >= 5u64 { toks[4] } else { "M" }
+        let code: u8 = if status_tok.len() > 0u64 { status_tok.byte(0u64) } else { 'M' }
+        let is_ren_or_copy: bool = code == 'R' || code == 'C'
+        if is_ren_or_copy && i + 2u64 < parts.len() {
+            let old_p: str = std.text.from_utf8_lossy(parts[i + 1u64].view_of())
+            let new_p: str = std.text.from_utf8_lossy(parts[i + 2u64].view_of())
+            let ctype: str = if status_tok == "R100" { "rename-pure" } else { "rename-changed" }
+            change_by_path.insert(new_p, (ctype, .Some(old_p)))
+            i += 3u64
+        } else if i + 1u64 < parts.len() {
+            let p: str = std.text.from_utf8_lossy(parts[i + 1u64].view_of())
+            let ctype: str = if code == 'A' {
+                "new"
+            } else if code == 'D' {
+                "deleted"
+            } else {
+                "change"
+            }
+            change_by_path.insert(p, (ctype, .None))
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let out: Vec<ReviewFileEntry> = []
+    while i < parts.len() {
+        let rec: [u8] = parts[i].view_of()
+        if rec.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        let tab1: u64 = rec.len
+        let tab2: u64 = rec.len
+        for k in 0u64..rec.len {
+            if rec[k] == '\t' {
+                if tab1 == rec.len { tab1 = k } else { tab2 = k; break }
+            }
+        }
+        if tab2 >= rec.len {
+            i += 1u64
+            continue
+        }
+        let add: u64 = parse_u64_ascii(rec[0u64..tab1]).unwrap_or(0u64)
+        let del: u64 = parse_u64_ascii(rec[(tab1 + 1u64)..tab2]).unwrap_or(0u64)
+        let tail: [u8] = rec[(tab2 + 1u64)..rec.len]
+        let cur: str = ""
+        let prev_ns: Option<str> = .None
+        if tail.len == 0u64 && i + 2u64 < parts.len() {
+            prev_ns = .Some(std.text.from_utf8_lossy(parts[i + 1u64].view_of()))
+            cur = std.text.from_utf8_lossy(parts[i + 2u64].view_of())
+            i += 3u64
+        } else {
+            cur = std.text.from_utf8_lossy(tail)
+            i += 1u64
+        }
+        if cur.is_empty() { continue }
+        let (ctype, prev_raw) = match change_by_path.lookup(cur.clone()) {
+            .Some(pair) => pair,
+            Option.None => ("change", Option<str>.None),
+        }
+        let prev: Option<str> = match prev_ns {
+            .Some(p) => .Some(p),
+            .None => prev_raw,
+        }
+        out.push(ReviewFileEntry {
+            path: cur,
+            previous_path: prev,
+            change_type: ctype,
+            additions: add,
+            deletions: del,
+        })
+    }
+    out
+}
+
+priv fn compute_diff_hash(patch: str, files: [ReviewFileEntry]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let patch_bytes: Vec<u8> = std.bytes.of_str(patch)
+    h.update(patch_bytes.view_of())
+    for i in 0u64..files.len {
+        let f: ReviewFileEntry = files[i]
+        let pb: Vec<u8> = std.bytes.of_str(f.path)
+        let cb: Vec<u8> = std.bytes.of_str(f.change_type)
+        h.update(b"\0")
+        h.update(pb.view_of())
+        h.update(b"\t")
+        h.update(cb.view_of())
+    }
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_32(digest)
+}
+
+priv fn write_source_json(
+    mut j: JsonBuf,
+    comma: bool,
+    id: str,
+    kind: str,
+    title: str,
+    commit_subject: Option<str>,
+    base_ref: Option<str>,
+    head_ref: Option<str>,
+    merge_base: Option<str>,
+    diff: str,
+    diff_hash: str,
+    truncated: bool,
+    deferred: bool,
+    files: Vec<ReviewFileEntry>,
+) {
+    if comma { j.byte(',') }
+    j.byte('{')
+    j.key(false, "id")
+    j.str_val(id)
+    j.key(true, "kind")
+    j.str_val(kind)
+    j.key(true, "title")
+    j.str_val(title)
+    match commit_subject {
+        .Some(sub) => {
+            j.key(true, "commitSubject")
+            j.str_val(sub)
+        },
+        .None => (),
+    }
+    j.key(true, "baseRef")
+    j.opt_str(base_ref)
+    j.key(true, "headRef")
+    j.opt_str(head_ref)
+    match merge_base {
+        .Some(mb) => {
+            j.key(true, "mergeBase")
+            j.str_val(mb)
+        },
+        .None => (),
+    }
+    j.key(true, "diff")
+    j.str_val(diff)
+    j.key(true, "diffHash")
+    j.str_val(diff_hash)
+    j.key(true, "truncated")
+    j.bool_val(truncated)
+    if deferred {
+        j.key(true, "patchesDeferred")
+        j.bool_val(true)
+    }
+    j.key(true, "files")
+    j.byte('[')
+    for i in 0u64..files.len() {
+        if i > 0u64 { j.byte(',') }
+        let f: ReviewFileEntry = files[i]
+        j.byte('{')
+        j.key(false, "path")
+        j.str_val(f.path)
+        j.key(true, "previousPath")
+        j.opt_str(f.previous_path)
+        j.key(true, "changeType")
+        j.str_val(f.change_type)
+        j.key(true, "additions")
+        j.u64_val(f.additions)
+        j.key(true, "deletions")
+        j.u64_val(f.deletions)
+        j.byte('}')
+    }
+    j.raw("]}")
+}
+
+/// Drops trailing incomplete UTF-8 sequence bytes when truncation splits a character.
+pub fn decode_utf8_safe_trunc(raw: Vec<u8>, truncated: bool) -> str {
+    let slice: [u8] = raw.view_of()
+    let end: u64 = slice.len
+    if truncated && end > 0u64 {
+        let back: u64 = 0u64
+        while back < 3u64 && end > 0u64 && (slice[end - 1u64] & 0xC0u8) == 0x80u8 {
+            end -= 1u64
+            back += 1u64
+        }
+        if end > 0u64 && slice[end - 1u64] >= 0xC0u8 {
+            end -= 1u64
+        }
+    }
+    std.text.from_utf8_lossy(slice[0u64..end])
+}
+
+pub fn truncate_utf8_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}

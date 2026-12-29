@@ -1,0 +1,44 @@
+/// Takes an upload (`POST /api/attachments/upload/<token>`) once the screen has asked for a signed address.
+namespace link
+
+priv fn upload_claims(req: http.Request, store: attach.Store) -> Option<attach.UploadClaims> needs { std.sys.Clock } {
+    let path = std.text.from_utf8_slice(req.path()) ?? return .None
+    let prefix = "${attach.UPLOAD_ROUTE_PREFIX}/"
+    if !path.starts_with(prefix) || path.len() == prefix.len() { return .None }
+    let token: view str = path[prefix.len()..]
+    store.validate_upload_token(token.to_owned(), std.sys.Clock.wall().ns / 1_000_000i64)
+}
+
+/// Checks where an upload comes from, its signed address and its size. A reply means it is refused.
+priv fn check_upload(req: http.Request, auth: Auth, store: attach.Store) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } {
+    if !check_same_origin(req.header("host"), req.header("origin"), auth.port()) {
+        return .Some(no_store(response_json_raw(403u16, auth_invalid_json("origin_rejected"))))
+    }
+    if authenticate_cookie(req, auth) is .None {
+        return .Some(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+    }
+    let claims = upload_claims(req, store) ?? return .Some(http.Response.status(404u16))
+    if req.header("content-length") is .Some(length) {
+        if (try std.num.parse_u64(length.trim())).ok() != .Some(claims.size_bytes) {
+            return .Some(http.Response.text(400u16, "Content-Length must match the upload size."))
+        }
+    }
+    .None
+}
+
+/// Writes the body to its place on disk. `check_upload` has already passed.
+priv fn save_upload(mut req: http.Request, store: attach.Store) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let claims = upload_claims(req, store) ?? return http.Response.status(404u16)
+    let writer = match store.begin_upload(claims) {
+        .Ok(w) => w,
+        .Err(e) => return http.Response.text(e.status, e.detail),
+    }
+    if writer.write_chunk(req.body_bytes()) is .Err(e) {
+        writer.abort()
+        return http.Response.text(e.status, e.detail)
+    }
+    match writer.finish() {
+        .Ok(()) => http.Response.no_content(),
+        .Err(e) => http.Response.text(e.status, e.detail),
+    }
+}

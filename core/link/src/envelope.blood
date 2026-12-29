@@ -1,0 +1,97 @@
+/// WebSocket JSON envelope parsing and building matching core/CONTRACT.md.
+/// Uses `std.json.Cursor` to slice raw request payloads without decoding them.
+namespace link
+
+/// Parsed client-to-server WebSocket JSON envelope.
+@derive(std.Eq, std.Show)
+pub enum ClientEnvelope {
+    Request { id: u64, tag: str, payload: str },
+    Ack { request_id: u64 },
+    Interrupt { request_id: u64 },
+    Ping,
+    Ignored,
+}
+
+/// Parses one client JSON text frame. For `Request`, `payload` is copied directly as the raw JSON
+/// substring without parsing its contents beyond syntactic validation via `std.json.Cursor.raw`.
+pub fn parse_client_envelope(text: str) -> ClientEnvelope fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(text)
+    if cur.kind()? != .Object {
+        fail std.json.Bad { at: 0u64, expected: "object", found: std.json.Token.Str }
+    }
+    let tag_kind = match cur.opt_str("_tag")? {
+        .Some(t) => t,
+        .None => return ClientEnvelope.Ignored,
+    }
+    if tag_kind == "Ping" {
+        return ClientEnvelope.Ping
+    }
+    if tag_kind == "Ack" {
+        let rid = cur.field("requestId")?.as_u64()?
+        return ClientEnvelope.Ack { request_id: rid }
+    }
+    if tag_kind == "Interrupt" {
+        let rid = cur.field("requestId")?.as_u64()?
+        return ClientEnvelope.Interrupt { request_id: rid }
+    }
+    if tag_kind == "Request" {
+        let id = cur.field("id")?.as_u64()?
+        let tag = cur.field("tag")?.as_str()?
+        let payload = match cur.opt_field("payload")? {
+            .Some(pc) => std.text.from_utf8_slice(pc.raw()?) ?? "{}",
+            .None => "{}",
+        }
+        return ClientEnvelope.Request { id, tag, payload }
+    }
+    ClientEnvelope.Ignored
+}
+
+/// Builds `{"_tag":"Chunk","requestId":N,"values":[...]}`.
+pub fn build_chunk(request_id: u64, values_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64 + values_json.len())
+    out.push_str(r#"{"_tag":"Chunk","requestId":"#)
+    out.push_u64(request_id)
+    out.push_str(r#","values":"#)
+    out.push_str(values_json)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds `{"_tag":"Exit","requestId":N,"exit":{"_tag":"Success","value":...}}`.
+pub fn build_succeed(request_id: u64, value_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(72u64 + value_json.len())
+    out.push_str(r#"{"_tag":"Exit","requestId":"#)
+    out.push_u64(request_id)
+    out.push_str(r#","exit":{"_tag":"Success","value":"#)
+    out.push_str(value_json)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds `{"_tag":"Exit","requestId":N,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":{...}}]}}`.
+pub fn build_fail(request_id: u64, error_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + error_json.len())
+    out.push_str(r#"{"_tag":"Exit","requestId":"#)
+    out.push_u64(request_id)
+    out.push_str(r#","exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":"#)
+    out.push_str(error_json)
+    out.push_str("}]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds a failure that isn't one of the operation's own error types. The client reads it as text,
+/// so it never has to match a schema.
+pub fn build_die(request_id: u64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64 + message.len())
+    out.push_str(r#"{"_tag":"Exit","requestId":"#)
+    out.push_u64(request_id)
+    out.push_str(r#","exit":{"_tag":"Failure","cause":[{"_tag":"Die","defect":"#)
+    out.push_str(std.json.encode(message))
+    out.push_str("}]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The direct Pong reply frame body.
+pub fn pong_json() -> str {
+    r#"{"_tag":"Pong"}"#
+}

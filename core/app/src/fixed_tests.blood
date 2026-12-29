@@ -1,0 +1,92 @@
+namespace coreapp
+
+test "the templates become valid JSON with this machine's facts" {
+    provide { std.sys.Host } {
+        let p: Place = Place { data_dir: "/d", home: "/home/a \"b\"", cwd: "/w/demo", host: "box", environment_id: "id-1", claude_version: "2.1.336", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        let f: Fixed = Fixed.load("app/data", p)?
+        for tag in ["subscribeServerLifecycle", "server.refreshProviders", "provider.install.subscribe"] {
+            let text: str = match f.answer(tag, "{\"instanceId\":\"claudeAgent\"}", "2026-12-28T13:00:00.000Z") {
+                .Value(t) => t,
+                .Open(t) => t,
+                _ => "",
+            }
+            assert(!text.is_empty())
+            assert(!text.contains("@NOW") && !text.contains("@ENV") && !text.contains("@HO") && !text.contains("@PROV"))
+            let at: std.json.Cursor = std.json.Cursor.new(text)
+            assert(at.raw()?.len == text.trim().len())
+        }
+        assert(f.answer("something.else", "{}", "") is .Unknown)
+        f.set_editors("[\"zed\"]")
+        let config: str = f.config("now", "{\"mine\":1}", "[]")
+        assert(std.json.Cursor.new(config).raw()?.len == config.len())
+        assert(config.contains("\"settings\":{\"mine\":1}") && config.contains("\"keybindings\":[]") && config.contains("\"availableEditors\":[\"zed\"]"))
+        assert(!config.contains("@SETTINGS") && !config.contains("@KEYS") && !config.contains("@NOW"))
+        // What someone starts with must itself be accepted.
+        let dir: str = std.path.join("/tmp", "core-fixed-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let kept: settings.Settings = settings.Settings.open(dir, f.defaults)?
+        assert(kept.keybindings_json().contains("sidebar.toggle") && kept.json().contains("responseStreamingMode"))
+        assert(kept.json().contains("\"antigravity\":{\"driver\":\"antigravity\",\"enabled\":true}"))
+        let _ = kept.update("{\"patch\":{\"responseStreamingMode\":\"turn\"}}")?
+    }
+}
+
+test "failures carry the fields the screen reads" {
+    let changed = work.make_error(.IoFailed, "Workspace file 'a' in '/w' changed on disk and was not written: /w/a")
+    assert(failure("projects.writeFile", "{}", changed).contains("\"failure\":\"changed_on_disk\""))
+    let gone = work.make_error(.NotFound, "Editor command not found: zed")
+    assert(failure("shell.openInEditor", "{\"editor\":\"zed\",\"cwd\":\"/w\"}", gone) == "{\"_tag\":\"ExternalLauncherCommandNotFoundError\",\"editor\":\"zed\",\"command\":\"zed\"}")
+    assert(failure("vcs.pull", "{\"cwd\":\"/w\"}", work.make_error(.GitFailed, "no")).contains("GitCommandError"))
+}
+
+test "provider effort and local names come from the selected turn" {
+    let options = r#"[{"id":"fast","value":true},{"id":"reasoningEffort","value":"high"}]"#
+    assert(effort(options, "reasoningEffort")? == "high")
+    assert(effort(options, "effort")? == "")
+    assert(local_title("  Fix the checkout\nMore details") == "Fix the checkout")
+    assert(local_title("").is_empty())
+    assert(local_title("What is this ![a.png](t3-context://v1/image/i1)") == "What is this")
+    assert(local_title("![a.png](t3-context://v1/image/i1)") == "a.png")
+    assert(local_title("Read [notes.txt](t3-context://v1/file/f1) and [this](https://a.b)") == "Read notes.txt and [this](https://a.b)")
+}
+
+test "both provider lists reflect which CLIs are installed" {
+    provide { std.sys.Host } {
+        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        for count in 0..3 {
+            if count == 0 { p.codex_version = "unknown" }
+            if count == 1 { p.codex_version = "0.174.0" }
+            if count == 2 { p.claude_version = "2.1.336" }
+            let f = Fixed.load("app/data", p)?
+            let reply = match f.answer("server.refreshProviders", "{}", "now") { .Value(v) => v, _ => "" }
+            let list = std.json.Cursor.new(reply).field("providers")?
+            let n: u64 = 0
+            while list.next_elem()? is .Some(provider) {
+                assert(provider.field("version")?.as_str()? != "unknown")
+                assert(provider.field("checkedAt")?.as_str()? == "now")
+                n += 1
+            }
+            assert(n == count)
+        }
+    }
+}
+
+test "Antigravity joins the list of agents, with its own models once it told them" {
+    provide { std.sys.SystemFs } {
+        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        let f = Fixed.load("app/data", p)?
+        f.set_antigravity("", "Not signed in")
+        assert(f.available("now").contains("\"message\":\"Not signed in\""))
+        assert(f.ask_antigravity())
+        assert(!f.ask_antigravity())
+        f.set_antigravity(r#"[{"id":"model","type":"select","currentValue":"g-2","options":[{"value":"g-1","name":"G 1"},{"value":"g-2","name":"G 2"}]}]"#, "")
+        assert(!f.ask_antigravity())
+        let list = std.json.Cursor.new(f.available("now"))
+        let count: u64 = 0
+        while list.next_elem()? is .Some(_) { count += 1 }
+        assert(count == 2)
+        assert(f.available("now").contains("\"slug\":\"g-2\",\"name\":\"G 2\",\"aliases\":[\"antigravity-default\"]"))
+        assert(f.config("now", "{}", "[]").contains("\"slug\":\"g-1\""))
+        assert(!f.config("now", "{}", "[]").contains("@PROVIDERS@"))
+    }
+}

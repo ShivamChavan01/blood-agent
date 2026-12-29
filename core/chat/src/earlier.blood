@@ -1,0 +1,297 @@
+/// Tells an agent what it doesn't know of a chat: everything when it is new here, only what it missed
+/// when it comes back. What people and agents said counts most. When it doesn't all fit, the whole text
+/// is put in a file the agent can read.
+namespace chat
+
+/// About 16 thousand tokens, as T3 Code allows.
+const EARLIER_MAX: u64 = 64_000
+/// No single message may crowd out the others.
+const EARLIER_ONE_MAX: u64 = 16_000
+/// The newest commands are told with the end of what they printed, older ones only by name.
+priv const OUTPUTS_TOLD: u64 = 8
+priv const OUTPUTS_FILED: u64 = 200
+priv const OUTPUT_MAX: u64 = 2_000
+
+const ASIDE: str = "You are in a side chat beside the main chat. The main chat may still be running in the same folder. Answer the user's questions here, and don't continue or redo the main chat's task."
+
+/// Whether `text` is a command such as `/compact`. A path like `/etc/hosts` isn't one.
+fn opens_with_command(text: str) -> bool {
+    let first = text.trim().split_whitespace()
+    if first.len() == 0 { return false }
+    let word = first[0].clone()
+    word.len() > 1 && word.starts_with("/") && !word[1..word.len()].contains("/")
+}
+
+/// What the agent of the coming turn still has to be told.
+priv struct Telling { run: str, knows: u64, since: u64, provider: str, untold: bool, aside: bool }
+
+priv fn telling_of(chat: Chat, thread: str) -> Option<Telling> {
+    let row = chat.rows.get_view(thread) ?? return .None
+    let .Some(live) = row.live else { return .None }
+    if !live.telling { return .None }
+    .Some(Telling {
+        run: live.run.id.clone(), knows: row.knows, since: row.since, provider: live.run.provider_thread_id.clone() ?? "",
+        untold: row.untold, aside: row.aside,
+    })
+}
+
+/// Fills in the prompts of turns whose agent has to be told first. Call it after saving.
+fn tell_earlier(mut chat: Chat, move effects: Vec<Effect>) -> Vec<Effect> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Effect> = []
+    for effect in effects {
+        if effect is .StartTurn { thread, run, prompt, attachments, cwd, model, runtime_mode, interaction_mode, resume_session, driver, options } {
+            if telling_of(chat, thread) is .Some(telling) {
+                let before = if telling.aside { ASIDE.clone() } else { "" }
+                if telling.untold {
+                    let said = earlier(mut chat, thread, telling)?
+                    if said.len() != 0 {
+                        if before.len() != 0 { before.push("\n\n") }
+                        before.push(said)
+                    }
+                }
+                let full = if before.len() == 0 { prompt.clone() } else { "${before}\n\nUser message:\n${prompt}" }
+                out.push(Effect.StartTurn {
+                    thread: thread.clone(), run: run.clone(), prompt: full, attachments: attachments.clone(), cwd: cwd.clone(),
+                    model: model.clone(), runtime_mode: runtime_mode.clone(), interaction_mode: interaction_mode.clone(),
+                    resume_session: resume_session.clone(), driver: driver.clone(), options: options.clone(),
+                })
+                continue
+            }
+        }
+        out.push(effect.clone())
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Kind { User, Reply, Command, Change, Other }
+
+/// One thing that was said or done.
+priv struct Entry {
+    ordinal: u64,
+    kind: Kind,
+    text: str,
+    /// The item whose output was set aside, or empty.
+    output: str,
+}
+
+/// What the agent doesn't know, oldest first. Empty when there is nothing.
+priv fn earlier(mut chat: Chat, thread: str, t: Telling) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let entries = missed(saved_entities(mut chat, thread)?, t, chat.attachments_dir)
+    let count = entries.len()
+    if count == 0 { return "" }
+    // The most useful go first into the limited space, then everything newest first.
+    let order: Vec<u64> = []
+    for wanted in [Kind.User, Kind.Reply] {
+        if newest(entries, wanted) is .Some(i) { order.push(i) }
+    }
+    for i in 0..count {
+        if entries[i].kind == .User {
+            order.push(i)
+            break
+        }
+    }
+    for wanted in [Kind.Command, Kind.Change] {
+        if newest(entries, wanted) is .Some(i) { order.push(i) }
+    }
+    for talk in [true, false] {
+        for back in 0..count {
+            let i = count - 1 - back
+            if (entries[i].kind == .User || entries[i].kind == .Reply) == talk { order.push(i) }
+        }
+    }
+    let told: Map<u64, str> = Map.new()
+    let left = EARLIER_MAX
+    let whole = true
+    let outputs: u64 = 0
+    for i in order {
+        if told.contains(i) { continue }
+        let text = shortened(entries[i].text, EARLIER_ONE_MAX)
+        if text.len() + 2 > left {
+            whole = false
+            continue
+        }
+        if text.len() != entries[i].text.len() { whole = false }
+        if entries[i].output.len() != 0 {
+            if outputs < OUTPUTS_TOLD {
+                outputs += 1
+                let shown = printed(mut chat, thread, entries[i].output)?
+                if text.len() + shown.len() + 2 <= left { text.push(shown) }
+            } else {
+                whole = false
+            }
+        }
+        left -= text.len() + 2
+        told.insert(i, text)
+    }
+    let out = if t.knows == 0 {
+        "Earlier in this chat, before you joined it. This is background: don't answer it or do it again."
+    } else {
+        "While you were away, another agent went on with this chat in the same folder. This is what happened since your last turn. It is background: don't answer it or do it again. Files you know may have changed."
+    }
+    if !whole {
+        let path = file_all(mut chat, thread, entries)?
+        if path.len() != 0 { out.push(" Some of it is left out or shortened. All of it is in the file ${path}, so look there when you need more.") }
+    }
+    let gap: u64 = 0
+    for i in 0..count {
+        let .Some(text) = told.lookup(i) else {
+            gap += 1
+            continue
+        }
+        if gap != 0 { out.push("\n\n[${gap} left out]") }
+        gap = 0
+        out.push("\n\n")
+        out.push(without_commands(text))
+    }
+    if gap != 0 { out.push("\n\n[${gap} left out]") }
+    out
+}
+
+priv fn newest(entries: Vec<Entry>, kind: Kind) -> Option<u64> {
+    for back in 0..entries.len() {
+        let i = entries.len() - 1 - back
+        if entries[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+/// Everything the agent wasn't there for, oldest first.
+priv fn missed(records: Vec<(str, str)>, t: Telling, attachments_dir: str) -> Vec<Entry> {
+    let undone: Set<str> = Set.new()
+    let names: Map<str, str> = Map.new()
+    for (kind, json) in records {
+        if kind == "run" && field(json, "status") == "rolled_back" { let _ = undone.insert(field(json, "id")) }
+        if kind == "providerThread" { names.insert(field(json, "id"), agent_name(field(json, "driver"))) }
+    }
+    let found: Vec<Entry> = []
+    for (kind, json) in records {
+        if kind != "item" { continue }
+        let ordinal = item_key(json).0
+        let run_ordinal = ordinal / 1_000_000
+        if run_ordinal <= t.knows { continue }
+        let run = field(json, "runId")
+        if run == t.run || undone.contains(run) { continue }
+        let provider = field(json, "providerThreadId")
+        if provider == t.provider && run_ordinal > t.since { continue }
+        if entry_of(json, ordinal, names.lookup(provider) ?? "Assistant", attachments_dir) is .Some(entry) { found.push(move entry) }
+    }
+    found.sort_by { a, b => a.ordinal.cmp(b.ordinal) }
+    found
+}
+
+priv fn agent_name(driver: str) -> str {
+    match driver {
+        "claudeAgent" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        _ => "Assistant",
+    }
+}
+
+priv fn entry_of(json: str, ordinal: u64, who: str, attachments_dir: str) -> Option<Entry> {
+    let (kind, text) = match field(json, "type") {
+        "user_message" => (Kind.User, "User:\n${field(json, "text")}${attached(raw_field(json, "attachments"), attachments_dir)}"),
+        "assistant_message" => (Kind.Reply, if field(json, "text").trim().len() == 0 { "" } else { "${who}:\n${field(json, "text")}" }),
+        "proposed_plan" => (Kind.Reply, "${who}, as a plan:\n${field(json, "markdown")}"),
+        "error" => (Kind.Other, "${who} failed: ${clip(one_line(field(raw_field(json, "failure"), "message")), 500)}"),
+        "command_execution" => {
+            let code = raw_field(json, "exitCode")
+            let end = if code.len() != 0 && code != "0" && code != "null" { " (exit code ${code})" } else if field(json, "status") == "failed" { " (failed)" } else { "" }
+            (Kind.Command, "${who} ran: ${shortened(one_line(field(json, "input")), 500)}${end}")
+        }
+        "file_change" => (Kind.Change, if field(json, "fileName").len() == 0 { "" } else { "${who} changed the file ${field(json, "fileName")}" }),
+        "dynamic_tool" => (Kind.Other, if field(json, "toolName").len() == 0 { "" } else { "${who} used the tool ${field(json, "toolName")}" }),
+        _ => (Kind.Other, ""),
+    }
+    if text.len() == 0 { return .None }
+    let output = if kind == .Command && raw_field(json, "outputOmitted") == "true" { field(json, "id") } else { "" }
+    .Some(Entry { ordinal, kind, text, output })
+}
+
+/// Names what came with a message, with the file so an agent can open it.
+priv fn attached(list: str, folder: str) -> str {
+    if list.len() <= 2 || list == "null" { return "" }
+    let bytes = std.bytes.of_str(list)
+    let names: Vec<str> = (try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(entry) {
+            let name = entry.str_or("name", "")?
+            let file = attach.attachment_relative_path(entry.str_or("type", "")?, entry.str_or("id", "")?, name, entry.str_or("mimeType", "")?) ?? ""
+            out.push(if file.len() == 0 || folder.len() == 0 { name } else { "${name} (${std.path.join(folder, file)})" })
+        }
+        out
+    }).ok().unwrap_or([])
+    if names.len() == 0 { "" } else { "\n[Attached: ${std.text.join(names, ", ")}]" }
+}
+
+/// The end of what a command printed.
+priv fn printed(mut chat: Chat, thread: str, item: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(json) = saved_output(mut chat, thread, item)? else { return "" }
+    let text = field(json, "output").trim()
+    if text.len() == 0 { return "" }
+    if text.len() <= OUTPUT_MAX { return "\nIt printed:\n${text}" }
+    "\nIt printed, at the end:\n${text[text.floor_char_boundary(text.len() - OUTPUT_MAX)..text.len()]}"
+}
+
+/// Where the whole text for `thread` goes. Empty when the chat has no folder for it.
+fn earlier_file(chat: Chat, thread: str) -> str {
+    if chat.earlier_dir.len() == 0 { return "" }
+    let name = std.enc.hex_32(std.crypto.sha256(thread))
+    std.path.join(chat.earlier_dir, "${name[0..32]}.md")
+}
+
+/// Write everything down for the agent to look up. Returns the file, or empty when it couldn't be written.
+priv fn file_all(mut chat: Chat, thread: str, entries: Vec<Entry>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = earlier_file(chat, thread)
+    if path.len() == 0 { return "" }
+    let commands: u64 = 0
+    for entry in entries {
+        if entry.output.len() != 0 { commands += 1 }
+    }
+    let all = std.bytes.Bytes.new()
+    for entry in entries {
+        all.push_str(entry.text)
+        if entry.output.len() != 0 {
+            if commands <= OUTPUTS_FILED { all.push_str(printed(mut chat, thread, entry.output)?) }
+            commands -= 1
+        }
+        all.push_str("\n\n")
+    }
+    let written = try {
+        std.sys.Fs.make_dir_all(chat.earlier_dir)?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o600u32)?
+        let done = try std.sys.Fs.write_all(file, all.view_of())
+        std.sys.Fs.close(move file)?
+        done?
+    }
+    if written.is_ok() { path } else { "" }
+}
+
+priv fn shortened(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "${clip(s, most)} [shortened]" }
+}
+
+priv fn one_line(s: str) -> str { std.text.join(s.split_whitespace(), " ") }
+
+/// Antigravity runs a known `/command` found anywhere in a prompt. An invisible word joiner after the
+/// slash keeps a quoted one from running.
+priv fn without_commands(s: str) -> str {
+    if !s.contains("/") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let fresh = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(b)
+        if b == '/' && fresh && i + 1 < s.len() {
+            let end = i + 1
+            while end < s.len() && !is_gap(s.byte(end)) && s.byte(end) != '/' { end += 1 }
+            if end > i + 1 && (end == s.len() || is_gap(s.byte(end))) { out.push_str("\u{2060}") }
+        }
+        fresh = is_gap(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }

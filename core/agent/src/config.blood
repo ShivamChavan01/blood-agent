@@ -1,0 +1,57 @@
+/// What a `Fleet` is told once, and how T3 Code's modes reach Claude Code.
+namespace agent
+
+pub struct Config {
+    /// The program and any words before Claude Code's own flags.
+    pub command: Vec<str>,
+    /// Extra `KEY=VALUE` variables for every agent, on top of this process's.
+    pub env: Vec<str>,
+    /// How long an idle agent stays awake.
+    pub idle_ms: u64,
+    /// How long an agent stays asleep before it is closed.
+    pub asleep_ms: u64,
+    /// The oldest sleeper is closed when there are more than this.
+    pub max_asleep: u64,
+    /// How long a woken agent has to react to a message, and a stopped turn to end.
+    pub react_ms: u64,
+    /// Give each agent its own systemd scope when this user has a systemd.
+    pub scopes: bool,
+    /// Page sleepers out even when swap is a disk. It frees the same memory, but waking then
+    /// takes about a second in place of a few hundredths.
+    pub page_out_to_disk: bool,
+    /// Directory where chat attachments are stored, empty to skip reading attachment files.
+    pub attachments_dir: str = "",
+    /// Folders Claude may read without asking, as absolute paths.
+    pub readable: Vec<str> = [],
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        command: ["claude"],
+        env: [],
+        idle_ms: 60_000,
+        asleep_ms: 14_400_000,
+        max_asleep: 12,
+        react_ms: 10_000,
+        scopes: true,
+        page_out_to_disk: false,
+    }
+}
+
+priv const FULL_ACCESS: str = "full-access"
+
+/// Claude Code's name for T3 Code's `runtimeMode`, as `ClaudeAdapter.ts` maps it. An unknown
+/// mode gets the one that asks the most.
+priv fn permission_mode(mode: str) -> str {
+    if mode == "auto-accept-edits" {
+        "acceptEdits"
+    } else if mode == "auto" {
+        "auto"
+    } else if mode == "plan" {
+        "plan"
+    } else if mode == FULL_ACCESS {
+        "bypassPermissions"
+    } else {
+        "default"
+    }
+}

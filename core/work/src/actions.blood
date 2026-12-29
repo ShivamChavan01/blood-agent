@@ -1,0 +1,1271 @@
+/// Stacked Git actions (`git.runStackedAction`) and GitHub PR helpers (`git.resolvePullRequest`,
+/// `git.preparePullRequestThread`) matching T3 Code's contracts and progress events.
+namespace work
+
+const MAX_PROGRESS_TEXT_BYTES: u64 = 4_000u64
+const MAX_PATCH_CONTEXT_BYTES: u64 = 120_000u64
+const GH_TIMEOUT_NS: u64 = 60_000_000_000u64
+const GH_MAX_OUT_BYTES: u64 = 2_097_152u64
+const GH_MAX_ERR_BYTES: u64 = 262_144u64
+
+struct CommitOutcome {
+    status: str,
+    commit_sha: Option<str>,
+    subject: Option<str>,
+}
+
+struct PushOutcome {
+    status: str,
+    branch: Option<str>,
+    upstream_branch: Option<str>,
+    set_upstream: bool,
+    remote_name: Option<str>,
+}
+
+struct PrOutcome {
+    status: str,
+    url: Option<str>,
+    number: Option<u64>,
+    base_branch: Option<str>,
+    head_branch: Option<str>,
+    title: Option<str>,
+}
+
+/// Resolved pull request metadata matching `GitResolvedPullRequest`.
+pub struct ResolvedPr {
+    pub number: u64,
+    pub title: str,
+    pub url: str,
+    pub base_branch: str,
+    pub head_branch: str,
+    pub state: str,
+    pub head_sha: Option<str>,
+    pub is_cross_repo: bool,
+    pub head_owner: Option<str>,
+}
+
+/// Implements `git.runStackedAction` using `writer` for generated messages and `gh` for PRs.
+/// Every progress event JSON is passed immediately to `progress` as it occurs, ending with
+/// `action_finished` on success or `action_failed` on failure.
+pub fn run_action(
+    payload: str,
+    writer: Writer,
+    progress: str -> (),
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    run_action_with(payload, writer, ["gh"], progress)?
+}
+
+/// Variant of `run_action` that accepts the `gh` command vector (used by tests with a stand-in).
+pub fn run_action_with(
+    payload: str,
+    writer: Writer,
+    gh_cmd: [str],
+    progress: str -> (),
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let action_id: str = req_str_field(c, "actionId")?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let action: str = req_str_field(c, "action")?
+    let commit_message_opt: Option<str> = opt_str_field(c, "commitMessage")?
+    let feature_branch: bool = bool_field(c, "featureBranch", false)?
+    let expected_branch_opt: Option<str> = opt_str_field(c, "expectedBranch")?
+    let file_paths_opt: Option<Vec<str>> = opt_str_array_field(c, "filePaths")?
+
+    let wants_commit: bool = action == "commit" || action == "commit_push" || action == "commit_push_pr"
+    let wants_pr: bool = action == "create_pr" || action == "commit_push_pr"
+    if !wants_commit && action != "push" && action != "create_pr" {
+        fail make_error(.BadInput, "Unknown git action '$action'.")
+    }
+
+    let current_phase: Option<str> = .None
+    let created_branch: Option<str> = .None
+
+    try {
+        let repo: RepoInfo = require_repo(cwd)?
+        let initial_branch: Option<str> = read_current_branch(cwd)?
+        let upstream_initial: Option<str> = match initial_branch {
+            .Some(b) => read_upstream_ref(cwd, b),
+            .None => .None,
+        }
+        let wants_push: bool = action == "push" || action == "commit_push" || action == "commit_push_pr" || (action == "create_pr" && create_pr_needs_push(cwd, initial_branch, upstream_initial))
+
+        if feature_branch && !wants_commit {
+            fail make_error(.BadInput, "Feature-branch checkout is only supported for commit actions.")
+        }
+
+        let phases: Vec<str> = []
+        if feature_branch { phases.push("branch") }
+        if wants_commit { phases.push("commit") }
+        if wants_push { phases.push("push") }
+        if wants_pr { phases.push("pr") }
+        emit_action_started(action_id, cwd, action, phases.view_of(), progress)
+
+        if !feature_branch && wants_push && initial_branch.is_none() {
+            fail make_error(.GitFailed, "Cannot push from detached HEAD.")
+        }
+        if !feature_branch && wants_pr && initial_branch.is_none() {
+            fail make_error(.GitFailed, "Cannot create a pull request from detached HEAD.")
+        }
+        match expected_branch_opt {
+            .Some(exp) if !exp.is_empty() => {
+                if initial_branch.is_none() || (initial_branch ?? "") != exp {
+                    fail make_error(.GitFailed, "$exp is no longer checked out at $cwd. Nothing was changed.")
+                }
+            },
+            _ => (),
+        }
+
+        let validated_paths: Option<Vec<str>> = match file_paths_opt {
+            .Some(fps) => .Some(validate_file_paths(repo.root, fps)?),
+            .None => .None,
+        }
+
+        let branch_created_name: Option<str> = .None
+        let branch_status: str = "skipped_not_requested"
+        let pre_suggestion: Option<CommitSuggestion> = .None
+        let current_branch: Option<str> = initial_branch.clone()
+        // When a feature branch is created intentionally, later steps verify that branch instead.
+        let step_branch: Option<str> = if feature_branch { .None } else { expected_branch_opt }
+
+        if feature_branch {
+            current_phase = .Some("branch")
+            emit_phase_started(action_id, cwd, action, "branch", "Preparing feature branch...", .None, progress)
+            let start_head: Option<str> = read_head_sha(cwd)
+            let start_point: Option<str> = match start_head {
+                .Some(sha) => match initial_branch {
+                    .Some(b) => .Some("refs/heads/$b"),
+                    .None => .Some(sha),
+                },
+                .None => .None,
+            }
+            let sug_opt: Option<CommitSuggestion> = resolve_commit_suggestion(
+                cwd,
+                writer,
+                initial_branch,
+                commit_message_opt,
+                validated_paths,
+                true,
+            )?
+            let .Some(sug) = sug_opt else {
+                fail make_error(.BadInput, "Cannot create a feature branch because there are no changes to commit.")
+            }
+            let existing: Vec<str> = list_local_branches(cwd)?
+            if start_point.is_none() {
+                match initial_branch {
+                    .Some(b) => existing.push(b.clone()),
+                    .None => (),
+                }
+            }
+            let preferred: str = sug.branch ?? sug.subject.clone()
+            let new_branch: str = resolve_auto_feature_branch_name(existing.view_of(), preferred)
+            validate_new_branch_name(new_branch)?
+
+            let checked_now: Option<str> = read_current_branch(cwd)?
+            if (checked_now ?? "") != (initial_branch ?? "") {
+                let label: str = initial_branch ?? "The starting commit"
+                fail make_error(.GitFailed, "$label is no longer checked out at $cwd. Nothing was changed.")
+            }
+
+            match start_point {
+                .Some(sp) => {
+                    create_ref_impl(cwd, new_branch, .Some(sp), false)?
+                    let _ = switch_ref_impl(cwd, new_branch)?
+                },
+                .None => {
+                    let _ = run_user_git_ok(cwd, [], ["checkout", "-b", new_branch.clone(), "--"], 30_000_000_000u64, "create feature branch")?
+                },
+            }
+            created_branch = .Some(new_branch.clone())
+            branch_created_name = .Some(new_branch.clone())
+            branch_status = "created"
+            current_branch = .Some(new_branch.clone())
+            step_branch = .Some(new_branch)
+            pre_suggestion = .Some(sug)
+        }
+
+        let commit_res: CommitOutcome = if wants_commit {
+            current_phase = .Some("commit")
+            run_commit_step(
+                action_id,
+                cwd,
+                action,
+                writer,
+                current_branch,
+                commit_message_opt,
+                pre_suggestion,
+                validated_paths,
+                branch_created_name,
+                step_branch,
+                progress,
+            )?
+        } else {
+            CommitOutcome { status: "skipped_not_requested", commit_sha: .None, subject: .None }
+        }
+
+        let push_res: PushOutcome = if wants_push {
+            current_phase = .Some("push")
+            emit_phase_started(action_id, cwd, action, "push", "Pushing...", .None, progress)
+            let push_expected: Option<str> = match step_branch {
+                .Some(sb) => .Some(sb),
+                .None => if wants_pr { current_branch.clone() } else { .None },
+            }
+            run_push_step(cwd, current_branch, push_expected)?
+        } else {
+            PushOutcome { status: "skipped_not_requested", branch: .None, upstream_branch: .None, set_upstream: false, remote_name: .None }
+        }
+
+        let pr_res: PrOutcome = if wants_pr {
+            current_phase = .Some("pr")
+            emit_phase_started(action_id, cwd, action, "pr", "Preparing PR...", .None, progress)
+            run_pr_step(action_id, cwd, action, writer, gh_cmd, current_branch, push_res, progress)?
+        } else {
+            PrOutcome { status: "skipped_not_requested", url: .None, number: .None, base_branch: .None, head_branch: .None, title: .None }
+        }
+
+        let result_json: str = encode_action_result_json(action, branch_status, branch_created_name, commit_res, push_res, pr_res)
+        emit_action_finished(action_id, cwd, action, result_json, progress)
+        result_json
+    } catch {
+        e => {
+            emit_action_failed(action_id, cwd, action, current_phase, e.message, created_branch, progress)
+            fail e
+        },
+    }
+}
+
+priv fn run_commit_step(
+    action_id: str,
+    cwd: str,
+    action: str,
+    writer: Writer,
+    branch: Option<str>,
+    commit_message_opt: Option<str>,
+    pre_suggestion: Option<CommitSuggestion>,
+    file_paths_opt: Option<Vec<str>>,
+    created_branch: Option<str>,
+    expected_branch: Option<str>,
+    progress: str -> (),
+) -> CommitOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let sug_opt: Option<CommitSuggestion> = match pre_suggestion {
+        .Some(s) => .Some(s.clone()),
+        .None => {
+            let needs_gen: bool = match commit_message_opt {
+                .Some(m) => m.trim().is_empty(),
+                .None => true,
+            }
+            if needs_gen {
+                emit_phase_started(action_id, cwd, action, "commit", "Generating commit message...", .None, progress)
+            }
+            resolve_commit_suggestion(cwd, writer, branch, commit_message_opt, file_paths_opt, false)?
+        },
+    }
+    let .Some(sug) = sug_opt else {
+        return CommitOutcome { status: "skipped_no_changes", commit_sha: .None, subject: .None }
+    }
+
+    match expected_branch {
+        .Some(exp) if !exp.is_empty() => {
+            let now_branch: Option<str> = read_current_branch(cwd)?
+            if (now_branch ?? "") != exp {
+                fail make_error(.GitFailed, "$exp is no longer checked out at $cwd. Nothing was changed.")
+            }
+        },
+        _ => (),
+    }
+
+    emit_phase_started(action_id, cwd, action, "commit", "Committing...", created_branch, progress)
+
+    // Staging would mark conflicts as solved, and undoing that would lose the merge.
+    if has_conflicts(cwd)? {
+        fail make_error(.GitFailed, "Some files still have merge conflicts. Solve them and stage those files, then commit.")
+    }
+    // Snapshot the current index tree so any failure (e.g. pre-commit hook) restores the exact
+    // staged state without touching the working tree.
+    let .Some(saved_index_tree) = write_current_index_tree(cwd) else {
+        fail make_error(.GitFailed, "Git couldn't read what is staged. Nothing was changed.")
+    }
+    let has_head: bool = read_head_sha(cwd).is_some()
+    let message: str = format_commit_message(sug.subject, sug.body)
+
+    let commit_args: Vec<str> = ["commit", "-m", message]
+    match file_paths_opt {
+        .Some(fps) => {
+            let stage_args: Vec<str> = ["add", "-A", "--"]
+            for i in 0u64..fps.len() {
+                stage_args.push(fps[i].clone())
+            }
+            let st_out: CmdOutput = run_user_git(cwd, [], stage_args.view_of(), 60_000_000_000u64, "stage selected files")?
+            if !(st_out.status is .Code(0)) {
+                restore_index_state(cwd, saved_index_tree)
+                let why: str = std.sys.decode_utf8_lossy(st_out.stderr)
+                fail git_failure("stage selected files", st_out.status, why)
+            }
+            commit_args.push("--only")
+            commit_args.push("--")
+            for i in 0u64..fps.len() {
+                commit_args.push(fps[i].clone())
+            }
+        },
+        .None => {
+            let has_staged: bool = has_staged_changes(cwd, has_head)
+            if !has_staged {
+                let st_out: CmdOutput = run_user_git(cwd, [], ["add", "-A", "--", ":/"], 60_000_000_000u64, "stage changes")?
+                if !(st_out.status is .Code(0)) {
+                    restore_index_state(cwd, saved_index_tree)
+                    let why: str = std.sys.decode_utf8_lossy(st_out.stderr)
+                    fail git_failure("stage changes", st_out.status, why)
+                }
+            }
+        },
+    }
+
+    let cmd: std.sys.Command = user_git_command(cwd, [], commit_args.view_of())
+    let out: CmdOutput = run_cmd_streamed(cmd, [], USER_GIT_MAX_OUT_BYTES, USER_GIT_MAX_ERR_BYTES, 0u64) { is_err, line =>
+        let cleaned: str = sanitize_progress_text(line)
+        if !cleaned.is_empty() {
+            let stream_name: str = if is_err { "stderr" } else { "stdout" }
+            emit_hook_output(action_id, cwd, action, stream_name, cleaned, progress)
+        }
+    }?
+
+    if !(out.status is .Code(0)) {
+        restore_index_state(cwd, saved_index_tree)
+        let err_text: str = std.sys.decode_utf8_lossy(out.stderr)
+        let out_text: str = std.sys.decode_utf8_lossy(out.stdout)
+        if is_nothing_to_commit(err_text) || is_nothing_to_commit(out_text) {
+            return CommitOutcome { status: "skipped_no_changes", commit_sha: .None, subject: .None }
+        }
+        let detail: str = if !err_text.trim().is_empty() { err_text } else { out_text }
+        fail git_failure("commit", out.status, detail)
+    }
+
+    let sha_opt: Option<str> = read_head_sha(cwd)
+    CommitOutcome { status: "created", commit_sha: sha_opt, subject: .Some(sug.subject) }
+}
+
+priv fn write_current_index_tree(cwd: str) -> Option<str> needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", false, [], ["write-tree"], 256u64)?
+    } catch {
+        _ => return .None,
+    }
+    if !(out.status is .Code(0)) { return .None }
+    let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn restore_index_state(cwd: str, tree: str) needs { std.sys.Process } {
+    let _ = try { run_git_raw(cwd, "", false, [], ["read-tree", tree.clone()], 4096u64)? } catch { _ => return }
+}
+
+priv fn has_conflicts(cwd: str) -> bool needs { std.sys.Process } fails { WorkError } {
+    let out: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["diff", "--name-only", "--diff-filter=U"], 65_536u64)?
+    out.stdout.len() != 0u64
+}
+
+priv fn has_staged_changes(cwd: str, has_head: bool) -> bool needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = if has_head {
+        try { run_git_raw(cwd, "", true, [], ["diff", "--cached", "--quiet"], 256u64)? } catch { _ => return false }
+    } else {
+        try { run_git_raw(cwd, "", true, [], ["ls-files", "--cached"], 4096u64)? } catch { _ => return false }
+    }
+    if has_head {
+        out.status is .Code(1)
+    } else {
+        out.status is .Code(0) && !std.sys.decode_utf8_lossy(out.stdout).trim().is_empty()
+    }
+}
+
+priv fn is_nothing_to_commit(text: str) -> bool {
+    let low: str = to_ascii_lower(text)
+    low.contains("nothing to commit") || low.contains("nothing added to commit") || low.contains("no changes added to commit")
+}
+
+priv fn resolve_commit_suggestion(
+    cwd: str,
+    writer: Writer,
+    branch: Option<str>,
+    commit_message_opt: Option<str>,
+    file_paths_opt: Option<Vec<str>>,
+    include_branch: bool,
+) -> Option<CommitSuggestion> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    match commit_message_opt {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let (subject, body) = parse_custom_commit_message(raw)
+            if !subject.is_empty() {
+                if !has_any_changes(cwd, file_paths_opt)? {
+                    return .None
+                }
+                let br: Option<str> = if include_branch { .Some(sanitize_feature_branch_name(subject)) } else { .None }
+                return .Some(CommitSuggestion { subject, body, branch: br })
+            }
+        },
+        _ => (),
+    }
+
+    let changed: Vec<str> = list_changed_files(cwd, file_paths_opt)?
+    if changed.len() == 0u64 {
+        return .None
+    }
+    let has_head: bool = read_head_sha(cwd).is_some()
+    let has_staged: bool = file_paths_opt.is_none() && has_staged_changes(cwd, has_head)
+    let base: str = if has_head { "HEAD" } else { EMPTY_TREE_OID }
+    let summary_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat"]
+    let patch_args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
+    if has_staged {
+        summary_args.push("--cached")
+        patch_args.push("--cached")
+    }
+    summary_args.push(base.clone())
+    patch_args.push(base)
+    summary_args.push("--")
+    patch_args.push("--")
+    match file_paths_opt {
+        .Some(fps) => {
+            for i in 0u64..fps.len() {
+                summary_args.push(fps[i].clone())
+                patch_args.push(fps[i].clone())
+            }
+        },
+        .None => (),
+    }
+    let (sum_raw, _) = run_git_read_bytes(cwd, summary_args.view_of(), 65_536u64, "diff stat")?
+    let (pat_raw, _) = run_git_read_bytes(cwd, patch_args.view_of(), MAX_PATCH_CONTEXT_BYTES, "diff patch")?
+    let staged_summary: str = std.sys.decode_utf8_lossy(sum_raw)
+    if staged_summary.trim().is_empty() {
+        staged_summary = std.text.join(changed.clone(), "\n")
+    }
+    let staged_patch: str = std.sys.decode_utf8_lossy(pat_raw)
+    .Some(generate_commit_suggestion(writer, cwd, branch, staged_summary, staged_patch, changed.view_of(), include_branch))
+}
+
+priv fn has_any_changes(cwd: str, file_paths_opt: Option<Vec<str>>) -> bool needs { std.sys.Process } fails { WorkError } {
+    let files: Vec<str> = list_changed_files(cwd, file_paths_opt)?
+    files.len() > 0u64
+}
+
+priv fn list_changed_files(cwd: str, file_paths_opt: Option<Vec<str>>) -> Vec<str> needs { std.sys.Process } fails { WorkError } {
+    let args: Vec<str> = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    match file_paths_opt {
+        .Some(fps) => {
+            args.push("--")
+            for i in 0u64..fps.len() {
+                args.push(fps[i].clone())
+            }
+        },
+        .None => (),
+    }
+    let (raw, _trunc) = run_git_read_bytes(cwd, args.view_of(), 1_048_576u64, "read status")?
+    let parts: Vec<Vec<u8>> = split_nul(raw.view_of())
+    let files: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: [u8] = parts[i].view_of()
+        if p.len >= 4u64 && p[2] == ' ' {
+            let x: u8 = p[0]
+            let y: u8 = p[1]
+            let path: str = std.text.from_utf8_lossy(p[3u64..p.len])
+            if !path.is_empty() { files.push(path) }
+            if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    files
+}
+
+priv fn run_push_step(
+    cwd: str,
+    branch_opt: Option<str>,
+    expected_branch: Option<str>,
+) -> PushOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let .Some(branch) = branch_opt else {
+        fail make_error(.GitFailed, "Cannot push from detached HEAD.")
+    }
+    match expected_branch {
+        .Some(exp) if !exp.is_empty() && exp != branch => {
+            fail make_error(.GitFailed, "$exp is no longer checked out at $cwd. Nothing was pushed.")
+        },
+        _ => (),
+    }
+    let repo: RepoInfo = require_repo(cwd)?
+    let configured_remote: Option<str> = read_git_config(cwd, "branch.$branch.remote")
+    let merge_ref: str = read_git_config(cwd, "branch.$branch.merge") ?? ""
+    let tracked: str = if merge_ref.starts_with("refs/heads/") { merge_ref[11u64..merge_ref.len()].clone() } else { "" }
+    // A branch that tracks one of another name, such as main, was started from it. It gets its own
+    // remote branch, so its commits never land there. `owner/fix` for a fork's `fix` is the same branch.
+    let own: bool = !tracked.is_empty() && (configured_remote ?? ".") != "." && (tracked == branch || branch.ends_with("/$tracked"))
+    let target: str = if own { tracked } else { branch.clone() }
+    let remote_name: str = match configured_remote {
+        .Some(r) if r != "." => r,
+        _ => repo.primary_remote ?? "origin",
+    }
+    let needs_upstream: bool = !own
+    let args: Vec<str> = ["push"]
+    if needs_upstream { args.push("-u") }
+    args.push("--")
+    args.push(remote_name.clone())
+    args.push("refs/heads/$branch:refs/heads/$target")
+    // No time limit: a big push or a slow hook is not a failure.
+    let out: CmdOutput = run_user_git(cwd, [], args.view_of(), 0u64, "push")?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr)
+        fail git_failure("push", out.status, why)
+    }
+    let combined: str = "${std.sys.decode_utf8_lossy(out.stdout)}\n${std.sys.decode_utf8_lossy(out.stderr)}"
+    let up_to_date: bool = to_ascii_lower(combined).contains("everything up-to-date")
+    let final_upstream: str = read_upstream_ref(cwd, branch) ?? "$remote_name/$target"
+    PushOutcome {
+        status: if up_to_date && !needs_upstream { "skipped_up_to_date" } else { "pushed" },
+        branch: .Some(branch.clone()),
+        upstream_branch: .Some(final_upstream),
+        set_upstream: needs_upstream,
+        remote_name: .Some(remote_name),
+    }
+}
+
+priv fn create_pr_needs_push(cwd: str, branch_opt: Option<str>, upstream_opt: Option<str>) -> bool needs { std.sys.Process } {
+    let .Some(branch) = branch_opt else { return false }
+    if upstream_opt.is_none() { return true }
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], ["rev-list", "--count", "@{upstream}..refs/heads/$branch"], 256u64)?
+    } catch {
+        _ => return false,
+    }
+    if !(out.status is .Code(0)) { return true }
+    let cnt: u64 = try { std.num.parse_u64(std.sys.decode_utf8_lossy(out.stdout).trim())? } catch { _ => 0u64 }
+    cnt > 0u64
+}
+
+priv fn run_pr_step(
+    action_id: str,
+    cwd: str,
+    action: str,
+    writer: Writer,
+    gh_cmd: [str],
+    branch_opt: Option<str>,
+    _push_res: PushOutcome,
+    progress: str -> (),
+) -> PrOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let .Some(head_branch) = branch_opt else {
+        fail make_error(.GitFailed, "Cannot create a pull request from detached HEAD.")
+    }
+    let repo: RepoInfo = require_repo(cwd)?
+    let base_branch: str = repo.default_branch ?? "main"
+    if head_branch == base_branch {
+        // Check for an already-open PR before refusing base branch.
+        match find_open_pr_for_branch(cwd, gh_cmd, head_branch)? {
+            .Some(existing) => {
+                return PrOutcome {
+                    status: "opened_existing",
+                    url: .Some(existing.url),
+                    number: .Some(existing.number),
+                    base_branch: .Some(existing.base_branch),
+                    head_branch: .Some(existing.head_branch),
+                    title: .Some(existing.title),
+                }
+            },
+            .None => fail make_error(.GitFailed, "$base_branch is the base branch. Check out a feature branch to create a PR."),
+        }
+    }
+
+    match find_open_pr_for_branch(cwd, gh_cmd, head_branch)? {
+        .Some(existing) => {
+            return PrOutcome {
+                status: "opened_existing",
+                url: .Some(existing.url),
+                number: .Some(existing.number),
+                base_branch: .Some(existing.base_branch),
+                head_branch: .Some(existing.head_branch),
+                title: .Some(existing.title),
+            }
+        },
+        .None => (),
+    }
+
+    emit_phase_started(action_id, cwd, action, "pr", "Generating PR content...", .None, progress)
+    let base_ref: str = match repo.default_base_ref {
+        .Some(br) => {
+            let has_remote: bool = try { show_ref_exists(cwd, "refs/remotes/$br")? } catch { _ => false }
+            if has_remote { br } else { base_branch.clone() }
+        },
+        .None => base_branch.clone(),
+    }
+    let commit_sum: str = read_git_text_bounded(cwd, ["log", "--oneline", "--no-color", "--no-decorate", "$base_ref..HEAD"], 20_000u64)
+    let diff_sum: str = read_git_text_bounded(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "$base_ref...HEAD", "--"], 20_000u64)
+    let diff_pat: str = read_git_text_bounded(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "$base_ref...HEAD", "--"], 60_000u64)
+    let sug: PrSuggestion = generate_pr_suggestion(writer, cwd, base_branch, head_branch, commit_sum, diff_sum, diff_pat)
+
+    let args: Vec<str> = [
+        "pr", "create",
+        "--base", base_branch.clone(),
+        "--head", head_branch.clone(),
+        "--title", sug.title.clone(),
+        "--body", sug.body.clone(),
+    ]
+    let out: CmdOutput = run_gh(cwd, gh_cmd, args.view_of())?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr).trim()
+        let fallback: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+        fail make_error(.GitFailed, "gh pr create failed: ${if !why.is_empty() { why } else { fallback }}")
+    }
+    let stdout_str: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+    // `gh pr create` normally prints the created PR URL; parse JSON if a stub returns JSON.
+    let created_url: str = first_nonempty_line(stdout_str)
+    let resolved_opt: Option<ResolvedPr> = try {
+        Option.Some(resolve_pr_with(cwd, gh_cmd, head_branch)?)
+    } catch {
+        _ => .None,
+    }
+    match resolved_opt {
+        .Some(pr) => PrOutcome {
+            status: "created",
+            url: .Some(pr.url),
+            number: .Some(pr.number),
+            base_branch: .Some(pr.base_branch),
+            head_branch: .Some(pr.head_branch),
+            title: .Some(pr.title),
+        },
+        .None => PrOutcome {
+            status: "created",
+            url: if created_url.is_empty() { .None } else { .Some(created_url.clone()) },
+            number: parse_pr_number_from_url(created_url),
+            base_branch: .Some(base_branch),
+            head_branch: .Some(head_branch.clone()),
+            title: .Some(sug.title),
+        },
+    }
+}
+
+priv fn read_git_text_bounded(cwd: str, args: [str], limit: u64) -> str needs { std.sys.Process } {
+    let out: std.sys.BytesOutput = try {
+        run_git_raw(cwd, "", true, [], args, limit)?
+    } catch {
+        _ => return "",
+    }
+    if !(out.status is .Code(0)) { return "" }
+    std.sys.decode_utf8_lossy(out.stdout)
+}
+
+priv fn first_nonempty_line(s: str) -> str {
+    let lines: Vec<str> = s.lines()
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn parse_pr_number_from_url(url: str) -> Option<u64> {
+    let marker: str = "/pull/"
+    let idx: u64 = try { url.find(marker)? } catch { _ => return .None }
+    let start: u64 = idx + marker.len()
+    let end: u64 = start
+    while end < url.len() {
+        let b: u8 = url.byte(end)
+        if b >= '0' && b <= '9' { end += 1u64 } else { break }
+    }
+    if end == start { return .None }
+    try { Option.Some(std.num.parse_u64(url[start..end].clone())?) } catch { _ => .None }
+}
+
+/// Implements `git.resolvePullRequest` via `gh pr view`.
+pub fn resolve_pull_request(payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    resolve_pull_request_with(payload, ["gh"])?
+}
+
+pub fn resolve_pull_request_with(
+    payload: str,
+    gh_cmd: [str],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let raw_ref: str = req_str_field(c, "reference")?
+    let reference: str = normalize_pr_reference(raw_ref)?
+    let pr: ResolvedPr = resolve_pr_with(cwd, gh_cmd, reference)?
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.raw("{\"pullRequest\":")
+    write_resolved_pr(mut j, pr)
+    j.byte('}')
+    j.into_str()
+}
+
+/// Implements `git.preparePullRequestThread` via `gh` and Git worktrees.
+pub fn prepare_pull_request_thread(
+    payload: str,
+    worktrees_root: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    prepare_pull_request_thread_with(payload, worktrees_root, ["gh"])?
+}
+
+pub fn prepare_pull_request_thread_with(
+    payload: str,
+    worktrees_root: str,
+    gh_cmd: [str],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let raw_ref: str = req_str_field(c, "reference")?
+    let mode: str = req_str_field(c, "mode")?
+    if mode != "local" && mode != "worktree" {
+        fail make_error(.BadInput, "Invalid pull request thread mode '$mode'.")
+    }
+    let repo: RepoInfo = require_repo(cwd)?
+    let reference: str = normalize_pr_reference(raw_ref)?
+    let pr: ResolvedPr = resolve_pr_with(cwd, gh_cmd, reference)?
+
+    if mode == "local" {
+        let tracked: std.sys.BytesOutput = run_git_raw(cwd, "", true, [], ["status", "--porcelain", "--untracked-files=no"], 65_536u64)?
+        if tracked.status is .Code(0) && !std.sys.decode_utf8_lossy(tracked.stdout).trim().is_empty() {
+            fail make_error(
+                .GitFailed,
+                "This repository has uncommitted changes. Commit or stash them before checking out pull request #${pr.number} here, or check it out in its own folder.",
+            )
+        }
+        let co_out: CmdOutput = run_gh(cwd, gh_cmd, ["pr", "checkout", reference])?
+        if !(co_out.status is .Code(0)) {
+            let why: str = std.sys.decode_utf8_lossy(co_out.stderr).trim()
+            fail make_error(.GitFailed, "Failed to check out pull request #${pr.number}: $why")
+        }
+        let branch: str = read_current_branch(cwd)? ?? pr.head_branch.clone()
+        let on_head: bool = match pr.head_sha {
+            .Some(sha) => (read_head_sha(cwd) ?? "") == sha,
+            .None => true,
+        }
+        return encode_prepare_pr_result(pr, branch, .None, on_head)
+    }
+
+    let local_branch: str = if pr.is_cross_repo {
+        match pr.head_owner {
+            .Some(owner) if !owner.is_empty() => sanitize_branch_fragment("$owner/${pr.head_branch}"),
+            _ => pr.head_branch.clone(),
+        }
+    } else {
+        pr.head_branch.clone()
+    }
+    validate_new_branch_name(local_branch)?
+
+    // Reuse an existing worktree already checked out on this branch.
+    let wts: Vec<WorktreeEntry> = list_worktrees(cwd)?
+    for i in 0u64..wts.len() {
+        let wt: WorktreeEntry = wts[i]
+        match wt.branch {
+            .Some(b) if b == local_branch && !wt.is_main => {
+                let on_head: bool = match pr.head_sha {
+                    .Some(sha) => (read_head_sha(wt.path) ?? "") == sha,
+                    .None => true,
+                }
+                return encode_prepare_pr_result(pr, local_branch, .Some(wt.path), on_head)
+            },
+            _ => (),
+        }
+    }
+
+    // Ensure the local branch exists by fetching from primary remote if missing.
+    let primary_remote: str = repo.primary_remote ?? "origin"
+    if !show_ref_exists(cwd, "refs/heads/$local_branch")? {
+        let refspec_pr: str = "pull/${pr.number}/head:refs/heads/$local_branch"
+        let fetch_pr: CmdOutput = run_user_git(cwd, [], ["fetch", "--", primary_remote.clone(), refspec_pr], GH_TIMEOUT_NS, "fetch pull request")?
+        if !(fetch_pr.status is .Code(0)) {
+            let refspec_br: str = "refs/heads/${pr.head_branch}:refs/heads/$local_branch"
+            let fetch_br: CmdOutput = run_user_git(cwd, [], ["fetch", "--", primary_remote.clone(), refspec_br], GH_TIMEOUT_NS, "fetch pull request branch")?
+            if !(fetch_br.status is .Code(0)) {
+                let remote_ref: str = "refs/remotes/$primary_remote/${pr.head_branch}"
+                if show_ref_exists(cwd, remote_ref)? {
+                    let _ = run_user_git_ok(cwd, [], ["branch", "--no-track", "--", local_branch.clone(), remote_ref], 30_000_000_000u64, "create PR branch")?
+                } else {
+                    let why: str = std.sys.decode_utf8_lossy(fetch_br.stderr).trim()
+                    fail make_error(.GitFailed, "Failed to materialize pull request #${pr.number} branch ${pr.head_branch} as $local_branch: $why")
+                }
+            }
+        }
+    }
+
+    let wt_path: str = compute_worktree_path(cwd, repo.common_dir, worktrees_root, local_branch)?
+    let wt_exists: bool = try { std.sys.Fs.exists(wt_path)? } catch { _ => false }
+    if !wt_exists {
+        let parent_opt: Option<str> = try { Option.Some(std.path.parent(wt_path)?) } catch { _ => .None }
+        match parent_opt {
+            .Some(parent) => try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error("create worktree dir", e) },
+            .None => (),
+        }
+        let add_out: CmdOutput = run_user_git(cwd, [], ["worktree", "add", "--", wt_path.clone(), local_branch.clone()], USER_GIT_DEFAULT_TIMEOUT_NS, "create PR worktree")?
+        if !(add_out.status is .Code(0)) {
+            let why: str = std.sys.decode_utf8_lossy(add_out.stderr)
+            fail git_failure("create PR worktree", add_out.status, why)
+        }
+    }
+    let on_head: bool = match pr.head_sha {
+        .Some(sha) => (read_head_sha(wt_path) ?? "") == sha,
+        .None => true,
+    }
+    encode_prepare_pr_result(pr, local_branch, .Some(wt_path), on_head)
+}
+
+priv fn normalize_pr_reference(raw: str) -> str fails { WorkError } {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        fail make_error(.BadInput, "Pull request reference cannot be empty.")
+    }
+    if t.starts_with("-") {
+        fail make_error(.BadInput, "Pull request reference cannot start with '-'.")
+    }
+    if t.starts_with("#") && t.len() > 1u64 {
+        let rest: str = t[1u64..t.len()].clone()
+        let all_digits: bool = true
+        for i in 0u64..rest.len() {
+            let b: u8 = rest.byte(i)
+            if b < '0' || b > '9' { all_digits = false; break }
+        }
+        if all_digits { return rest }
+    }
+    t
+}
+
+priv fn run_gh(cwd: str, gh_cmd: [str], args: [str]) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    if gh_cmd.len == 0u64 {
+        fail make_error(.GitFailed, "gh CLI command is not configured.")
+    }
+    let cmd: std.sys.Command = std.sys.command(gh_cmd[0])
+    for i in 1u64..gh_cmd.len {
+        std.sys.arg(mut cmd, gh_cmd[i])
+    }
+    for i in 0u64..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    let out: CmdOutput = run_cmd_bounded(cmd, [], GH_MAX_OUT_BYTES, GH_MAX_ERR_BYTES, GH_TIMEOUT_NS)?
+    if out.timed_out {
+        fail make_error(.GitFailed, "gh command timed out.")
+    }
+    out
+}
+
+priv fn resolve_pr_with(
+    cwd: str,
+    gh_cmd: [str],
+    reference: str,
+) -> ResolvedPr needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let out: CmdOutput = run_gh(
+        cwd,
+        gh_cmd,
+        ["pr", "view", reference.clone(), "--json", "number,title,url,baseRefName,headRefName,state,headRefOid,isCrossRepository,headRepositoryOwner"],
+    )?
+    if !(out.status is .Code(0)) {
+        let why: str = std.sys.decode_utf8_lossy(out.stderr).trim()
+        fail make_error(.GitFailed, if why.is_empty() { "Failed to resolve pull request." } else { "gh pr view failed: $why" })
+    }
+    parse_resolved_pr(out.stdout.view_of())?
+}
+
+priv fn find_open_pr_for_branch(
+    cwd: str,
+    gh_cmd: [str],
+    branch: str,
+) -> Option<ResolvedPr> needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    let out: CmdOutput = try {
+        run_gh(
+            cwd,
+            gh_cmd,
+            ["pr", "list", "--head", branch.clone(), "--state", "open", "--limit", "1", "--json", "number,title,url,baseRefName,headRefName,state"],
+        )?
+    } catch {
+        _ => return .None,
+    }
+    if !(out.status is .Code(0)) { return .None }
+    let c: std.json.Cursor = std.json.Cursor.new(out.stdout.view_of())
+    let kind: std.json.Kind = try { c.kind()? } catch { _ => return .None }
+    if !(kind is std.json.Kind.Array) { return .None }
+    let first: Option<std.json.Cursor> = try { c.next_elem()? } catch { _ => return .None }
+    let .Some(item) = first else { return .None }
+    try { Option.Some(parse_resolved_pr_cursor(item)?) } catch { _ => .None }
+}
+
+priv fn parse_resolved_pr(bytes: [u8]) -> ResolvedPr fails { WorkError } {
+    let c: std.json.Cursor = parse_payload(bytes)?
+    parse_resolved_pr_cursor(c)?
+}
+
+priv fn parse_resolved_pr_cursor(c: std.json.Cursor) -> ResolvedPr fails { WorkError } {
+    let number: u64 = try { c.field("number")?.as_u64()? } catch { e => fail json_error("invalid PR number", e) }
+    if number == 0u64 {
+        fail make_error(.BadInput, "PR number must be positive.")
+    }
+    let title: str = req_str_field(c, "title")?
+    let url: str = req_str_field(c, "url")?
+    let base_branch: str = req_str_field(c, "baseRefName")?
+    let head_branch: str = req_str_field(c, "headRefName")?
+    let raw_state: str = opt_str_field(c, "state")? ?? "open"
+    let state: str = match to_ascii_lower(raw_state) {
+        "merged" => "merged",
+        "closed" => "closed",
+        _ => "open",
+    }
+    let head_sha: Option<str> = opt_str_field(c, "headRefOid")?
+    let is_cross_repo: bool = bool_field(c, "isCrossRepository", false)?
+    let head_owner: Option<str> = try {
+        let owner_c: std.json.Cursor = c.field("headRepositoryOwner")?
+        owner_c.opt_str("login")?
+    } catch {
+        _ => .None,
+    }
+    ResolvedPr { number, title, url, base_branch, head_branch, state, head_sha, is_cross_repo, head_owner }
+}
+
+priv fn validate_file_paths(repo_root: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { WorkError } {
+    if paths.len() == 0u64 {
+        fail make_error(.BadInput, "filePaths cannot be empty.")
+    }
+    let out: Vec<str> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        let p: str = paths[i]
+        if p.is_empty() || p.contains("\0") {
+            fail make_error(.BadInput, "Invalid file path in filePaths.")
+        }
+        if p.starts_with("/") {
+            fail make_error(.OutsideRoot, "File path must be relative to the repository: $p")
+        }
+        let segs: Vec<str> = p.split("/")
+        for j in 0u64..segs.len() {
+            if segs[j] == ".." {
+                fail make_error(.OutsideRoot, "File path escapes repository root: $p")
+            }
+        }
+        let candidate: str = normalize_abs_path(std.path.join(repo_root, p))?
+        if !path_is_inside_root(repo_root, candidate) {
+            fail make_error(.OutsideRoot, "File path escapes repository root: $p")
+        }
+        // Its folder must not lead outside through a link. The file itself may be a link: Git saves only that.
+        let resolved_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(std.path.parent(candidate) ?? repo_root)?) } catch { _ => .None }
+        match resolved_opt {
+            .Some(res) => {
+                if !path_is_inside_root(repo_root, res) {
+                    fail make_error(.OutsideRoot, "File path escapes repository root: $p")
+                }
+            },
+            .None => (),
+        }
+        // Exactly this file, from the top of the repository, also when `cwd` is a folder in it or the
+        // name holds characters Git would match others with, such as `[id].tsx`.
+        out.push(":(top,literal)$p")
+    }
+    out
+}
+
+priv fn opt_str_array_field(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails { WorkError } {
+    let field_opt: Option<std.json.Cursor> = try { Option.Some(c.field(key)?) } catch { _ => .None }
+    let .Some(fc) = field_opt else { return .None }
+    let kind: std.json.Kind = try { fc.kind()? } catch { e => fail json_error("invalid field '$key'", e) }
+    if kind is std.json.Kind.Null { return .None }
+    if !(kind is std.json.Kind.Array) {
+        fail make_error(.BadInput, "field '$key' must be an array")
+    }
+    let cur: std.json.Cursor = fc
+    let out: Vec<str> = []
+    loop {
+        let item_opt: Option<std.json.Cursor> = try { cur.next_elem()? } catch { e => fail json_error("invalid array item in '$key'", e) }
+        let .Some(item) = item_opt else { break }
+        let s: str = try { item.as_str()? } catch { e => fail json_error("expected string in '$key'", e) }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+priv fn parse_custom_commit_message(raw: str) -> (str, str) {
+    let norm: str = raw.replace("\r\n", "\n").trim()
+    if norm.is_empty() { return ("", "") }
+    let nl: Option<u64> = try { Option.Some(norm.find("\n")?) } catch { _ => .None }
+    match nl {
+        .Some(idx) => {
+            let subject: str = norm[0u64..idx].clone().trim()
+            let body: str = norm[(idx + 1u64)..norm.len()].clone().trim()
+            (subject, body)
+        },
+        .None => (norm, ""),
+    }
+}
+
+priv fn format_commit_message(subject: str, body: str) -> str {
+    let b: str = body.trim()
+    if b.is_empty() { subject.clone() } else { "$subject\n\n$b" }
+}
+
+priv fn list_local_branches(cwd: str) -> Vec<str> needs { std.sys.Process } fails { WorkError } {
+    let (raw, _trunc) = run_git_read_bytes(cwd, ["branch", "--list", "--no-column", "--format=%(refname:lstrip=2)"], 262_144u64, "list branches")?
+    let lines: Vec<str> = std.sys.decode_utf8_lossy(raw).lines()
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn sanitize_progress_text(text: str) -> str {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.len() <= MAX_PROGRESS_TEXT_BYTES { return trimmed }
+    let cut: u64 = trimmed.floor_char_boundary(MAX_PROGRESS_TEXT_BYTES)
+    trimmed[0u64..cut].clone().trim()
+}
+
+priv fn write_resolved_pr(mut j: JsonBuf, pr: ResolvedPr) {
+    j.raw("{\"number\":")
+    j.u64_val(pr.number)
+    j.raw(",\"title\":")
+    j.str_val(pr.title)
+    j.raw(",\"url\":")
+    j.str_val(pr.url)
+    j.raw(",\"baseBranch\":")
+    j.str_val(pr.base_branch)
+    j.raw(",\"headBranch\":")
+    j.str_val(pr.head_branch)
+    j.raw(",\"state\":")
+    j.str_val(pr.state)
+    j.byte('}')
+}
+
+priv fn encode_prepare_pr_result(pr: ResolvedPr, branch: str, wt_path: Option<str>, is_on_head: bool) -> str {
+    let j: JsonBuf = JsonBuf.new(320u64)
+    j.raw("{\"pullRequest\":")
+    write_resolved_pr(mut j, pr)
+    j.raw(",\"branch\":")
+    j.str_val(branch)
+    j.raw(",\"worktreePath\":")
+    j.opt_str(wt_path)
+    j.raw(",\"isOnPullRequestHead\":")
+    j.bool_val(is_on_head)
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn emit_action_started(action_id: str, cwd: str, action: str, phases: [str], progress: str -> ()) {
+    let j: JsonBuf = JsonBuf.new(192u64)
+    j.raw("{\"actionId\":")
+    j.str_val(action_id)
+    j.raw(",\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"action\":")
+    j.str_val(action)
+    j.raw(",\"kind\":\"action_started\",\"phases\":[")
+    for i in 0u64..phases.len {
+        if i > 0u64 { j.byte(',') }
+        j.str_val(phases[i])
+    }
+    j.raw("]}")
+    progress(j.into_str())
+}
+
+priv fn emit_phase_started(action_id: str, cwd: str, action: str, phase: str, label: str, created_branch: Option<str>, progress: str -> ()) {
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.raw("{\"actionId\":")
+    j.str_val(action_id)
+    j.raw(",\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"action\":")
+    j.str_val(action)
+    j.raw(",\"kind\":\"phase_started\",\"phase\":")
+    j.str_val(phase)
+    j.raw(",\"label\":")
+    j.str_val(label)
+    match created_branch {
+        .Some(b) => {
+            j.raw(",\"createdBranch\":")
+            j.str_val(b)
+        },
+        .None => (),
+    }
+    j.byte('}')
+    progress(j.into_str())
+}
+
+priv fn emit_hook_output(action_id: str, cwd: str, action: str, stream_name: str, text: str, progress: str -> ()) {
+    let j: JsonBuf = JsonBuf.new(text.len() + 192u64)
+    j.raw("{\"actionId\":")
+    j.str_val(action_id)
+    j.raw(",\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"action\":")
+    j.str_val(action)
+    j.raw(",\"kind\":\"hook_output\",\"hookName\":null,\"stream\":")
+    j.str_val(stream_name)
+    j.raw(",\"text\":")
+    j.str_val(text)
+    j.byte('}')
+    progress(j.into_str())
+}
+
+priv fn emit_action_finished(action_id: str, cwd: str, action: str, result_json: str, progress: str -> ()) {
+    let j: JsonBuf = JsonBuf.new(result_json.len() + 160u64)
+    j.raw("{\"actionId\":")
+    j.str_val(action_id)
+    j.raw(",\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"action\":")
+    j.str_val(action)
+    j.raw(",\"kind\":\"action_finished\",\"result\":")
+    j.raw(result_json)
+    j.byte('}')
+    progress(j.into_str())
+}
+
+priv fn emit_action_failed(action_id: str, cwd: str, action: str, phase: Option<str>, message: str, created_branch: Option<str>, progress: str -> ()) {
+    let j: JsonBuf = JsonBuf.new(message.len() + 224u64)
+    j.raw("{\"actionId\":")
+    j.str_val(action_id)
+    j.raw(",\"cwd\":")
+    j.str_val(cwd)
+    j.raw(",\"action\":")
+    j.str_val(action)
+    j.raw(",\"kind\":\"action_failed\",\"phase\":")
+    j.opt_str(phase)
+    j.raw(",\"message\":")
+    j.str_val(message)
+    match created_branch {
+        .Some(b) => {
+            j.raw(",\"createdBranch\":")
+            j.str_val(b)
+        },
+        .None => (),
+    }
+    j.byte('}')
+    progress(j.into_str())
+}
+
+priv fn encode_action_result_json(
+    action: str,
+    branch_status: str,
+    branch_name: Option<str>,
+    commit: CommitOutcome,
+    push: PushOutcome,
+    pr: PrOutcome,
+) -> str {
+    let (toast_title, toast_desc, cta_kind, cta_label, cta_url, cta_action) = build_toast(action, commit, push, pr)
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"action\":")
+    j.str_val(action)
+    j.raw(",\"branch\":{\"status\":")
+    j.str_val(branch_status)
+    match branch_name {
+        .Some(n) => { j.raw(",\"name\":"); j.str_val(n) },
+        .None => (),
+    }
+    j.raw("},\"commit\":{\"status\":")
+    j.str_val(commit.status)
+    match commit.commit_sha {
+        .Some(s) => { j.raw(",\"commitSha\":"); j.str_val(s) },
+        .None => (),
+    }
+    match commit.subject {
+        .Some(s) => { j.raw(",\"subject\":"); j.str_val(s) },
+        .None => (),
+    }
+    j.raw("},\"push\":{\"status\":")
+    j.str_val(push.status)
+    match push.branch {
+        .Some(b) => { j.raw(",\"branch\":"); j.str_val(b) },
+        .None => (),
+    }
+    match push.upstream_branch {
+        .Some(u) => { j.raw(",\"upstreamBranch\":"); j.str_val(u) },
+        .None => (),
+    }
+    if push.set_upstream {
+        j.raw(",\"setUpstream\":true")
+    }
+    j.raw("},\"pr\":{\"status\":")
+    j.str_val(pr.status)
+    match pr.url {
+        .Some(u) => { j.raw(",\"url\":"); j.str_val(u) },
+        .None => (),
+    }
+    match pr.number {
+        .Some(n) => { j.raw(",\"number\":"); j.u64_val(n) },
+        .None => (),
+    }
+    match pr.base_branch {
+        .Some(b) => { j.raw(",\"baseBranch\":"); j.str_val(b) },
+        .None => (),
+    }
+    match pr.head_branch {
+        .Some(h) => { j.raw(",\"headBranch\":"); j.str_val(h) },
+        .None => (),
+    }
+    match pr.title {
+        .Some(t) => { j.raw(",\"title\":"); j.str_val(t) },
+        .None => (),
+    }
+    j.raw("},\"toast\":{\"title\":")
+    j.str_val(toast_title)
+    match toast_desc {
+        .Some(d) if !d.is_empty() => { j.raw(",\"description\":"); j.str_val(d) },
+        _ => (),
+    }
+    j.raw(",\"cta\":{\"kind\":")
+    j.str_val(cta_kind)
+    if cta_kind == "open_pr" {
+        j.raw(",\"label\":")
+        j.str_val(cta_label)
+        j.raw(",\"url\":")
+        j.str_val(cta_url)
+    } else if cta_kind == "run_action" {
+        j.raw(",\"label\":")
+        j.str_val(cta_label)
+        j.raw(",\"action\":{\"kind\":")
+        j.str_val(cta_action)
+        j.byte('}')
+    }
+    j.raw("}}}")
+    j.into_str()
+}
+
+priv fn short_sha(sha_opt: Option<str>) -> Option<str> {
+    match sha_opt {
+        .Some(s) if s.len() >= 7u64 => .Some(s[0u64..7u64].clone()),
+        .Some(s) if !s.is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn build_toast(
+    action: str,
+    commit: CommitOutcome,
+    push: PushOutcome,
+    pr: PrOutcome,
+) -> (str, Option<str>, str, str, str, str) {
+    if pr.status == "created" || pr.status == "opened_existing" {
+        let num_part: str = match pr.number {
+            .Some(n) => " #$n",
+            .None => "",
+        }
+        let verb: str = if pr.status == "created" { "Created" } else { "Opened" }
+        let title: str = "$verb PR$num_part"
+        match pr.url {
+            .Some(u) if !u.is_empty() => return (title, pr.title.clone(), "open_pr", "View PR", u.clone(), ""),
+            _ => return (title, pr.title.clone(), "none", "", "", ""),
+        }
+    }
+    if push.status == "pushed" {
+        let sha_part: str = match short_sha(commit.commit_sha) {
+            .Some(s) => " $s",
+            .None => "",
+        }
+        let target: str = push.upstream_branch ?? (push.branch ?? "")
+        let br_part: str = if target.is_empty() { "" } else { " to $target" }
+        let title: str = "Pushed$sha_part$br_part"
+        return (title, commit.subject.clone(), "run_action", "Create PR", "", "create_pr")
+    }
+    if commit.status == "created" {
+        let title: str = match short_sha(commit.commit_sha) {
+            .Some(s) => "Committed $s",
+            .None => "Committed changes",
+        }
+        return (title, commit.subject.clone(), "run_action", "Push", "", "push")
+    }
+    ("Done", .None, "none", "", "", "")
+}

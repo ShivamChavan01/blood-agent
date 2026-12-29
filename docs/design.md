@@ -1,4 +1,7 @@
-# Design
+# Design of the first small version
+
+This page is about the command-line version in `src/`. For the rebuilt T3 Code server, see the
+[README](../README.md) and [core-map](core-map.md).
 
 Status (Dec 28, 2026): the core below compiles and its tests pass on Linux with stand-in
 agents. It hasn't run with the real `claude` or `codex` yet.

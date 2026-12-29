@@ -1,0 +1,43 @@
+/// Error types shared by every operation in `work`.
+namespace work
+
+/// Package version kept for workspace smoke checks (`app/src/main.blood`).
+pub fn version() -> u32 { 1u32 }
+
+@derive(Eq, Show, Copy)
+pub enum ErrorKind {
+    NotARepo,
+    OutsideRoot,
+    NotFile,
+    BinaryFile,
+    NotFound,
+    BadInput,
+    GitFailed,
+    IoFailed,
+    RefNotFound,
+}
+
+@derive(Show)
+pub struct WorkError {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+pub fn make_error(kind: ErrorKind, message: str) -> WorkError {
+    WorkError { kind, message: message.clone() }
+}
+
+pub fn io_error(context: str, err: std.sys.IoError) -> WorkError {
+    let kind: ErrorKind = if err.kind is std.sys.IoKind.NotFound {
+        .NotFound
+    } else if err.kind is std.sys.IoKind.IsDir {
+        .NotFile
+    } else {
+        .IoFailed
+    }
+    WorkError { kind, message: "$context: ${std.text.show(err.kind)}" }
+}
+
+pub fn json_error(context: str, err: std.json.Bad) -> WorkError {
+    WorkError { kind: .BadInput, message: "$context: ${err.format()}" }
+}
