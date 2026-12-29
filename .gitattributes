@@ -1,0 +1,4 @@
+# GitHub doesn't know Blood yet, so its language bar would only count these helper scripts.
+*.mjs linguist-detectable=false
+*.py linguist-detectable=false
+*.sh linguist-detectable=false

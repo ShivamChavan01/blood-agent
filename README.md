@@ -7,6 +7,9 @@ answers faster.
 **Right now this is only the core.** You still see T3 Code's own web screen, and the Blood core runs everything
 behind it. The whole frontend comes next, one part at a time. See the [roadmap](docs/roadmap.md).
 
+**Written in Blood:** about 44,000 lines, 95% of the code here. The rest is test and setup scripts. GitHub doesn't
+recognise Blood yet, so it can't show it under Languages.
+
 Independent project, not made or endorsed by the T3 Code team.
 
 ## How much lighter it is
