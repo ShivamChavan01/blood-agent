@@ -1,0 +1,156 @@
+/// The box you type in: its text, caret, selection and undo. `ui`'s own multi-line editor needs the
+/// program to route every key itself, so this one is small and does just that.
+namespace window
+
+priv struct Was { text: str, caret: u64 }
+
+struct Draft {
+    text: str = "",
+    caret: u64 = 0,
+    anchor: u64 = 0,
+    rows: Vec<Row> = [Row { from: 0, to: 0, ends: true }],
+    width: f32 = 0.0,
+    past: Vec<Was> = [],
+    undone: Vec<Was> = [],
+    /// Where up and down aim, or less than zero when the caret moved another way.
+    goal: f32 = -1.0,
+    /// Typing letter after letter is undone in one go.
+    typing: bool = false,
+    top: f32 = 0.0,
+}
+
+fn Draft.from(d: Draft) -> u64 { std.num.min(d.caret, d.anchor) }
+fn Draft.to(d: Draft) -> u64 { std.num.max(d.caret, d.anchor) }
+fn Draft.picked(d: Draft) -> str { d.text[d.from()..d.to()].clone() }
+
+fn Draft.place(mut d: Draft, width: f32, mut r: Ruler) needs { ui.WindowHost } {
+    d.width = width
+    d.rows = rows_of(d.text, width, mut r)
+}
+
+priv fn Draft.keep(mut d: Draft, typing: bool) {
+    d.undone = []
+    if typing && d.typing { return }
+    d.typing = typing
+    if d.past.len() > 200 { let _ = try d.past.remove(0) }
+    d.past.push(Was { text: d.text.clone(), caret: d.caret })
+}
+
+/// Puts `text` where the selection is.
+fn Draft.type(mut d: Draft, text: str, mut r: Ruler) needs { ui.WindowHost } {
+    d.keep(text.len() == 1 && text != " " && text != "\n" && d.caret == d.anchor)
+    d.swap(text, mut r)
+}
+
+priv fn Draft.swap(mut d: Draft, text: str, mut r: Ruler) needs { ui.WindowHost } {
+    let from = d.from()
+    let next = d.text[0..from].clone()
+    next.push(text)
+    next.push(d.text[d.to()..d.text.len()])
+    d.text = next
+    d.caret = from + text.len()
+    d.anchor = d.caret
+    d.goal = -1.0
+    let width = d.width
+    d.place(width, mut r)
+}
+
+fn Draft.set(mut d: Draft, text: str, mut r: Ruler) needs { ui.WindowHost } {
+    d.past = []
+    d.undone = []
+    d.typing = false
+    d.anchor = 0
+    d.caret = d.text.len()
+    d.swap(text, mut r)
+    d.top = 0.0
+}
+
+/// Which row the caret is on.
+fn Draft.row(d: Draft) -> u64 {
+    let n = d.rows.len()
+    for i in 0..n { if d.caret <= d.rows[i].to && (d.caret < d.rows[i].to || d.rows[i].ends || i + 1 == n) { return i } }
+    n - 1
+}
+
+fn Draft.x(d: Draft, r: Ruler) -> f32 needs { ui.WindowHost } {
+    let row = d.rows[d.row()]
+    r.exact(d.text[row.from..d.caret], .Body)
+}
+
+fn Draft.spot(d: Draft, x: f32, y: f32, mut r: Ruler) -> u64 needs { ui.WindowHost } {
+    let i = if y <= 0.0 { 0 } else { (y / LINE).to_u64() }
+    if i >= d.rows.len() { return d.text.len() }
+    let row = d.rows[i]
+    let at = row.from + r.byte_at(d.text[row.from..row.to], .Body, x)
+    if at == row.to && !row.ends && at > row.from { at - 1 } else { at }
+}
+
+priv fn Draft.go(mut d: Draft, to: u64, extend: bool) {
+    d.caret = to
+    if !extend { d.anchor = to }
+    d.typing = false
+}
+
+/// Handles one key. False when it means nothing here. Copying and pasting are the caller's.
+fn Draft.key(mut d: Draft, key: ui.KeyIn, mods: ui.Mods, mut r: Ruler) -> bool needs { ui.WindowHost } {
+    let bytes: [u8] = d.text
+    let n = d.text.len()
+    if key is .Up | .Down {
+        let now = d.row()
+        if d.goal < 0.0 { d.goal = d.x(r) }
+        let goal = d.goal
+        let to = if key is .Up { if now == 0 { 0 } else { d.spot(goal, (now - 1).to_f32() * LINE + 1.0, mut r) } }
+            else if now + 1 >= d.rows.len() { n } else { d.spot(goal, (now + 1).to_f32() * LINE + 1.0, mut r) }
+        d.go(to, mods.shift)
+        d.goal = goal
+        return true
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            let to = if unit is .Line { let row = d.rows[d.row()]; if right { row.to } else { row.from } }
+                else if !extend && d.caret != d.anchor { if right { d.to() } else { d.from() } }
+                else { ui.edit_step(bytes, 0, n, d.caret, right, unit) }
+            d.go(to, extend)
+            d.goal = -1.0
+        }
+        .Delete { unit, right } => {
+            d.keep(false)
+            if d.caret == d.anchor { d.anchor = ui.edit_step(bytes, 0, n, d.caret, right, unit) }
+            d.swap("", mut r)
+        }
+        .SelectAll => { d.anchor = 0; d.caret = n }
+        .Undo => {
+            let .Some(was) = (try { d.past.pop()? }).ok() else { return true }
+            d.undone.push(Was { text: d.text.clone(), caret: d.caret })
+            d.back(was, mut r)
+        }
+        .Redo => {
+            let .Some(was) = (try { d.undone.pop()? }).ok() else { return true }
+            d.past.push(Was { text: d.text.clone(), caret: d.caret })
+            d.back(was, mut r)
+        }
+        _ => {
+            if key is .Space && !mods.cmd && !mods.ctrl { d.type(" ", mut r); return true }
+            return false
+        }
+    }
+    true
+}
+
+priv fn Draft.back(mut d: Draft, was: Was, mut r: Ruler) needs { ui.WindowHost } {
+    d.text = was.text.clone()
+    d.caret = was.caret
+    d.anchor = was.caret
+    d.typing = false
+    let width = d.width
+    d.place(width, mut r)
+}
+
+/// Keeps the caret in view when there are more rows than fit.
+fn Draft.show(mut d: Draft, high: f32) {
+    let y = d.row().to_f32() * LINE
+    if y < d.top { d.top = y }
+    if y + LINE > d.top + high { d.top = y + LINE - high }
+    let most = std.num.max(d.rows.len().to_f32() * LINE - high, 0.0)
+    if d.top > most { d.top = most }
+}

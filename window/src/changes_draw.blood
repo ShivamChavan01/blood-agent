@@ -1,0 +1,217 @@
+/// Draws the changes panel, the Git controls in the chat head, and the new-chat place picker.
+namespace window
+
+priv fn rgb2(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn draw_changes(s: State, l: Looks, mut v: ui.View<Msg>) {
+    if !s.changes.open { return }
+    let edge = v.style(ui.Style { bg: .Some(rgb2(0x2a2a31)), hover_bg: .Some(rgb2(0x3b6fd4)) })
+    v.rect("split", ui.Box { w: .Fixed(6.0), h: .Fill, style: edge })
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.DragPanel(e.x))
+            .Move => if s.changes.drag { .Send(.DragPanel(e.x)) } else { .Pass }
+            .Up | .Cancel => .Send(.Drop)
+            _ => .Pass
+        }
+    }
+    let back = v.style(ui.Style { bg: .Some(rgb2(0x121216)) })
+    v.col("changes", ui.Box { w: .Fixed(s.changes.width), h: .Fill, style: back }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(HEAD - 1.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0 }) { mut v =>
+            v.button_styled("scope", scope_name(s.changes.scope), l.chip, .Menu(.Scope))
+            v.space()
+            v.text("n", file_count(s.changes.diff), l.small)
+            v.button_styled("x", "Close", l.chip, .TogglePanel)
+        }
+        let line = v.style(ui.Style { bg: .Some(rgb2(0x2a2a31)) })
+        v.rect("hline", ui.Box { h: .Fixed(1.0), style: line })
+        draw_git_row(s, l, mut v)
+        if s.changes.waiting && s.changes.diff.files.len() == 0 { v.col("empty", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text("wait", "Reading the changes...", l.small) } }
+        else if s.changes.diff.files.len() == 0 { v.col("empty", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text("e", "No changes here.", l.small) } }
+        else { draw_diff_rows(s, mut v) }
+    }
+}
+
+priv fn scope_name(scope: Scope) -> str {
+    match scope { .Uncommitted => "Uncommitted", .Turn => "This turn", .Chat => "Whole chat" }
+}
+
+priv fn file_count(d: Diff) -> str {
+    if d.files.len() == 0 { return "" }
+    if d.files.len() == 1 { "1 file" } else { "${d.files.len()} files" }
+}
+
+priv fn draw_diff_rows(s: State, mut v: ui.View<Msg>) {
+    let high = s.diff_h()
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("see", ui.Box { h: .Fixed(high), style: clip }) { mut v =>
+        let d = s.changes.diff
+        let (first, end) = d.view(high)
+        let at = ui.ListAt { first, end, anchor: first, top: if first < d.rows.len() { d.rows[first].y - d.scroll } else { 0.0 }, sticky: .None, count: d.rows.len() }
+        v.list("rows", ui.Box { h: .Fixed(high) }, at) { mut v =>
+            for i in first..end {
+                let row = d.rows[i]
+                v.col_ix(i, ui.Box { h: .Fixed(row.h) }) { mut v => paint_diff_row(s, row, mut v) }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(.PressDiff { y: e.y })
+                .Wheel { dy, .. } => .Send(.RollPanel(dy))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn paint_diff_row(s: State, row: DiffRow, mut v: ui.View<Msg>) {
+    let d = s.changes.diff
+    if row.kind == .File {
+        let f = d.files[row.file]
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, s.changes.width, row.h), fill: rgb2(0x1c1c21) })
+        let name = if f.previous.is_empty() || f.previous == f.path { f.path.clone() } else { "${f.previous} -> ${f.path}" }
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(10.0, 6.0, s.changes.width - 90.0, 18.0), color: rgb2(0xfafafa), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+        let _ = v.paint_text("+${f.adds}", ui.PaintText { at: ui.Rect.new(s.changes.width - 78.0, 6.0, 32.0, 18.0), color: ink_color(.Add), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        let _ = v.paint_text("-${f.dels}", ui.PaintText { at: ui.Rect.new(s.changes.width - 42.0, 6.0, 32.0, 18.0), color: ink_color(.Cut), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        return
+    }
+    if row.kind == .Fold {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, s.changes.width, row.h), fill: rgb2(0x16161b) })
+        let _ = v.paint_text("${row.n} unchanged lines", ui.PaintText { at: ui.Rect.new(56.0, 2.0, s.changes.width - 64.0, 16.0), color: ink_color(.Note), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        return
+    }
+    let line = d.lines[row.line]
+    let fill = match line.kind { .Add => ui.Color.from_rgb(0x14301f, 1.0), .Del => ui.Color.from_rgb(0x3a1d1f, 1.0), .Hunk => rgb2(0x16161b), _ => rgb2(0x121216) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, s.changes.width, row.h), fill })
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    let raw = d.text(row.line)
+    if line.kind == .Hunk || line.kind == .Meta {
+        let _ = v.paint_text(raw, ui.PaintText { at: ui.Rect.new(8.0, 2.0, s.changes.width - 16.0, 16.0), color: ink_color(.Dim), font: mono })
+        return
+    }
+    if line.old_no > 0 { let _ = v.paint_text("${line.old_no}", ui.PaintText { at: ui.Rect.new(4.0, 2.0, 36.0, 16.0), color: ink_color(.Note), font: mono }) }
+    if line.new_no > 0 { let _ = v.paint_text("${line.new_no}", ui.PaintText { at: ui.Rect.new(40.0, 2.0, 36.0, 16.0), color: ink_color(.Note), font: mono }) }
+    let body = if raw.len() > 0 { "${raw[1..raw.len()]}" } else { "$raw" }
+    paint_code(body, d.files[row.file].lang, 80.0, s.changes.width - 88.0, mut v)
+}
+
+priv fn paint_code(text: view str, lang: str, x: f32, w: f32, mut v: ui.View<Msg>) {
+    let lexer = syntax.start(if lang.is_empty() { "generic" } else { lang })
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, text, mut spans)
+    let at = x
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    if spans.len() == 0 {
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, 2.0, w, 16.0), color: ink_color(.Code), font: mono })
+        return
+    }
+    for s in spans {
+        let piece = text[s.start..s.end]
+        let ink = match s.tone { .Keyword => Ink.Key, .StringLit => Ink.Text, .Comment => Ink.Note, .Number | .Constant => Ink.Number, .Type => Ink.Kind, .Function => Ink.Name, _ => Ink.Code }
+        let letters: u64 = 0
+        for _ in piece.chars() { letters += 1 }
+        let pw = 7.2 * letters.to_f32()
+        let _ = v.paint_text(piece, ui.PaintText { at: ui.Rect.new(at, 2.0, pw + 8.0, 16.0), color: ink_color(ink), font: mono })
+        at += pw
+        if at > x + w { break }
+    }
+}
+
+fn draw_git_head(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let branch = if !s.changes.vcs.branch.is_empty() { s.changes.vcs.branch.clone() } else if s.current() is .Some(i) && !s.chats[i].branch.is_empty() { s.chats[i].branch.clone() } else { "Branch" }
+    draw_pr_chip(s, l, mut v)
+    v.button_styled("branch", branch, l.chip, .Menu(.Branch))
+    if s.changes.vcs.dirty && s.changes.vcs.adds + s.changes.vcs.dels > 0 { v.text("pm", "+${s.changes.vcs.adds} -${s.changes.vcs.dels}", l.small) }
+    if !s.changes.open { v.button_styled("changes", "Changes", l.chip, .TogglePanel) }
+}
+
+/// What Git can do with the changes below it.
+priv fn draw_git_row(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.row("git", ui.Box { h: .Fixed(GIT_ROW), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0 }) { mut v =>
+        if !s.changes.busy.is_empty() { v.text("gitp", if s.changes.progress.is_empty() { "Working..." } else { s.changes.progress.clone() }, l.small) }
+        else {
+            v.button_styled("commit", "Commit", l.button, .AskCommit)
+            v.button_styled("push", if s.changes.vcs.ahead > 0 { "Push ${s.changes.vcs.ahead}" } else { "Push" }, l.button, .Push)
+            v.button_styled("pr", "Pull request", l.button, .MakePr)
+        }
+    }
+}
+
+fn draw_place(s: State, l: Looks, mut v: ui.View<Msg>) {
+    if s.place_h() > 0.0 {
+        v.row("place", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(s.place_h()), align: .Center, gap: 6.0 }) { mut v =>
+            v.button_styled("root", "This folder", if s.changes.place == "root" { l.button } else { l.chip }, .Place("root"))
+            v.button_styled("wt", "New worktree", if s.changes.place == "worktree" { l.button } else { l.chip }, .Place("worktree"))
+            let base = if s.changes.base.is_empty() { if s.changes.vcs.branch.is_empty() { "master" } else { s.changes.vcs.branch.clone() } } else { s.changes.base.clone() }
+            v.button_styled("base", "From $base", l.chip, .Menu(.Base))
+        }
+    }
+}
+
+fn draw_changes_menu(s: State, l: Looks, mut v: ui.View<Msg>) {
+    match s.menu {
+        .Scope => {
+            let left = s.w - s.changes.width + 10.0
+            v.col("at", ui.Box { pad: ui.Insets { left, top: HEAD } }) { mut v =>
+                v.col("menu", ui.Box { w: .Fixed(180.0), h: .Fixed(110.0), style: l.panel }) { mut v =>
+                    choice_row(0, "Uncommitted", "", s.changes.scope == .Uncommitted, .Scope(.Uncommitted), l, mut v)
+                    choice_row(1, "This turn", "", s.changes.scope == .Turn, .Scope(.Turn), l, mut v)
+                    choice_row(2, "Whole chat", "", s.changes.scope == .Chat, .Scope(.Chat), l, mut v)
+                }
+            }
+        }
+        .Branch => {
+            let left = std.num.max(SIDE + s.main_w() - 330.0, SIDE + 10.0)
+            let high = std.num.min(s.changes.refs.len().to_f32() * 32.0 + 78.0, 360.0)
+            v.col("at", ui.Box { pad: ui.Insets { left, top: HEAD } }) { mut v =>
+                v.scroll("menu", ui.Box { w: .Fixed(260.0), h: .Fixed(high), style: l.panel }) { mut v =>
+                    v.button_styled("new", "New branch", l.chip, .AskBranch)
+                    for i in 0..s.changes.refs.len() {
+                        choice_row(i, s.changes.refs[i], "", s.changes.refs[i] == s.changes.vcs.branch, .Switch(s.changes.refs[i].clone()), l, mut v)
+                    }
+                }
+            }
+        }
+        .Base => {
+            let left = SIDE + 1.0 + (s.main_w() - s.chat_w) / 2.0
+            let high = std.num.min(s.changes.refs.len().to_f32() * 32.0 + 14.0, 280.0)
+            v.col("at", ui.Box { pad: ui.Insets { left, top: s.h - s.foot_h() - high - 40.0 } }) { mut v =>
+                v.scroll("menu", ui.Box { w: .Fixed(220.0), h: .Fixed(high), style: l.panel }) { mut v =>
+                    for i in 0..s.changes.refs.len() {
+                        choice_row(i, s.changes.refs[i], "", s.changes.refs[i] == s.changes.base, .Base(s.changes.refs[i].clone()), l, mut v)
+                    }
+                }
+            }
+        }
+        .Commit => {
+            v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 480.0) / 2.0, 10.0), top: 120.0 } }) { mut v =>
+                v.col("menu", ui.Box { w: .Fixed(480.0), h: .Fixed(180.0), style: l.panel, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.text("t", "Commit", l.title)
+                    v.text("h", "Leave the message empty and one is written for you.", l.small)
+                    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb2(if s.changes.commit_text.is_empty() { 0x85858f } else { 0xfafafa })), caret_ink: .Some(rgb2(0xfafafa)), bg: .Some(rgb2(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(rgb2(0x3a3a43)), pad: ui.Insets.xy(12.0, 7.0) })
+                    v.field("msg", "Message", s.changes.commit_text, ui.FieldSpec { h: .Fixed(36.0), style: field }, { move t => Msg.CommitText(move t) })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .DoCommit)
+                    v.row("do", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        v.button_styled("no", "Cancel", l.button, .Menu(.None))
+                        v.button_styled("yes", "Commit", l.main_button, .DoCommit)
+                    }
+                }
+            }
+        }
+        .NewBranch => {
+            v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 400.0) / 2.0, 10.0), top: 120.0 } }) { mut v =>
+                v.col("menu", ui.Box { w: .Fixed(400.0), h: .Fixed(160.0), style: l.panel, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.text("t", "New branch", l.title)
+                    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb2(if s.changes.branch_text.is_empty() { 0x85858f } else { 0xfafafa })), caret_ink: .Some(rgb2(0xfafafa)), bg: .Some(rgb2(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(rgb2(0x3a3a43)), pad: ui.Insets.xy(12.0, 7.0) })
+                    v.field("name", "Name", s.changes.branch_text, ui.FieldSpec { h: .Fixed(36.0), style: field }, { move t => Msg.BranchText(move t) })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .MakeBranch)
+                    v.row("do", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        v.button_styled("no", "Cancel", l.button, .Menu(.None))
+                        v.button_styled("yes", "Make branch", l.main_button, .MakeBranch)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}

@@ -29,6 +29,8 @@ priv struct Turn {
     tag: str = "",
     /// The user asked to stop it.
     stopping: bool = false,
+    /// Copilot quirk: ignore stale `assistant.idle` before `assistant.turn_start`.
+    copilot_turn_started: bool = false,
     /// Token usage accumulated from `usage_update` or returned in `session/prompt` response.
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
@@ -47,7 +49,7 @@ priv struct Turn {
 /// A message waiting for the running turn to end.
 priv struct Queued { spec: Spec, prompt: str, attachments: str = "[]" }
 
-/// A permission or question request waiting for the user's answer.
+/// A permission, question, or form elicitation request waiting for the user's answer.
 priv struct Question {
     request: str,
     rpc: str,
@@ -73,8 +75,18 @@ priv struct Slot {
     applied_model: str = "",
     /// Effort/thinking value last sent to the agent for this session.
     applied_effort: str = "",
+    /// Extra config options last sent (id, value).
+    applied_options: Vec<(str, str)> = [],
+    /// Whether model/effort have been explicitly written at least once (for Copilot `#5363`).
+    model_synced_once: bool = false,
+    effort_synced_once: bool = false,
+    /// Default effort advertised by `session/new` (written once on Copilot `#5363`).
+    current_effort: str = "",
     /// Available session modes advertised by the agent.
     available_modes: Vec<str> = [],
+    /// Config option id for mode when exposed via `configOptions` (e.g. OpenCode).
+    mode_config_id: str = "",
+    modes_from_config: bool = false,
     /// Config option id for thinking/effort (category `thought_level`).
     thought_config_id: str = "",
     /// Raw JSON of the session's `configOptions` array (for model picker).
@@ -111,6 +123,8 @@ priv struct Pending {
 priv struct Server {
     /// Names this process, 0 for none. Messages from an older one are dropped.
     id: u64 = 0,
+    /// Settings name another program or other variables now, so it goes once it is idle.
+    outdated: bool = false,
     pid: u32 = 0,
     mark: str = "",
     ready: bool = false,

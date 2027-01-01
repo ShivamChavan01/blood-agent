@@ -995,7 +995,7 @@ priv fn format_commit_message(subject: str, body: str) -> str {
     if b.is_empty() { subject.clone() } else { "$subject\n\n$b" }
 }
 
-priv fn list_local_branches(cwd: str) -> Vec<str> needs { std.sys.Process } fails { WorkError } {
+fn list_local_branches(cwd: str) -> Vec<str> needs { std.sys.Process } fails { WorkError } {
     let (raw, _trunc) = run_git_read_bytes(cwd, ["branch", "--list", "--no-column", "--format=%(refname:lstrip=2)"], 262_144u64, "list branches")?
     let lines: Vec<str> = std.sys.decode_utf8_lossy(raw).lines()
     let out: Vec<str> = []

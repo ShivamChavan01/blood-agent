@@ -107,6 +107,11 @@ priv fn Manager.handle(mut m: Manager, move item: Inbox) needs { std.sys.Process
         .Forget { thread } => {
             if m.take(thread) is .Some(p) { m.forget(move p) }
         },
+        .Launch { command, env } => {
+            if command != m.config.command || env != m.config.env { m.server.outdated = true }
+            m.config.command = command
+            m.config.env = env
+        },
         .Close => {},
         .From { id, msg } => m.from_process(id, move msg),
     }
@@ -341,6 +346,7 @@ priv fn apply_spec(mut p: Slot, move spec: Spec) {
         p.model = ""
         p.stuck = .None
     }
+    if spec.mcp_config != p.spec.mcp_config { p.loaded = false }
     p.spec = move spec
 }
 
@@ -1026,7 +1032,7 @@ priv fn Manager.settle(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.
     }
     if !m.server.pending.is_empty() || m.others_busy() {
         m.server.idle_at = 0
-    } else if stuck {
+    } else if stuck || m.server.outdated {
         m.kill_server()
     } else if m.server.idle_at == 0 {
         m.server.idle_at = std.sys.Clock.now() + m.config.idle_ms * MS

@@ -1,0 +1,377 @@
+/// Places words on lines. Everything is measured here, so the window knows how tall a chat is without
+/// drawing it, and only the lines in view are ever drawn.
+namespace window
+
+const LINE: f32 = 24.0
+const CODE_LINE: f32 = 20.0
+
+/// A piece of one line: where it starts, how wide it is and how it looks.
+struct Run { x: f32, w: f32, text: str, ink: Ink, link: str }
+
+/// `ends` says that the text goes on at a new line here, not just because the width ran out.
+struct Line { y: f32, h: f32, runs: Vec<Run>, ends: bool }
+
+@derive(Copy, Eq)
+enum PlateKind { Code, Bubble, Chip, Bar, Rule, Row }
+
+/// A filled shape behind the text. `from..to` are the lines on it.
+@derive(Copy)
+struct Plate { kind: PlateKind, x: f32, y: f32, w: f32, h: f32, from: u64 = 0, to: u64 = 0 }
+
+struct Laid { lines: Vec<Line> = [], plates: Vec<Plate> = [], h: f32 = 0.0 }
+
+fn font_of(ink: Ink) -> ui.Font {
+    match ink {
+        .Body | .Link | .Dim | .Warn => ui.Font.sized(14.5, ui.FACE_REGULAR)
+        .Bold => ui.Font.sized(14.5, ui.FACE_BOLD)
+        .Italic => ui.Font.sized(14.5, ui.FACE_MEDIUM)
+        .Head => ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+        _ => ui.Font.sized(13.0, ui.FACE_MONO)
+    }
+}
+
+/// Which of the word lists a look is measured in, and whether all its letters are one width.
+priv fn shelf(ink: Ink) -> u64 {
+    match ink { .Body | .Link | .Dim | .Warn => 0, .Bold => 1, .Italic => 2, .Head => 3, _ => 4 }
+}
+
+/// Measures text, and remembers every word it has measured.
+struct Ruler { host: u64 = 0, words: Vec<Map<str, f32>> = [], mono: f32 = 0.0, space: f32 = 4.0 }
+
+fn Ruler.aim(mut r: Ruler, host: u64) needs { ui.WindowHost } {
+    if r.host == host || host == 0 { return }
+    r.host = host
+    r.words = []
+    for _ in 0..5 { let m: Map<str, f32> = Map.new(); r.words.push(move m) }
+    r.mono = measure(host, "0000000000", font_of(.Code)) / 10.0
+    r.space = measure(host, "a a", font_of(.Body)) - measure(host, "aa", font_of(.Body))
+}
+
+/// Stands for a screen whose letters are all 8 wide, so that tests need no window.
+const EVEN: u64 = 1
+
+fn measure(host: u64, bytes: [u8], font: ui.Font) -> f32 needs { ui.WindowHost } {
+    if bytes.len == 0 { return 0.0 }
+    if host == EVEN { return 8.0 * bytes.len.to_f32() }
+    ui.WindowHost.measure_text(host, bytes, font.size_pt, font.face.to_u64(), bytes[0..0])
+}
+
+fn Ruler.width(mut r: Ruler, text: view str, ink: Ink) -> f32 needs { ui.WindowHost } {
+    if r.host == 0 || text.is_empty() { return 0.0 }
+    let list = shelf(ink)
+    if list == 4 && is_ascii(text) { return r.mono * text.len().to_f32() }
+    if text.len() > 48 { return measure(r.host, text, font_of(ink)) }
+    if r.words[list].get_view(text) is .Some(w) { return w.to_owned() }
+    if r.words[list].len() > 40_000 { r.words[list].clear() }
+    let w = measure(r.host, text, font_of(ink))
+    r.words[list].insert(text.to_owned(), w)
+    w
+}
+
+fn is_ascii(text: view str) -> bool {
+    let b: [u8] = text
+    for c in b { if c > 127u8 { return false } }
+    true
+}
+
+/// The byte of `text` nearest to `x`, always between two letters.
+fn Ruler.byte_at(mut r: Ruler, text: view str, ink: Ink, x: f32) -> u64 needs { ui.WindowHost } {
+    if x <= 0.0 { return 0 }
+    let lo: u64 = 0
+    let hi = text.len()
+    while hi - lo > 1 {
+        let mid = text.floor_char_boundary((lo + hi) / 2)
+        if mid <= lo {
+            mid = lo + 1
+            while mid < hi && !text.is_char_boundary(mid) { mid += 1 }
+            if mid >= hi { break }
+        }
+        let w = r.exact(text[0..mid], ink)
+        if w <= x { lo = mid } else { hi = mid }
+    }
+    if hi > text.len() { hi = text.len() }
+    let a = r.exact(text[0..lo], ink)
+    let b = r.exact(text[0..hi], ink)
+    if x - a > b - x { hi } else { lo }
+}
+
+/// Like `width`, for the start of a line, which isn't worth remembering.
+fn Ruler.exact(r: Ruler, text: view str, ink: Ink) -> f32 needs { ui.WindowHost } {
+    if r.host == 0 { return 0.0 }
+    let bytes: [u8] = text
+    measure(r.host, bytes, font_of(ink))
+}
+
+/// Writes runs onto lines between `left` and `right`.
+struct Pen { laid: Laid, left: f32, right: f32, x: f32, y: f32, high: f32, runs: Vec<Run> }
+
+fn Pen.feed(mut p: Pen, ends: bool) {
+    p.laid.lines.push(Line { y: p.y, h: p.high, runs: std.mem.replace(mut p.runs, []), ends })
+    p.y += p.high
+    p.x = p.left
+}
+
+fn Pen.put(mut p: Pen, text: view str, w: f32, ink: Ink, link: str) {
+    let n = p.runs.len()
+    if n > 0 && ink != .Chip && p.runs[n - 1].ink == ink && p.runs[n - 1].link == link {
+        p.runs[n - 1].text.push(text)
+        p.runs[n - 1].w += w
+    } else { p.runs.push(Run { x: p.x, w, text: text.to_owned(), ink, link: link.clone() }) }
+    p.x += w
+}
+
+/// Puts text down word by word, going to the next line when one doesn't fit.
+priv fn Pen.write(mut p: Pen, mut r: Ruler, text: view str, ink: Ink, link: str) needs { ui.WindowHost } {
+    let from: u64 = 0
+    let b: [u8] = text
+    while from < b.len {
+        if b[from] == '\n' { p.feed(true); from += 1; continue }
+        let end = from
+        while end < b.len && b[end] != ' ' && b[end] != '\n' { end += 1 }
+        let bare = end
+        if end < b.len && b[end] == ' ' { end += 1 }
+        let w = r.width(text[from..end], ink)
+        let solid = if bare < end { w - (if shelf(ink) == 4 { r.mono } else { r.space }) } else { w }
+        if p.x + solid > p.right && p.x > p.left { p.feed(false) }
+        if p.x + solid > p.right {
+            // One word wider than the line, such as a long address.
+            while from < end {
+                let fit = r.byte_at(text[from..end], ink, p.right - p.x)
+                while fit > 0 && p.x + r.exact(text[from..from + fit], ink) > p.right { fit = if fit > 1 { text[from..from + fit - 1].floor_char_boundary(fit - 1) } else { 0 } }
+                if fit == 0 { fit = 1; while from + fit < end && !text.is_char_boundary(from + fit) { fit += 1 } }
+                let part = text[from..from + fit]
+                p.put(part, r.exact(part, ink), ink, link)
+                from += fit
+                if from < end { p.feed(false) }
+            }
+        } else { p.put(text[from..end], w, ink, link) }
+        from = end
+    }
+}
+
+priv fn Pen.pieces(mut p: Pen, mut r: Ruler, pieces: Vec<Piece>) needs { ui.WindowHost } {
+    for piece in pieces {
+        if piece.text.is_empty() { continue }
+        if piece.ink == .Chip {
+            let w = r.width(piece.text, .Chip) + 8.0
+            if w < p.right - p.left {
+                if p.x + w > p.right && p.x > p.left { p.feed(false) }
+                let at = p.laid.lines.len()
+                p.laid.plates.push(Plate { kind: .Chip, x: p.x, y: p.y + 3.0, w, h: p.high - 6.0, from: at, to: at + 1 })
+                p.x += 4.0
+                p.put(piece.text, w - 8.0, .Chip, piece.link)
+                p.x += 4.0
+                continue
+            }
+        }
+        p.write(mut r, piece.text, if piece.link.is_empty() { piece.ink } else { .Link }, piece.link)
+    }
+}
+
+fn pen(left: f32, right: f32) -> Pen { Pen { laid: Laid {}, left, right, x: left, y: 0.0, high: LINE, runs: [] } }
+
+fn Pen.done(move p: Pen) -> Laid {
+    if p.runs.len() > 0 { p.feed(true) }
+    let h = p.y
+    let Pen { laid, .. } = move p
+    laid.h = h
+    laid
+}
+
+fn lay_reply(text: str, width: f32, mut r: Ruler) -> Laid needs { ui.WindowHost } {
+    let p = pen(0.0, width)
+    let first = true
+    for part in parts_of(text) {
+        if !first { p.y += if part.kind == .Head { 20.0 } else if part.tight { 4.0 } else { 12.0 } }
+        first = false
+        let left = part.depth.to_f32() * 22.0 + part.quote.to_f32() * 16.0
+        p.left = left
+        p.x = left
+        p.high = LINE
+        let top = p.y
+        if !part.mark.is_empty() {
+            let w = r.width(part.mark, .Body)
+            p.runs.push(Run { x: left - 8.0 - w, w, text: part.mark.clone(), ink: .Dim, link: "" })
+        }
+        match part.kind {
+            .Text | .Gap => { p.pieces(mut r, part.pieces); if p.runs.len() > 0 { p.feed(true) } }
+            .Head => { p.high = 28.0; p.pieces(mut r, part.pieces); if p.runs.len() > 0 { p.feed(true) } }
+            .Rule => { p.laid.plates.push(Plate { kind: .Rule, x: 0.0, y: p.y + 8.0, w: width, h: 1.0 }); p.y += 17.0 }
+            .Code => { if p.runs.len() > 0 { p.feed(true) }; lay_code(mut p, mut r, part.code, part.lang, width) }
+            .Table => lay_table(mut p, mut r, part.rows, width)
+        }
+        for q in 0..part.quote { p.laid.plates.push(Plate { kind: .Bar, x: q.to_f32() * 16.0 + 2.0, y: top, w: 3.0, h: p.y - top }) }
+    }
+    p.done()
+}
+
+fn lay_code(mut p: Pen, mut r: Ruler, code: str, lang: str, width: f32) needs { ui.WindowHost } {
+    let top = p.y
+    let edge = p.left
+    let from = p.laid.lines.len()
+    p.y += 12.0
+    p.left = edge + 14.0
+    p.right = width - 14.0
+    p.high = CODE_LINE
+    let lexer = syntax.start(if lang.is_empty() { "generic" } else { lang })
+    let spans: Vec<syntax.Span> = []
+    for raw in code.split("\n") {
+        let line = raw.replace("\t", "    ")
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        p.x = p.left
+        for s in spans {
+            let ink = tone(s.tone)
+            let at = s.start
+            // Code breaks at the last letter that fits, not at words, so that it stays lined up.
+            while at < s.end {
+                let text = line[at..s.end]
+                let w = r.width(text, ink)
+                if p.x + w <= p.right { p.put(text, w, ink, ""); break }
+                let fit = r.byte_at(text, ink, p.right - p.x - r.mono * 0.6)
+                if fit == 0 && p.x <= p.left { fit = text.len() }
+                if fit > 0 { p.put(text[0..fit], r.width(text[0..fit], ink), ink, "") }
+                at += fit
+                p.feed(false)
+            }
+        }
+        p.feed(true)
+    }
+    p.y += 12.0
+    p.laid.plates.push(Plate { kind: .Code, x: edge, y: top, w: width - edge, h: p.y - top, from, to: p.laid.lines.len() })
+    p.left = edge
+    p.right = width
+}
+
+priv fn tone(t: syntax.Tone) -> Ink {
+    match t {
+        .Keyword => .Key
+        .StringLit => .Text
+        .Comment => .Note
+        .Number | .Constant => .Number
+        .Type => .Kind
+        .Function => .Name
+        .Addition => .Add
+        .Deletion => .Cut
+        _ => .Code
+    }
+}
+
+priv fn lay_table(mut p: Pen, mut r: Ruler, rows: Vec<Vec<Vec<Piece>>>, width: f32) needs { ui.WindowHost } {
+    if rows.len() == 0 || rows[0].len() == 0 { return }
+    let edge = p.left
+    let n = rows[0].len()
+    let want: Vec<f32> = Vec.filled(n, 24.0)
+    for row in rows {
+        for c in 0..std.num.min(n, row.len()) {
+            let w: f32 = 0.0
+            for piece in row[c] { w += r.width(piece.text, piece.ink) + (if piece.ink == .Chip { 8.0 } else { 0.0 }) }
+            if w > want[c] { want[c] = w }
+        }
+    }
+    let room = width - edge - 20.0 * n.to_f32()
+    let total: f32 = 0.0
+    for w in want { total += w }
+    if total > room {
+        // Narrow columns keep their width. The wide ones share what is left.
+        let fair = room / n.to_f32()
+        let over: f32 = 0.0
+        let spare = room
+        for w in want { if w > fair { over += w } else { spare -= w } }
+        for w in mut want { if w > fair { w = w / over * spare } }
+    }
+    for k in 0..rows.len() {
+        let top = p.y
+        let low = top
+        let x = edge
+        p.y = top + 6.0
+        for c in 0..std.num.min(n, rows[k].len()) {
+            p.y = top + 6.0
+            p.left = x + 10.0
+            p.right = x + 10.0 + want[c] + 1.0
+            p.x = p.left
+            p.pieces(mut r, rows[k][c])
+            if p.runs.len() > 0 { p.feed(true) }
+            if p.y > low { low = p.y }
+            x += want[c] + 20.0
+        }
+        p.y = low + 6.0
+        p.laid.plates.push(Plate { kind: if k == 0 { .Row } else { .Rule }, x: edge, y: p.y, w: x - edge, h: 1.0 })
+        p.y += 1.0
+    }
+    p.left = edge
+    p.right = width
+}
+
+/// A user's message, in a bubble on the right.
+fn lay_said(text: str, width: f32, mut r: Ruler) -> Laid needs { ui.WindowHost } {
+    let most = std.num.min(width * 0.8, 560.0)
+    let p = pen(0.0, most)
+    p.y = 10.0
+    p.write(mut r, text, .Body, "")
+    if p.runs.len() > 0 { p.feed(true) }
+    p.y += 10.0
+    let out = p.done()
+    let wide: f32 = 0.0
+    for l in out.lines { for run in l.runs { if run.x + run.w > wide { wide = run.x + run.w } } }
+    let shift = width - wide - 16.0
+    for l in mut out.lines { for run in mut l.runs { run.x += shift } }
+    out.plates.push(Plate { kind: .Bubble, x: shift - 16.0, y: 0.0, w: wide + 32.0, h: out.h })
+    out
+}
+
+/// One line that says what the agent did. What doesn't fit is cut off.
+fn lay_step(verb: str, what: str, bad: bool, width: f32, mut r: Ruler) -> Laid needs { ui.WindowHost } {
+    let p = pen(0.0, width)
+    let w = r.width(verb, .Dim)
+    p.put(verb, w, if bad { .Warn } else { .Dim }, "")
+    p.x += 8.0
+    let line = match what.find("\n") catch { NotFound {} => what.len() } { n => what[0..n] }
+    let most = ((width - p.x) / r.mono).to_u64()
+    let text = if line.len() > most && most > 2 { "${line[0..line.floor_char_boundary(most - 2)]}…" } else { line.clone() }
+    p.put(text, r.width(text, .Note), .Note, "")
+    p.done()
+}
+
+/// Where each line of plain text starts and ends, for the box you type in.
+@derive(Copy)
+struct Row { from: u64, to: u64, ends: bool }
+
+fn rows_of(text: view str, width: f32, mut r: Ruler) -> Vec<Row> needs { ui.WindowHost } {
+    let out: Vec<Row> = []
+    let b: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
+    let x: f32 = 0.0
+    while at < b.len {
+        if b[at] == '\n' { out.push(Row { from, to: at, ends: true }); at += 1; from = at; x = 0.0; continue }
+        let end = at
+        while end < b.len && b[end] != ' ' && b[end] != '\n' { end += 1 }
+        let bare = end
+        while end < b.len && b[end] == ' ' { end += 1 }
+        let w = r.width(text[at..end], .Body)
+        let solid = if bare < end { r.width(text[at..bare], .Body) } else { w }
+        if x + solid > width && at > from { out.push(Row { from, to: at, ends: false }); from = at; x = 0.0 }
+        while x + solid > width && solid > width {
+            let fit = r.byte_at(text[at..bare], .Body, width - 8.0)
+            if fit == 0 || at + fit >= bare { break }
+            out.push(Row { from, to: at + fit, ends: false })
+            at += fit
+            from = at
+            solid = r.exact(text[at..bare], .Body)
+            w = r.exact(text[at..end], .Body)
+        }
+        x += w
+        at = end
+    }
+    out.push(Row { from, to: b.len, ends: true })
+    out
+}
+
+/// Text as it is, in letters of one width, such as the command an agent asks about.
+fn lay_plain(text: view str, width: f32, mut r: Ruler) -> Laid needs { ui.WindowHost } {
+    let p = pen(0.0, width)
+    p.high = CODE_LINE
+    p.write(mut r, text, .Code, "")
+    p.done()
+}

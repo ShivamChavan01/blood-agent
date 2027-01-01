@@ -1,0 +1,59 @@
+namespace usage
+
+fn storage(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return "null"
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, 100, mut buf) ?? 0
+    let data = buf.view_of()
+    if n != 100 || std.bytes.find(data, 0, n, b"SQLite format 3") != 0 { return "null" }
+    let size = data[16].to_i64() * 256 + data[17].to_i64()
+    if size == 1 { size = 65536 }
+    let total = word(data, 28) * size
+    let free = word(data, 36) * size
+    let enabled = word(data, 64) != 0
+    "{\"databaseBytes\":$total,\"reclaimableBytes\":$free,\"incrementalVacuumEnabled\":$enabled,\"compactCommand\":\"\",\"canReclaim\":false,\"canReclaimIncremental\":false}"
+}
+
+fn history(c: std.json.Cursor, now: str, telemetry: bool) -> str {
+    let window_ms = count(c, "windowMs")
+    let width = count(c, "bucketMs")
+    let head = "{\"readAt\":\"$now\",\"windowMs\":$window_ms,\"bucketMs\":$width,\"sampleIntervalMs\":0,\"retainedSampleCount\":0,\"buckets\":[],\"topProcesses\":[],"
+    if telemetry {
+        let offline = r#"{"status":"unavailable","lastSampleAt":{"_tag":"None"},"lastError":{"_tag":"None"}}"#
+        head.push("\"health\":{\"native\":$offline,\"desktop\":$offline,")
+        head.push(r#""sidecarVersion":{"_tag":"None"},"sidecarPid":{"_tag":"None"},"restartCount":0,"collectionDurationMicros":0,"scannedProcessCount":0,"retainedProcessCount":0,"inaccessibleProcessCount":0}}"#)
+    } else {
+        head.push(r#""totalCpuSecondsApprox":0,"error":{"_tag":"None"}}"#)
+    }
+    head
+}
+
+fn traces(now: str) -> str {
+    let out = "{\"readAt\":\"$now\","
+    out.push(r#""traceFilePath":"Tracing disabled","scannedFilePaths":[],"recordCount":0,"parseErrorCount":0,"firstSpanAt":{"_tag":"None"},"lastSpanAt":{"_tag":"None"},"failureCount":0,"interruptionCount":0,"slowSpanThresholdMs":1000,"slowSpanCount":0,"logLevelCounts":{},"topSpansByCount":[],"slowestSpans":[],"commonFailures":[],"latestFailures":[],"latestWarningAndErrorLogs":[],"partialFailure":{"_tag":"None"},"error":{"_tag":"None"}}"#)
+    out
+}
+
+fn field_number(text: str, name: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(name) {
+            let parts = line[name.len()..line.len()].trim().split(" ")
+            if parts.len() > 0 { return std.num.parse_u64(parts[0]) ?? 0 }
+        }
+    }
+    0
+}
+
+fn resources(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let mem = std.sys.Fs.read_text("$root/meminfo") ?? ""
+    let available = field_number(mem, "MemAvailable:") * 1024
+    let total = field_number(mem, "MemTotal:") * 1024
+    let stat = std.sys.Fs.read_text("$root/stat") ?? ""
+    let cpus: u64 = 0
+    for line in stat.lines() {
+        if line.starts_with("cpu") && line.len() > 3 && line.byte(3) >= '0' && line.byte(3) <= '9' { cpus += 1 }
+    }
+    let now = std.sys.Clock.wall().ns / 1000000
+    "{\"sampledAt\":$now,\"cpuUtilization\":null,\"cpuCount\":$cpus,\"availableMemoryBytes\":$available,\"totalMemoryBytes\":$total}"
+}

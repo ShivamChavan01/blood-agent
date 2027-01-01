@@ -1,0 +1,148 @@
+/// GitHub remotes of a project folder, read from `.git/config` without a network call.
+namespace hosts
+
+pub struct Project {
+    pub id: str,
+    pub title: str,
+    pub cwd: str,
+}
+
+pub struct RepoId {
+    pub host: str,
+    pub owner: str,
+    pub name: str,
+    pub name_with_owner: str,
+}
+
+pub fn parse_github_remote(url: str) -> Option<RepoId> {
+    let raw: str = url.trim()
+    if raw.is_empty() { return .None }
+    let host: str = ""
+    let path: str = ""
+    if raw.starts_with("git@") {
+        // git@github.com:owner/name.git
+        let rest: str = raw[4u64..raw.len()].clone()
+        let colon: u64 = try { rest.find(":")? } catch { _ => rest.len() }
+        if colon >= rest.len() { return .None }
+        host = rest[0u64..colon].clone()
+        path = rest[(colon + 1u64)..rest.len()].clone()
+    } else {
+        let stripped: str = if raw.starts_with("https://") {
+            raw[8u64..raw.len()].clone()
+        } else if raw.starts_with("http://") {
+            raw[7u64..raw.len()].clone()
+        } else if raw.starts_with("ssh://") {
+            raw[6u64..raw.len()].clone()
+        } else {
+            return .None
+        }
+        let at: Option<u64> = try { Option.Some(stripped.find("@")?) } catch { _ => .None }
+        let after_auth: str = match at {
+            .Some(i) => stripped[(i + 1u64)..stripped.len()].clone(),
+            .None => stripped,
+        }
+        let slash: u64 = try { after_auth.find("/")? } catch { _ => after_auth.len() }
+        if slash >= after_auth.len() { return .None }
+        host = after_auth[0u64..slash].clone()
+        path = after_auth[(slash + 1u64)..after_auth.len()].clone()
+    }
+    let host_low: str = ascii_lower(host)
+    if host_low != "github.com" && !host_low.ends_with(".github.com") {
+        return .None
+    }
+    if path.ends_with(".git") {
+        path = path[0u64..(path.len() - 4u64)].clone()
+    }
+    if path.ends_with("/") {
+        path = path[0u64..(path.len() - 1u64)].clone()
+    }
+    let slash: u64 = try { path.find("/")? } catch { _ => path.len() }
+    if slash == 0u64 || slash >= path.len() { return .None }
+    let owner: str = path[0u64..slash].clone()
+    let name: str = path[(slash + 1u64)..path.len()].clone()
+    if owner.is_empty() || name.is_empty() || name.contains("/") { return .None }
+    .Some(RepoId {
+        host: if host_low == "github.com" { "github.com" } else { host_low },
+        owner,
+        name: name.clone(),
+        name_with_owner: "$owner/$name",
+    })
+}
+
+pub fn find_git_dir(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let start: str = try { std.sys.Fs.resolve(cwd)? } catch { _ => return .None }
+    let cur: str = start
+    loop {
+        let dot_git: str = std.path.join(cur.clone(), ".git")
+        let exists: bool = try { std.sys.Fs.exists(dot_git.clone())? } catch { _ => false }
+        if exists {
+            let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(dot_git.clone())?) } catch { _ => .None }
+            match st {
+                .Some(s) if s.kind is std.sys.FileKind.Dir => return .Some(dot_git),
+                .Some(s) if s.kind is std.sys.FileKind.File => {
+                    let text: str = try { std.sys.Fs.read_text(dot_git)? } catch { _ => return .None }
+                    let t: str = text.trim()
+                    if !t.starts_with("gitdir:") { return .None }
+                    let raw_target: str = t[7u64..t.len()].clone().trim()
+                    let joined: str = if raw_target.starts_with("/") { raw_target } else { std.path.join(cur, raw_target) }
+                    return try { Option.Some(std.sys.Fs.resolve(joined)?) } catch { _ => .None }
+                },
+                _ => return .None,
+            }
+        }
+        let parent: str = try { std.path.parent(cur.clone())? } catch { _ => return .None }
+        if parent == cur { return .None }
+        cur = parent
+    }
+}
+
+pub fn remote_url(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let git_dir: str = match find_git_dir(cwd) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let cfg: str = std.path.join(git_dir, "config")
+    let text: str = try { std.sys.Fs.read_text(cfg)? } catch { _ => return .None }
+    let lines: Vec<str> = text.lines()
+    let in_origin: bool = false
+    let first_url: Option<str> = .None
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if t.starts_with("[remote \"") {
+            in_origin = t == "[remote \"origin\"]"
+            continue
+        }
+        if t.starts_with("[") {
+            in_origin = false
+            continue
+        }
+        if t.starts_with("url") {
+            let eq: u64 = try { t.find("=")? } catch { _ => t.len() }
+            if eq >= t.len() { continue }
+            let url: str = t[(eq + 1u64)..t.len()].clone().trim()
+            if in_origin { return .Some(url) }
+            if first_url.is_none() { first_url = .Some(url) }
+        }
+    }
+    first_url
+}
+
+pub fn repo_of_cwd(cwd: str) -> Option<RepoId> needs { std.sys.Fs } {
+    match remote_url(cwd) {
+        .Some(url) => parse_github_remote(url),
+        .None => .None,
+    }
+}
+
+pub fn current_branch(cwd: str) -> str needs { std.sys.Fs } {
+    let git_dir: str = match find_git_dir(cwd) {
+        .Some(d) => d,
+        .None => return "main",
+    }
+    let text: str = try { std.sys.Fs.read_text(std.path.join(git_dir, "HEAD"))? } catch { _ => return "main" }
+    let line: str = text.trim()
+    if line.starts_with("ref: refs/heads/") {
+        return line[16u64..line.len()].clone()
+    }
+    "main"
+}

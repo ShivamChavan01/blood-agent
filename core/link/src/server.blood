@@ -15,6 +15,7 @@ priv const ROUTE_AUTH_REVOKE_CLIENT: u32 = 15u32
 priv const ROUTE_AUTH_REVOKE_OTHERS: u32 = 16u32
 priv const ROUTE_API_OTHER: u32 = 7u32
 priv const ROUTE_API_OTHER_POST: u32 = 8u32
+priv const ROUTE_THREAD_HISTORY: u32 = 17u32
 priv const ROUTE_ROOT: u32 = 9u32
 priv const ROUTE_STATIC_ALL: u32 = 10u32
 
@@ -77,6 +78,7 @@ priv layer LinkExchange(
     store: attach.Store,
     pulls: AssetPulls,
     intake: WsIntake,
+    asks: Asks,
 ): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/.well-known/t3/environment", ROUTE_WELL_KNOWN_ENV)?
@@ -91,6 +93,7 @@ priv layer LinkExchange(
         b.add(.Get, "/api/assets/*rest", ROUTE_API_ASSETS)?
         b.add(.Head, "/api/assets/*rest", ROUTE_API_ASSETS_HEAD)?
         b.add(.Post, "/api/attachments/upload/*rest", ROUTE_API_UPLOAD, http.RoutePolicy { max_body: .Some(attach.MAX_FILE_BYTES) })?
+        b.add(.Get, "/api/orchestration/threads/{thread}/history", ROUTE_THREAD_HISTORY)?
         b.add(.Get, "/api/*rest", ROUTE_API_OTHER)?
         b.add(.Post, "/api/*rest", ROUTE_API_OTHER_POST)?
         b.add(.Get, "/", ROUTE_ROOT)?
@@ -237,6 +240,17 @@ priv layer LinkExchange(
         if rid == ROUTE_API_UPLOAD {
             return .Reply(save_upload(mut req, store))
         }
+        if rid == ROUTE_THREAD_HISTORY {
+            let info = authenticate_cookie(req, auth) ?? {
+                return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
+            }
+            if !has_grant(info.grants, "orchestration:read") { return .Reply(no_store(response_json_raw(403u16, insufficient_scope_json("orchestration:read")))) }
+            let payload = history_request(std.text.from_utf8_lossy(req.path()), req.query())
+            return .Reply(no_store(match asks.ask("orchestration.getThreadHistoryPage", payload) {
+                .Some(body) => response_json_raw(200u16, body),
+                .None => response_json_raw(400u16, r#"{"_tag":"EnvironmentRequestInvalidError","code":"invalid_request","message":"This part of the chat could not be loaded"}"#),
+            }))
+        }
         if rid == ROUTE_API_OTHER {
             if authenticate_cookie(req, auth) is .None {
                 return .Reply(no_store(response_json_raw(401u16, auth_invalid_json("missing_credential"))))
@@ -343,6 +357,9 @@ pub fn BoundLink.run(move b: BoundLink) needs {
     let (intake, pending) = ws_intake_new(hub)
     let ex_intake = ws_intake_share(intake)
     let pulls = AssetPulls.new()
+    let heard: std.sync.Channel<Answer> = std.sync.Channel.new(4u64)
+    hub_set_answers(hub, .Some(heard.sink()))
+    let asks = Asks { to: std.sync.Sink.share(sink), heard, next: std.sync.Shared.new_mutex(0u64) }
     let init_ch: std.sync.Channel<WsInit> = std.sync.Channel.new(1u64)
     match init_ch.try_send(WsInit { pending, sink }) {
         .Ok(()) => {},
@@ -371,6 +388,7 @@ pub fn BoundLink.run(move b: BoundLink) needs {
     defer store.release()
     defer pulls.release()
     defer hub.release()
+    defer { hub_set_answers(hub, .None); asks.release() }
     defer ws_intake_release(move intake)
     defer {
         std.sync.Channel.close_drain(move init_ch) { move wi =>
@@ -398,7 +416,7 @@ pub fn BoundLink.run(move b: BoundLink) needs {
             std.tasks.Task.join_ok(move ws_task)
         }
         defer ws_intake_release(move ex_intake)
-        provide { LinkExchange(client_dir, environment_json, auth, store, pulls, ex_intake), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.SseHub.None } {
+        provide { LinkExchange(client_dir, environment_json, auth, store, pulls, ex_intake, asks), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.SseHub.None } {
             server.run()?
         }
     }

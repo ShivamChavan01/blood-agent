@@ -1,0 +1,167 @@
+/// Small JSON writing and payload reading for host replies.
+namespace hosts
+
+pub struct JsonBuf {
+    priv buf: std.bytes.Bytes,
+}
+
+pub fn JsonBuf.new(cap: u64) -> JsonBuf {
+    JsonBuf { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn JsonBuf.raw(mut j: JsonBuf, s: str) {
+    j.buf.push_str(s)
+}
+
+pub fn JsonBuf.byte(mut j: JsonBuf, b: u8) {
+    j.buf.push_byte(b)
+}
+
+pub fn JsonBuf.str_val(mut j: JsonBuf, s: str) {
+    std.json.push_str(mut j.buf, s)
+}
+
+pub fn JsonBuf.u64_val(mut j: JsonBuf, v: u64) {
+    j.buf.push_u64(v)
+}
+
+pub fn JsonBuf.i64_val(mut j: JsonBuf, v: i64) {
+    j.buf.push_i64(v)
+}
+
+pub fn JsonBuf.bool_val(mut j: JsonBuf, v: bool) {
+    j.buf.push_str(if v { "true" } else { "false" })
+}
+
+pub fn JsonBuf.null_val(mut j: JsonBuf) {
+    j.buf.push_str("null")
+}
+
+pub fn JsonBuf.opt_str(mut j: JsonBuf, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut j.buf, s),
+        .None => j.buf.push_str("null"),
+    }
+}
+
+pub fn JsonBuf.key(mut j: JsonBuf, comma: bool, name: str) {
+    if comma { j.buf.push_byte(',') }
+    std.json.push_str(mut j.buf, name)
+    j.buf.push_byte(':')
+}
+
+pub fn JsonBuf.into_str(move j: JsonBuf) -> str {
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move j.buf)
+    std.sys.decode_utf8_lossy(raw)
+}
+
+pub fn payload_bytes(payload_json: str) -> Vec<u8> {
+    if payload_json.trim().is_empty() {
+        std.bytes.of_str("{}")
+    } else {
+        std.bytes.of_str(payload_json)
+    }
+}
+
+pub fn parse_payload(src: [u8]) -> std.json.Cursor from { src } fails { HostsError } {
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        e => fail bad_input("invalid JSON payload: ${e.format()}"),
+    }
+    if !(k is std.json.Kind.Object) {
+        fail bad_input("JSON payload must be an object")
+    }
+    c
+}
+
+pub fn opt_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { HostsError } {
+    try {
+        c.opt_str(key)?
+    } catch {
+        e => fail bad_input("invalid field '$key': ${e.format()}"),
+    }
+}
+
+pub fn req_str_field(c: std.json.Cursor, key: str) -> str fails { HostsError } {
+    match opt_str_field(c, key)? {
+        .Some(s) => s,
+        .None => fail bad_input("missing required string field '$key'"),
+    }
+}
+
+pub fn bool_field(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { HostsError } {
+    try {
+        c.bool_or(key, fallback)?
+    } catch {
+        e => fail bad_input("invalid field '$key': ${e.format()}"),
+    }
+}
+
+pub fn u64_field(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { HostsError } {
+    try {
+        c.u64_or(key, fallback)?
+    } catch {
+        e => fail bad_input("invalid field '$key': ${e.format()}"),
+    }
+}
+
+pub fn cursor_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    (try c.str_or(key, fallback.clone())).ok() ?? fallback
+}
+
+pub fn cursor_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    (try c.u64_or(key, fallback)).ok() ?? fallback
+}
+
+pub fn cursor_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    (try c.bool_or(key, fallback)).ok() ?? fallback
+}
+
+pub fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    (try c.opt_str(key)).ok() ?? .None
+}
+
+pub fn field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    (try c.get_field(key)).ok() ?? .None
+}
+
+pub fn is_null_cursor(c: std.json.Cursor) -> bool {
+    match (try c.kind()) {
+        .Ok(k) => k is std.json.Kind.Null,
+        .Err(_) => true,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch: u8 = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn nonempty(s: str, fallback: str) -> str {
+    let t: str = s.trim()
+    if t.is_empty() { fallback.clone() } else { t }
+}
+
+pub fn option_none() -> str { "{\"_tag\":\"None\"}" }
+
+pub fn option_some(value: str) -> str {
+    "{\"_tag\":\"Some\",\"value\":${std.json.encode(value)}}"
+}
+
+pub fn option_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => option_some(s),
+        .None => option_none(),
+    }
+}

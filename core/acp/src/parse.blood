@@ -9,10 +9,14 @@ pub enum Msg {
     Reply { id: u64, reply: Reply },
     /// A `session/update` notification for `session`.
     Update { session: str, update: Update },
-    /// The agent waits for an answer to a permission or question request.
+    /// A known vendor extension notification (for example `github.com/copilot/sessionEvent`).
+    Ext { session: str, method: str, event_type: str, agent_id: str },
+    /// The agent waits for an answer to a permission, question, or form elicitation request.
     Ask { session: str, rpc: str, ask: Ask },
     /// The agent asked to read a text file inside the session workspace.
     ReadFile { session: str, rpc: str, path: str, line: Option<u64>, limit: Option<u64> },
+    /// Send a fixed JSON-RPC `result` immediately (used to decline unsupported elicitations).
+    ReplyRaw { rpc: str, result: str },
     /// A request we don't support (including `fs/write_text_file`, `terminal/*`, or unknown).
     Refuse { rpc: str, method: str },
     /// The process is gone and has been reaped.
@@ -26,6 +30,8 @@ pub struct Reply {
     pub has_error: bool = false,
     pub error_code: i64 = 0,
     pub error: str = "",
+    /// Optional `error.data.service` (OpenCode 1.19.6 sends `"session"` on lost session).
+    pub error_service: str = "",
     /// From `initialize`.
     pub agent_version: str = "",
     pub can_resume: bool = false,
@@ -38,8 +44,13 @@ pub struct Reply {
     pub session_id: str = "",
     pub available_modes: Vec<str> = [],
     pub current_mode: str = "",
+    /// Set when modes came from `configOptions` (`category: "mode"`) instead of top-level `modes`.
+    pub mode_config_id: str = "",
+    pub modes_from_config: bool = false,
     pub config_options: str = "",
     pub thought_config_id: str = "",
+    pub current_model: str = "",
+    pub current_effort: str = "",
     /// From `session/prompt`.
     pub stop_reason: str = "",
     pub has_usage: bool = false,
@@ -63,7 +74,15 @@ pub enum Update {
     },
     Plan { text: str },
     Usage { has_tokens: bool, input_tokens: u64, output_tokens: u64 },
-    ConfigOptions { raw_json: str, thought_config_id: str },
+    ConfigOptions {
+        raw_json: str,
+        thought_config_id: str,
+        mode_config_id: str,
+        available_modes: Vec<str>,
+        current_mode: str,
+        current_model: str,
+        current_effort: str,
+    },
     ModeUpdated { mode_id: str },
 }
 
@@ -71,6 +90,14 @@ pub struct PermOption {
     pub id: str,
     pub kind: str,
     pub name: str,
+}
+
+pub struct FormField {
+    pub key: str,
+    pub question: str,
+    pub kind: str,
+    pub options: Vec<str>,
+    pub required: bool,
 }
 
 pub enum Ask {
@@ -89,13 +116,24 @@ pub enum Ask {
         input: str,
         options: Vec<PermOption>,
     },
+    Form {
+        tool_call_id: str,
+        message: str,
+        input: str,
+        fields: Vec<FormField>,
+    },
 }
 
 priv const TOOL_OUTPUT_LIMIT: u64 = 1048576
 priv const CUT_NOTE: str = "\n[output cut at 1 MiB]"
 
-/// Parses one JSON-RPC line onto `out`.
+/// Parses one JSON-RPC line onto `out` using Antigravity rules.
 pub fn parse_line(line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
+    parse_line_for(.Antigravity, line, mut out)?
+}
+
+/// Parses one JSON-RPC line onto `out` using the agent profile's rules.
+pub fn parse_line_for(profile: Profile, line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
     let root = std.json.Cursor.new(line)
     let method = root.str_or("method", "")?
     if method.is_empty() {
@@ -103,7 +141,7 @@ pub fn parse_line(line: [u8], mut out: Vec<Msg>) fails { std.json.Bad } {
             parse_reply(root, mut out)?
         }
     } else if root.opt_field("id")?.is_some() {
-        parse_request(root, method, mut out)?
+        parse_request(profile, root, method, mut out)?
     } else if root.opt_field("params")? is .Some(params) {
         parse_note(method, params, mut out)?
     }
@@ -116,6 +154,42 @@ priv fn raw_json(object: std.json.Cursor, key: str) -> str fails { std.json.Bad 
     ""
 }
 
+priv struct ConfigMeta {
+    thought_id: str = "",
+    current_effort: str = "",
+    mode_id: str = "",
+    current_mode: str = "",
+    available_modes: Vec<str> = [],
+    current_model: str = "",
+}
+
+priv fn extract_config_meta(cfg: std.json.Cursor) -> ConfigMeta fails { std.json.Bad } {
+    let meta = ConfigMeta {}
+    let each = cfg
+    if !(each.kind()? is .Array) { return meta }
+    while each.next_elem()? is .Some(opt) {
+        let id = opt.str_or("id", "")?
+        let cat = opt.str_or("category", "")?
+        if cat == "thought_level" {
+            if !id.is_empty() { meta.thought_id = id }
+            meta.current_effort = opt.str_or("currentValue", "")?
+        } else if cat == "mode" || id == "mode" {
+            if !id.is_empty() { meta.mode_id = id }
+            meta.current_mode = opt.str_or("currentValue", "")?
+            if opt.opt_field("options")? is .Some(opts) {
+                let items: Vec<(str, str)> = []
+                collect_select_options(opts, mut items)?
+                for (val, _) in items {
+                    if !val.is_empty() { meta.available_modes.push(val.clone()) }
+                }
+            }
+        } else if id == "model" || (cat == "model" && id != "provider") {
+            meta.current_model = opt.str_or("currentValue", "")?
+        }
+    }
+    meta
+}
+
 priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
     let id = root.u64_or("id", 0)?
     let reply = Reply {}
@@ -123,6 +197,11 @@ priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.B
         reply.has_error = true
         reply.error_code = err.i64_or("code", 0)?
         reply.error = err.str_or("message", "ACP request failed")?
+        if err.opt_field("data")? is .Some(data) {
+            if data.kind()? is .Object {
+                reply.error_service = data.str_or("service", "")?
+            }
+        }
     } else if root.opt_field("result")? is .Some(res) {
         if res.kind()? is .Object {
             if res.opt_field("agentInfo")? is .Some(info) {
@@ -159,9 +238,25 @@ priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.B
             }
             if res.opt_field("configOptions")? is .Some(cfg) {
                 reply.config_options = std.text.from_utf8_lossy(cfg.raw()?)
-                reply.thought_config_id = find_thought_config_id(cfg)?
+                let meta = extract_config_meta(cfg)?
+                reply.thought_config_id = meta.thought_id
+                reply.current_effort = meta.current_effort
+                reply.current_model = meta.current_model
+                if !meta.mode_id.is_empty() {
+                    reply.mode_config_id = meta.mode_id
+                    if reply.available_modes.is_empty() {
+                        reply.available_modes = meta.available_modes
+                        reply.modes_from_config = true
+                    }
+                    if reply.current_mode.is_empty() {
+                        reply.current_mode = meta.current_mode
+                    }
+                }
             } else if res.opt_field("models")? is .Some(models) {
                 reply.config_options = std.text.from_utf8_lossy(models.raw()?)
+                if models.kind()? is .Object {
+                    reply.current_model = models.str_or("currentModelId", "")?
+                }
             }
             reply.stop_reason = res.str_or("stopReason", "")?
             if res.opt_field("usage")? is .Some(usage) {
@@ -176,21 +271,18 @@ priv fn parse_reply(root: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.B
     out.push(.Reply { id, reply })
 }
 
-priv fn find_thought_config_id(cfg: std.json.Cursor) -> str fails { std.json.Bad } {
-    let each = cfg
-    if !(each.kind()? is .Array) { return "" }
-    while each.next_elem()? is .Some(opt) {
-        if opt.str_or("category", "")? == "thought_level" {
-            let id = opt.str_or("id", "")?
-            if !id.is_empty() { return id }
-        }
-    }
-    ""
-}
-
 // Notifications.
 
 priv fn parse_note(method: str, params: std.json.Cursor, mut out: Vec<Msg>) fails { std.json.Bad } {
+    if method == "github.com/copilot/sessionEvent" {
+        let session = params.str_or("sessionId", "")?
+        let event_type = params.str_or("type", "")?
+        let agent_id = params.str_or("agentId", "")?
+        if !event_type.is_empty() {
+            out.push(.Ext { session, method: method.clone(), event_type, agent_id })
+        }
+        return
+    }
     if method != "session/update" { return }
     let session = params.str_or("sessionId", "")?
     let .Some(u) = params.opt_field("update")? else { return }
@@ -238,11 +330,17 @@ priv fn parse_note(method: str, params: std.json.Cursor, mut out: Vec<Msg>) fail
         })
     } else if kind == "config_option_update" {
         if u.opt_field("configOptions")? is .Some(cfg) {
+            let meta = extract_config_meta(cfg)?
             out.push(.Update {
                 session,
                 update: .ConfigOptions {
                     raw_json: std.text.from_utf8_lossy(cfg.raw()?),
-                    thought_config_id: find_thought_config_id(cfg)?,
+                    thought_config_id: meta.thought_id,
+                    mode_config_id: meta.mode_id,
+                    available_modes: meta.available_modes,
+                    current_mode: meta.current_mode,
+                    current_model: meta.current_model,
+                    current_effort: meta.current_effort,
                 },
             })
         }
@@ -387,7 +485,7 @@ priv fn parse_tool_output(u: std.json.Cursor, content_out: str) -> (str, bool, i
                 exit_code = c
             }
             if output.is_empty() {
-                for key in ["combinedOutput", "combined_output", "output", "text"] {
+                for key in ["combinedOutput", "combined_output", "output", "content", "text"] {
                     if ro.opt_str(key)? is .Some(s) {
                         if !s.is_empty() {
                             output = s
@@ -427,7 +525,7 @@ priv fn format_plan_entries(u: std.json.Cursor) -> str fails { std.json.Bad } {
 
 // Requests from the agent.
 
-priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fails { std.json.Bad } {
+priv fn parse_request(profile: Profile, root: std.json.Cursor, method: str, mut out: Vec<Msg>) fails { std.json.Bad } {
     let rpc = raw_json(root, "id")?
     let .Some(params) = root.opt_field("params")? else {
         out.push(.Refuse { rpc, method: method.clone() })
@@ -451,7 +549,7 @@ priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fai
         }
         let tc = params.field("toolCall")?
         let tool_call_id = tc.str_or("toolCallId", "")?
-        if antigravity_is_question(tool_call_id) {
+        if agent_is_question(profile, tool_call_id) {
             let question = tc.str_or("title", "Choose an option.")?
             let q_input = format_question_input(question, options)
             out.push(.Ask { session, rpc, ask: .Question { tool_call_id, question, input: q_input, options } })
@@ -462,9 +560,26 @@ priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fai
         let raw_input = raw_json(tc, "rawInput")?
         let (has_old_text, diff_old, diff_new, diff_path, _) = parse_tool_content(tc)?
         let input = build_tool_input(kind, title, raw_input, diff_path, diff_old, diff_new)
-        let name = antigravity_tool_name(kind, title, has_old_text)
+        let name = agent_tool_name(profile, kind, title, has_old_text)
         let (changed_paths, paths_complete) = collect_changed_paths(tc, raw_input)?
         out.push(.Ask { session, rpc, ask: .Permission { tool_call_id, kind, name, input, changed_paths, paths_complete, options } })
+        return
+    }
+    if method == "elicitation/create" {
+        let session = params.str_or("sessionId", "")?
+        let mode = params.str_or("mode", "")?
+        if mode != "form" {
+            out.push(.ReplyRaw { rpc, result: r#"{"action":"decline"}"# })
+            return
+        }
+        let message = params.str_or("message", "Answer required.")?
+        let (fields, unsupported) = parse_form_schema(params, message)?
+        if unsupported || fields.is_empty() {
+            out.push(.ReplyRaw { rpc, result: r#"{"action":"decline"}"# })
+            return
+        }
+        let f_input = format_form_input(fields)
+        out.push(.Ask { session, rpc, ask: .Form { tool_call_id: "elicit_$rpc", message, input: f_input, fields } })
         return
     }
     if method == "fs/read_text_file" {
@@ -481,6 +596,87 @@ priv fn parse_request(root: std.json.Cursor, method: str, mut out: Vec<Msg>) fai
     }
     // `fs/write_text_file`, `terminal/*`, and unknown requests are refused with -32601.
     out.push(.Refuse { rpc, method: method.clone() })
+}
+
+priv fn parse_form_schema(params: std.json.Cursor, fallback_msg: str) -> (Vec<FormField>, bool) fails { std.json.Bad } {
+    let fields: Vec<FormField> = []
+    let .Some(schema) = params.opt_field("requestedSchema")? else { return (fields, true) }
+    if !(schema.kind()? is .Object) { return (fields, true) }
+    let required: Vec<str> = []
+    if schema.opt_field("required")? is .Some(req) {
+        if req.kind()? is .Array {
+            let each = req
+            while each.next_elem()? is .Some(item) {
+                if item.kind()? is .Str { required.push(item.as_str()?) }
+            }
+        }
+    }
+    let .Some(props) = schema.opt_field("properties")? else { return (fields, true) }
+    if !(props.kind()? is .Object) { return (fields, true) }
+    let each = props
+    while each.next_field()? is .Some(member) {
+        let key = member.key_str()?
+        let prop = member.value
+        if !(prop.kind()? is .Object) { return (fields, true) }
+        let typ = prop.str_or("type", "string")?
+        if typ == "_upload" { return (fields, true) }
+        if typ == "array" {
+            if prop.opt_field("items")? is .Some(items) {
+                if items.kind()? is .Object && items.str_or("type", "")? == "_upload" {
+                    return (fields, true)
+                }
+            }
+        }
+        let options: Vec<str> = []
+        if prop.opt_field("enum")? is .Some(ev) {
+            if ev.kind()? is .Array {
+                let it = ev
+                while it.next_elem()? is .Some(opt) {
+                    if opt.kind()? is .Str { options.push(opt.as_str()?) }
+                }
+            }
+        } else if typ == "boolean" {
+            options.push("true")
+            options.push("false")
+        }
+        let q = prop.str_or("title", "")?
+        if q.is_empty() { q = prop.str_or("description", "")? }
+        if q.is_empty() { q = if !key.is_empty() { key.clone() } else { fallback_msg.clone() } }
+        fields.push(FormField {
+            key: key.clone(),
+            question: q,
+            kind: typ,
+            options,
+            required: required.contains(key),
+        })
+    }
+    (fields, false)
+}
+
+priv fn format_form_input(fields: Vec<FormField>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"questions":["#)
+    for i in 0..fields.len() {
+        if i > 0 { out.push_str(",") }
+        let f = fields[i].clone()
+        out.push_str(r#"{"question":"#)
+        std.json.push_str(mut out, f.question)
+        out.push_str(r#","header":"#)
+        std.json.push_str(mut out, f.key)
+        out.push_str(r#","options":["#)
+        for j in 0..f.options.len() {
+            if j > 0 { out.push_str(",") }
+            let opt = f.options[j].clone()
+            out.push_str(r#"{"label":"#)
+            std.json.push_str(mut out, opt)
+            out.push_str(r#","description":"#)
+            std.json.push_str(mut out, opt)
+            out.push_str("}")
+        }
+        out.push_str(r#"],"multiSelect":false}"#)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn collect_changed_paths(tc: std.json.Cursor, raw_input: str) -> (Vec<str>, bool) fails { std.json.Bad } {
@@ -537,7 +733,7 @@ priv fn format_question_input(question: str, options: Vec<PermOption>) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Resolves an answer to an ACP permission or question request into the `result` JSON object.
+/// Resolves an answer to an ACP permission, question, or form elicitation request into the `result` JSON object.
 priv fn permission_result(ask: Ask, allow: bool, for_session: bool, message: str) -> str {
     match ask {
         .Permission { options, .. } => {
@@ -565,7 +761,52 @@ priv fn permission_result(ask: Ask, allow: bool, for_session: bool, message: str
                 .None => r#"{"outcome":{"outcome":"cancelled"}}"#,
             }
         },
+        .Form { fields, .. } => {
+            if !allow { return r#"{"action":"cancel"}"# }
+            form_result(fields, message)
+        },
     }
+}
+
+priv fn form_result(fields: Vec<FormField>, message: str) -> str {
+    let trimmed = message.trim()
+    if trimmed.is_empty() { return r#"{"action":"cancel"}"# }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"action":"accept","content":{"#)
+    let wrote: u64 = 0
+    for f in fields {
+        let raw_val = first_answer_value(trimmed, f.question, f.key)
+        if raw_val.is_empty() {
+            if f.required { return r#"{"action":"cancel"}"# }
+            continue
+        }
+        if wrote > 0 { out.push_str(",") }
+        wrote += 1
+        std.json.push_str(mut out, f.key)
+        out.push_str(":")
+        if f.kind == "boolean" {
+            let low = ascii_lower(raw_val)
+            if low == "true" || low == "yes" || low == "1" {
+                out.push_str("true")
+            } else if low == "false" || low == "no" || low == "0" {
+                out.push_str("false")
+            } else {
+                return r#"{"action":"cancel"}"#
+            }
+        } else if f.kind == "integer" {
+            let parsed = (try std.num.parse_i64(raw_val)).ok()
+            let .Some(n) = parsed else { return r#"{"action":"cancel"}"# }
+            out.push_str("$n")
+        } else {
+            if !f.options.is_empty() && !f.options.contains(raw_val) {
+                return r#"{"action":"cancel"}"#
+            }
+            std.json.push_str(mut out, raw_val)
+        }
+    }
+    if wrote == 0 { return r#"{"action":"cancel"}"# }
+    out.push_str("}}")
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn pick_option_id(options: Vec<PermOption>, kinds: [str]) -> Option<str> {
@@ -606,6 +847,8 @@ priv fn first_answer_value(message: str, question: str, tool_call_id: str) -> st
             if key.is_empty() { continue }
             if root.opt_field(key)? is .Some(v) {
                 if v.kind()? is .Str { return v.as_str()? }
+                if v.kind()? is .Bool { return if v.as_bool()? { "true" } else { "false" } }
+                if v.kind()? is .Number { return std.text.from_utf8_lossy(v.raw()?) }
                 if v.kind()? is .Array {
                     let each = v
                     if each.next_elem()? is .Some(first) {

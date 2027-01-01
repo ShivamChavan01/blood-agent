@@ -96,3 +96,28 @@ What this doesn't show:
   some of its memory and time goes to those. Measure again as the Blood core gets them.
 - Stock sends a reply by paragraph, the Blood core as it is written, so "first text" isn't compared.
 - These are short chats in an empty database. Long histories and a real plan aren't measured.
+
+## Whole app against whole app (January 1, 2027)
+
+T3 Code's server with its web screen in Chrome against the Blood core with our own window. Both have the same 26 chats, made
+by the same script. Three runs each, in turn, medians. The scripts and every result are in `window/tools/versus/`.
+
+| | T3 Code | Blood |
+| --- | --- | --- |
+| Memory, server and screen, 120-turn chat open | 974 MB | 182 MB |
+| The same after scrolling and one reply | 1,209 MB | 188 MB |
+| Open the window on the 120-turn chat | 1,721 ms | 221 ms |
+| Switch between two long chats | 257 ms | 36 ms |
+| Key press until the letter shows | 14 ms | 15 ms |
+| Scrolling, pictures per second | 59 | 63 |
+| Screen's processor time, scrolling 4 s | 6.9 s | 10.0 s |
+| Screen's processor time, one streamed reply | 1.8 s | 6.7 s |
+| Start the server, no chats | 2,170 ms | 420 ms |
+| Server processor time, 26 messages in 11 chats | 10.0 s | 0.3 s |
+| New chat, sent until turn over | 1,330 ms | 736 ms |
+| Next message | 502 ms | 401 ms |
+| 10 new chats at once | 3,811 ms | 2,678 ms |
+| 10 next messages at once | 1,142 ms | 507 ms |
+
+The machine has no graphics card, so both screens are drawn by the processor. Our window spends more of it there.
+T3's desktop app wasn't measured, and T3 Code has more features.

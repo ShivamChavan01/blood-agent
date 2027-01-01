@@ -2,7 +2,7 @@ namespace coreapp
 
 test "the templates become valid JSON with this machine's facts" {
     provide { std.sys.Host } {
-        let p: Place = Place { data_dir: "/d", home: "/home/a \"b\"", cwd: "/w/demo", host: "box", environment_id: "id-1", claude_version: "2.1.336", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        let p: Place = Place { data_dir: "/d", home: "/home/a \"b\"", cwd: "/w/demo", host: "box", environment_id: "id-1", claude_version: "2.1.336", codex_version: "0.174.0", others: [("antigravity", "1.6.3")] }
         let f: Fixed = Fixed.load("app/data", p)?
         for tag in ["subscribeServerLifecycle", "server.refreshProviders", "provider.install.subscribe"] {
             let text: str = match f.answer(tag, "{\"instanceId\":\"claudeAgent\"}", "2026-12-28T13:00:00.000Z") {
@@ -41,8 +41,8 @@ test "failures carry the fields the screen reads" {
 
 test "provider effort and local names come from the selected turn" {
     let options = r#"[{"id":"fast","value":true},{"id":"reasoningEffort","value":"high"}]"#
-    assert(effort(options, "reasoningEffort")? == "high")
-    assert(effort(options, "effort")? == "")
+    assert(option_value(options, "reasoningEffort") == "high")
+    assert(option_value(options, "effort") == "")
     assert(local_title("  Fix the checkout\nMore details") == "Fix the checkout")
     assert(local_title("").is_empty())
     assert(local_title("What is this ![a.png](t3-context://v1/image/i1)") == "What is this")
@@ -52,7 +52,7 @@ test "provider effort and local names come from the selected turn" {
 
 test "both provider lists reflect which CLIs are installed" {
     provide { std.sys.Host } {
-        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", others: [("antigravity", "1.6.3")] }
         for count in 0..3 {
             if count == 0 { p.codex_version = "unknown" }
             if count == 1 { p.codex_version = "0.174.0" }
@@ -73,14 +73,14 @@ test "both provider lists reflect which CLIs are installed" {
 
 test "Antigravity joins the list of agents, with its own models once it told them" {
     provide { std.sys.SystemFs } {
-        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", antigravity_version: "1.6.3" }
+        let p = Place { data_dir: "/d", home: "/h", cwd: "/p", host: "box", environment_id: "id", claude_version: "unknown", codex_version: "0.174.0", others: [("antigravity", "1.6.3")] }
         let f = Fixed.load("app/data", p)?
-        f.set_antigravity("", "Not signed in")
+        f.set_models("antigravity", "", "Not signed in")
         assert(f.available("now").contains("\"message\":\"Not signed in\""))
-        assert(f.ask_antigravity())
-        assert(!f.ask_antigravity())
-        f.set_antigravity(r#"[{"id":"model","type":"select","currentValue":"g-2","options":[{"value":"g-1","name":"G 1"},{"value":"g-2","name":"G 2"}]}]"#, "")
-        assert(!f.ask_antigravity())
+        assert(f.to_ask() == ["antigravity"])
+        assert(f.to_ask().is_empty())
+        f.set_models("antigravity", r#"[{"id":"model","type":"select","currentValue":"g-2","options":[{"value":"g-1","name":"G 1"},{"value":"g-2","name":"G 2"}]}]"#, "")
+        assert(f.to_ask().is_empty())
         let list = std.json.Cursor.new(f.available("now"))
         let count: u64 = 0
         while list.next_elem()? is .Some(_) { count += 1 }

@@ -1,0 +1,208 @@
+/// Bounded subprocess runs. Output is capped and the child is stopped on timeout.
+namespace hosts
+
+const IO_POLL_SLICE_NS: u64 = 50_000_000u64
+const IO_EXIT_GRACE_NS: u64 = 2_000_000_000u64
+
+pub struct CmdOutput {
+    pub status: std.sys.Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+pub fn run_cmd(
+    cmd: std.sys.Command,
+    stdin_bytes: [u8],
+    max_out: u64,
+    max_err: u64,
+    timeout_ns: u64,
+) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        e => fail bad_input("spawn process: ${std.text.show(e.kind)}"),
+    }
+
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_eof: bool = false
+    let err_eof: bool = false
+    let stdin_off: u64 = 0u64
+    let stdin_closed: bool = stdin_bytes.len == 0u64
+    if stdin_closed {
+        child.close_stdin()
+    }
+
+    let deadline_ns: u64 = if timeout_ns > 0u64 {
+        std.sys.Clock.now().saturating_add(timeout_ns)
+    } else {
+        0u64
+    }
+    let timed_out: bool = false
+    let exit_status: Option<std.sys.Exit> = .None
+
+    loop {
+        if !stdin_closed {
+            let written: u64 = try {
+                child.write_some(stdin_bytes[stdin_off..stdin_bytes.len])?
+            } catch {
+                e => {
+                    if e.kind is std.sys.IoKind.BrokenPipe {
+                        stdin_closed = true
+                        child.close_stdin()
+                        0u64
+                    } else {
+                        0u64
+                    }
+                },
+            }
+            if !stdin_closed {
+                stdin_off += written
+                if stdin_off >= stdin_bytes.len {
+                    stdin_closed = true
+                    child.close_stdin()
+                }
+            }
+        }
+
+        if !out_eof {
+            scratch.clear()
+            let n_opt: Option<u64> = try {
+                Option.Some(child.read_stdout_within(mut scratch, if stdin_closed && err_eof { IO_POLL_SLICE_NS } else { 0u64 })?)
+            } catch {
+                e => {
+                    if e.kind is std.sys.IoKind.TimedOut {
+                        Option.None
+                    } else {
+                        out_eof = true
+                        Option.None
+                    }
+                },
+            }
+            match n_opt {
+                .Some(0u64) => out_eof = true,
+                .Some(_) => append_capped(mut out_buf, max_out, scratch.view_of()),
+                .None => (),
+            }
+        }
+
+        if !err_eof {
+            scratch.clear()
+            let n_opt: Option<u64> = try {
+                Option.Some(child.read_stderr_within(mut scratch, if stdin_closed && out_eof { IO_POLL_SLICE_NS } else { 0u64 })?)
+            } catch {
+                e => {
+                    if e.kind is std.sys.IoKind.TimedOut {
+                        Option.None
+                    } else {
+                        err_eof = true
+                        Option.None
+                    }
+                },
+            }
+            match n_opt {
+                .Some(0u64) => err_eof = true,
+                .Some(_) => append_capped(mut err_buf, max_err, scratch.view_of()),
+                .None => (),
+            }
+        }
+
+        if exit_status.is_none() {
+            exit_status = try {
+                child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+
+        if out_eof && err_eof && stdin_closed {
+            break
+        }
+
+        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            timed_out = true
+            break
+        }
+
+        if !out_eof && !err_eof {
+            let _ = try {
+                child.wait_within(5_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+    }
+
+    let final_status: std.sys.Exit = if timed_out {
+        std.sys.IoChild.abort(move child)
+        std.sys.Exit.Unknown
+    } else {
+        let waited: Option<std.sys.Exit> = match exit_status {
+            .Some(st) => .Some(st),
+            .None => try {
+                child.wait_within(IO_EXIT_GRACE_NS)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            },
+        }
+        std.sys.IoChild.abort(move child)
+        waited ?? std.sys.Exit.Unknown
+    }
+
+    CmdOutput {
+        status: final_status,
+        stdout: std.bytes.Bytes.into_vec(move out_buf),
+        stderr: std.bytes.Bytes.into_vec(move err_buf),
+        timed_out,
+    }
+}
+
+priv fn append_capped(mut dst: std.bytes.Bytes, max_bytes: u64, chunk: [u8]) {
+    if chunk.len == 0u64 { return }
+    if dst.len() >= max_bytes { return }
+    let room: u64 = max_bytes - dst.len()
+    if chunk.len <= room {
+        dst.push_bytes(chunk)
+    } else {
+        dst.push_bytes(chunk[0u64..room])
+    }
+}
+
+pub fn run_program(
+    program: str,
+    extra: [str],
+    args: [str],
+    cwd: str,
+    stdin_bytes: [u8],
+    max_out: u64,
+    max_err: u64,
+    timeout_ns: u64,
+) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0u64..extra.len {
+        std.sys.arg(mut cmd, extra[i])
+    }
+    for i in 0u64..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    run_cmd(cmd, stdin_bytes, max_out, max_err, timeout_ns)?
+}
+
+pub fn stdout_text(out: CmdOutput) -> str {
+    std.sys.decode_utf8_lossy(out.stdout).trim()
+}
+
+pub fn stderr_text(out: CmdOutput) -> str {
+    std.sys.decode_utf8_lossy(out.stderr).trim()
+}
+
+pub fn exited_ok(out: CmdOutput) -> bool {
+    out.status is .Code(0)
+}

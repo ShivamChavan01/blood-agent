@@ -185,6 +185,9 @@ priv fn agent_name(driver: str) -> str {
         "claudeAgent" => "Claude",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
+        "cursor" => "Grok Build",
+        "opencode" => "OpenCode",
+        "githubCopilot" => "GitHub Copilot",
         _ => "Assistant",
     }
 }

@@ -276,6 +276,7 @@ fn forget(mut chat: Chat, row: Row, now: i64) {
     let _ = chat.drivers.remove(id)
     let _ = chat.dirty_titles.remove(id)
     chat.deleted_roots.insert(id.clone(), row.thread.lineage.root_thread_id.clone())
+    if tree_user(row) is .Some(user) { chat.left_trees.push(user) }
     chat.forgotten.push(move id)
 }
 

@@ -1,0 +1,852 @@
+/// Scheduled tasks engine for the core owner thread: never blocks, never polls.
+/// Handles RPC requests, stream subscriptions, due-time deadlines, missed-run rules,
+/// DST-aware schedules, crash-safe launch tracking, and run outcome history.
+namespace tasks
+
+struct ActiveRun {
+    task_id: str,
+    started_ms: i64,
+    trigger: str,
+    schedule_snapshot: Schedule,
+    message_id: str,
+    original_project_id: str,
+    original_created_at: str,
+    prior_last_run_at: Option<str>,
+    prior_last_run_ms: Option<i64>,
+    prior_last_run_status: str,
+    prior_last_run_error: Option<str>,
+}
+
+pub linear struct Tasks {
+    priv db: bsqlite.Database,
+    priv zone: Zone,
+    priv rows: Vec<TaskRecord>,
+    priv subscribers: Vec<(u64, u64)>,
+    priv dirty: bool,
+    priv seq: u64,
+    priv pending_launches: Vec<Launch>,
+    priv active_runs: Map<str, ActiveRun>,
+    priv slot_corrections: SlotCorrections,
+}
+
+/// Whether `tag` is handled by this package.
+pub fn handles(tag: str) -> bool {
+    tag == "scheduledTasks.subscribe"
+        || tag == "scheduledTasks.upsert"
+        || tag == "scheduledTasks.setEnabled"
+        || tag == "scheduledTasks.delete"
+        || tag == "scheduledTasks.runNow"
+        || tag == "scheduledTasks.rotateWebhookToken"
+        || tag == "scheduledTasks.listWebhookDeliveries"
+        || tag == "scheduledTasks.getWebhookDelivery"
+}
+
+/// Open or create the scheduled tasks store at `db_path` using the host's local time zone.
+pub fn Tasks.open(db_path: str, now_ms: i64) -> Tasks needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let zone = Zone.local()
+    Tasks.open_in_zone(db_path, zone, now_ms)?
+}
+
+/// Open or create the scheduled tasks store at `db_path` with an explicit time zone.
+pub fn Tasks.open_in_zone(db_path: str, zone: Zone, now_ms: i64) -> Tasks needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    let t = Tasks {
+        db: move db,
+        zone: zone.clone(),
+        rows: [],
+        subscribers: [],
+        dirty: false,
+        seq: 0,
+        pending_launches: [],
+        active_runs: Map.new(),
+        slot_corrections: SlotCorrections.new(),
+    }
+    errdefer Tasks.close(move t)
+    create_schema(mut t.db)?
+    t.rows = load_all_tasks(mut t.db)?
+    recover_on_open(mut t, now_ms)?
+    let _ = t.slot_corrections.observe(now_ms)
+    correct_slots(mut t, now_ms)?
+    t.dirty = false
+    t
+}
+
+/// Close the SQLite database cleanly.
+pub fn Tasks.close(move t: Tasks) needs { std.sys.Fs } {
+    let Tasks { db, .. } = move t
+    bsqlite.Database.close(move db)
+}
+
+/// Active IANA time zone name reported in `ScheduledTaskListResult`.
+pub fn Tasks.time_zone(t: Tasks) -> str {
+    t.zone.name.clone()
+}
+
+/// Switch the active time zone, rezoning fixed-time slots and notifying subscribers.
+pub fn Tasks.set_zone(mut t: Tasks, zone: Zone, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed_name = t.zone.name != zone.name
+    t.zone = zone.clone()
+    correct_slots(mut t, now_ms)?
+    if changed_name { t.dirty = true }
+}
+
+/// Unsubscribe one stream `(conn, id)`.
+pub fn Tasks.leave(mut t: Tasks, conn: u64, id: u64) {
+    t.subscribers.retain { s => s.0 != conn || s.1 != id }
+}
+
+/// Unsubscribe all streams belonging to connection `conn`.
+pub fn Tasks.leave_all(mut t: Tasks, conn: u64) {
+    t.subscribers.retain { s => s.0 != conn }
+}
+
+/// Epoch milliseconds (UTC) when the next task is due, or `0` for never.
+/// Returns `1` if a manual `runNow` launch is waiting to be drained by `due()`.
+pub fn Tasks.deadline(t: Tasks) -> u64 {
+    if t.pending_launches.len() > 0 { return 1u64 }
+    let earliest: Option<i64> = .None
+    for row in t.rows {
+        if !row.enabled || row.last_run_status == "running" { continue }
+        if row.next_run_ms is .Some(ms) {
+            earliest = match earliest {
+                .None => .Some(ms),
+                .Some(cur) => .Some(if ms < cur { ms } else { cur }),
+            }
+        }
+    }
+    match earliest {
+        .None => 0u64,
+        .Some(ms) => if ms <= 0 { 1u64 } else { ms.to_u64() },
+    }
+}
+
+/// Handle a `scheduledTasks.*` request on the owner thread.
+pub fn Tasks.request(mut t: Tasks, conn: u64, id: u64, tag: str, payload: str, now_ms: i64) -> Answer needs { std.sys.Fs, std.sys.Random } {
+    if tag == "scheduledTasks.subscribe" {
+        t.subscribers.retain { s => s.0 != conn || s.1 != id }
+        t.subscribers.push((conn, id))
+        let list_json = encode_list_result(t.rows.view_of(), t.zone.name)
+        return .Open("[${list_json}]")
+    }
+    if tag == "scheduledTasks.rotateWebhookToken"
+        || tag == "scheduledTasks.listWebhookDeliveries"
+        || tag == "scheduledTasks.getWebhookDelivery" {
+        return .Failed(error_json("Webhooks are not supported on this server.", opt_id_from_payload(payload)))
+    }
+    if tag == "scheduledTasks.upsert" {
+        let res: Result<str, str> = try { Result.Ok(handle_upsert(mut t, payload, now_ms)?) } catch {
+            TasksError { message, task_id } => Result.Err(error_json(message, task_id)),
+            _ => Result.Err(error_json("Could not save schedule task.", opt_id_from_payload(payload))),
+        }
+        return match res {
+            .Ok(json) => .Value(json),
+            .Err(err) => .Failed(err),
+        }
+    }
+    if tag == "scheduledTasks.setEnabled" {
+        let res: Result<str, str> = try { Result.Ok(handle_set_enabled(mut t, payload, now_ms)?) } catch {
+            TasksError { message, task_id } => Result.Err(error_json(message, task_id)),
+            _ => Result.Err(error_json("Could not update schedule task.", opt_id_from_payload(payload))),
+        }
+        return match res {
+            .Ok(json) => .Value(json),
+            .Err(err) => .Failed(err),
+        }
+    }
+    if tag == "scheduledTasks.delete" {
+        let res: Result<str, str> = try { Result.Ok(handle_delete(mut t, payload)?) } catch {
+            TasksError { message, task_id } => Result.Err(error_json(message, task_id)),
+            _ => Result.Err(error_json("Could not delete schedule task.", opt_id_from_payload(payload))),
+        }
+        return match res {
+            .Ok(json) => .Value(json),
+            .Err(err) => .Failed(err),
+        }
+    }
+    if tag == "scheduledTasks.runNow" {
+        let res: Result<str, str> = try { Result.Ok(handle_run_now(mut t, payload, now_ms)?) } catch {
+            TasksError { message, task_id } => Result.Err(error_json(message, task_id)),
+            _ => Result.Err(error_json("Could not run schedule task.", opt_id_from_payload(payload))),
+        }
+        return match res {
+            .Ok(json) => .Value(json),
+            .Err(err) => .Failed(err),
+        }
+    }
+    .Failed(error_json("Unsupported scheduledTasks operation: ${tag}.", .None))
+}
+
+/// Return all launches due at `now_ms` (including any queued `runNow` launches).
+/// Persists `'running'` state in SQLite before returning so a crash cannot double-fire a slot.
+pub fn Tasks.due(mut t: Tasks, now_ms: i64) -> Vec<Launch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clock = t.slot_corrections.observe(now_ms)
+    if clock.returned || clock.behind {
+        correct_slots(mut t, now_ms)?
+    }
+
+    let out: Vec<Launch> = std.mem.replace(mut t.pending_launches, [])
+
+    // Collect indices of due enabled non-running tasks ordered by (due_ms ASC, task_id ASC).
+    let due_order: Vec<(i64, str)> = []
+    for row in t.rows {
+        if !row.enabled || row.last_run_status == "running" { continue }
+        if row.next_run_ms is .Some(ms) {
+            if ms <= now_ms {
+                due_order.push((ms, row.id.clone()))
+            }
+        }
+    }
+    due_order.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c == .Equal { a.1.cmp(b.1) } else { c }
+    }
+
+    for entry in due_order {
+        let due_ms = entry.0
+        let task_id = entry.1
+        let .Some(idx) = find_index(t.rows.view_of(), task_id) else { continue }
+        let task = t.rows[idx].clone()
+        if !task.enabled || task.last_run_status == "running" { continue }
+
+        // Apply T3's 10-minute grace period for missed fixed-time slots.
+        let effective_slot: Option<i64> = if is_missed_fixed_time(task.schedule, due_ms, now_ms) {
+            current_fixed_time_slot(task.schedule, t.zone, now_ms)
+        } else {
+            .Some(due_ms)
+        }
+
+        let .Some(slot_ms) = effective_slot else {
+            // Missed fixed-time slot with no later slot currently in grace period.
+            let next_ms = next_run_ms(task.schedule, t.zone, now_ms, task.next_run_ms)
+            task.next_run_ms = next_ms
+            task.next_run_at = opt_iso(next_ms)
+            task.updated_at = iso(now_ms)
+            task.last_run_status = "failed"
+            task.last_run_error = .Some(MISSED_RUN_ERROR)
+            save_task_row(mut t.db, task)?
+            t.rows[idx] = move task
+            t.dirty = true
+            continue
+        }
+
+        // Never fire the same slot twice (even if the system clock stepped backward).
+        if task.last_fired_slot_ms is .Some(prev_slot) && prev_slot == slot_ms {
+            let after = if now_ms > slot_ms { now_ms } else { slot_ms }
+            let next_ms = next_run_ms(task.schedule, t.zone, after, task.next_run_ms)
+            task.next_run_ms = next_ms
+            task.next_run_at = opt_iso(next_ms)
+            task.updated_at = iso(now_ms)
+            save_task_row(mut t.db, task)?
+            t.rows[idx] = move task
+            t.dirty = true
+            continue
+        }
+
+        let launch = begin_run(mut t, idx, now_ms, "scheduled", .Some(slot_ms))?
+        out.push(move launch)
+    }
+    out
+}
+
+/// Record the outcome of dispatching `run` to `chat.Chat.command`.
+/// `thread` is the thread id (empty on failure), `error` is empty on success.
+pub fn Tasks.started(mut t: Tasks, run: str, thread: str, error: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    Tasks.started_with(mut t, run, thread, false, error, now_ms)?
+}
+
+/// Like `Tasks.started`, also recording whether the message queued behind an active turn.
+pub fn Tasks.started_with(mut t: Tasks, run: str, thread: str, queued: bool, error: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(active) = t.active_runs.remove(run) else { return }
+    let .Some(idx) = find_index(t.rows.view_of(), active.task_id) else { return }
+    let task = t.rows[idx].clone()
+    if task.last_run_status != "running" || task.active_run_id != .Some(run.clone()) {
+        return
+    }
+
+    let ok = error.len() == 0
+    if ok && thread.len() != 0 && task.thread_mode != "new_thread" && task.thread_id.is_none()
+        && task.project_id == active.original_project_id && task.created_at == active.original_created_at {
+        task.thread_id = .Some(thread.clone())
+    }
+
+    let keep_interval_slot = active.trigger == "scheduled" || !is_same_schedule(active.schedule_snapshot, task.schedule)
+    let next_ms = next_run_after_run(
+        task.enabled,
+        task.schedule,
+        t.zone,
+        .Some(active.started_ms),
+        now_ms,
+        if keep_interval_slot { task.next_run_ms } else { .None },
+    )
+
+    task.updated_at = iso(now_ms)
+    task.next_run_ms = next_ms
+    task.next_run_at = opt_iso(next_ms)
+    task.last_run_status = if ok { "succeeded" } else { "failed" }
+    task.last_run_error = if ok { .None } else { .Some(error.clone()) }
+    task.last_run_queued = ok && queued
+    task.pending_outcome_thread_id = if ok && thread.len() != 0 { .Some(thread.clone()) } else { .None }
+    task.pending_outcome_message_id = if ok && thread.len() != 0 { .Some(active.message_id.clone()) } else { .None }
+    task.run_count += 1
+    task.active_run_id = .None
+    task.active_trigger = .None
+    task.active_slot_ms = .None
+
+    save_task_row(mut t.db, task)?
+    t.rows[idx] = move task
+    t.dirty = true
+}
+
+/// Called when a timed run's gate script did not pass.
+/// Empty `error` means skipped (non-zero exit); non-empty `error` records a gate failure.
+pub fn Tasks.gate_skipped(mut t: Tasks, run: str, error: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(active) = t.active_runs.remove(run) else { return }
+    let .Some(idx) = find_index(t.rows.view_of(), active.task_id) else { return }
+    let task = t.rows[idx].clone()
+    if task.last_run_status != "running" || task.active_run_id != .Some(run.clone()) {
+        return
+    }
+
+    let from_ms = if active.started_ms > now_ms { active.started_ms } else { now_ms }
+    let next_ms: Option<i64> = if task.enabled {
+        next_run_ms(task.schedule, t.zone, from_ms, task.next_run_ms)
+    } else {
+        .None
+    }
+
+    task.updated_at = iso(now_ms)
+    task.next_run_ms = next_ms
+    task.next_run_at = opt_iso(next_ms)
+    task.last_run_at = active.prior_last_run_at
+    task.last_run_ms = active.prior_last_run_ms
+    if error.len() == 0 {
+        task.last_run_status = active.prior_last_run_status
+        task.last_run_error = active.prior_last_run_error
+    } else {
+        task.last_run_status = "failed"
+        task.last_run_error = .Some(error.clone())
+    }
+    task.last_run_queued = false
+    task.active_run_id = .None
+    task.active_trigger = .None
+    task.active_slot_ms = .None
+
+    save_task_row(mut t.db, task)?
+    t.rows[idx] = move task
+    t.dirty = true
+}
+
+/// Update run history when a turn finishes on `thread`.
+pub fn Tasks.ended(mut t: Tasks, thread: str, outcome: shape.Outcome, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    Tasks.ended_with(mut t, thread, outcome, "", now_ms)?
+}
+
+/// Like `Tasks.ended`, with an optional provider error message for failed turns.
+pub fn Tasks.ended_with(mut t: Tasks, thread: str, outcome: shape.Outcome, error: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let to_remove: Vec<str> = []
+    for i in 0..t.rows.len() {
+        if t.rows[i].pending_outcome_thread_id != .Some(thread.clone()) { continue }
+        let task = t.rows[i].clone()
+        task.pending_outcome_thread_id = .None
+        task.pending_outcome_message_id = .None
+        task.last_run_queued = false
+
+        match outcome {
+            .Completed => {
+                // Remove spent one-time tasks once their scheduled turn succeeds.
+                let is_spent_once = match task.schedule {
+                    .Once { run_at_ms, .. } => {
+                        task.last_run_status == "succeeded"
+                            && task.next_run_at.is_none()
+                            && (task.last_run_ms ?? (run_at_ms - 1)) >= run_at_ms
+                    },
+                    _ => false,
+                }
+                if is_spent_once {
+                    delete_task_row(mut t.db, task.id)?
+                    to_remove.push(task.id.clone())
+                    t.dirty = true
+                    continue
+                }
+                save_task_row(mut t.db, task)?
+                t.rows[i] = move task
+                t.dirty = true
+            },
+            .Interrupted => {
+                task.last_run_status = "failed"
+                task.last_run_error = .Some(if error.len() != 0 { error.clone() } else { STOPPED_RUN_ERROR })
+                task.updated_at = iso(now_ms)
+                save_task_row(mut t.db, task)?
+                t.rows[i] = move task
+                t.dirty = true
+            },
+            .Failed => {
+                task.last_run_status = "failed"
+                task.last_run_error = .Some(if error.len() != 0 { error.clone() } else { FAILED_RUN_ERROR })
+                task.updated_at = iso(now_ms)
+                save_task_row(mut t.db, task)?
+                t.rows[i] = move task
+                t.dirty = true
+            },
+        }
+    }
+    if to_remove.len() > 0 {
+        t.rows.retain { r => !to_remove.contains(r.id) }
+    }
+}
+
+/// Clean up tasks bound to a deleted thread and cancel any pending outcome watches on it.
+pub fn Tasks.thread_deleted(mut t: Tasks, thread: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let removed: Vec<str> = []
+    for i in 0..t.rows.len() {
+        if t.rows[i].thread_id == .Some(thread.clone()) {
+            delete_task_row(mut t.db, t.rows[i].id)?
+            removed.push(t.rows[i].id.clone())
+            t.dirty = true
+        } else if t.rows[i].pending_outcome_thread_id == .Some(thread.clone()) {
+            let task = t.rows[i].clone()
+            if task.last_run_status == "succeeded" {
+                task.last_run_error = .Some(CANCELLED_RUN_ERROR)
+            }
+            task.last_run_status = "failed"
+            task.last_run_queued = false
+            task.pending_outcome_thread_id = .None
+            task.pending_outcome_message_id = .None
+            task.updated_at = iso(now_ms)
+            save_task_row(mut t.db, task)?
+            t.rows[i] = move task
+            t.dirty = true
+        }
+    }
+    if removed.len() > 0 {
+        t.rows.retain { r => !removed.contains(r.id) }
+    }
+}
+
+/// Drain stream updates `(conn, id, values_json)` to forward to subscribed screens.
+pub fn Tasks.changes(mut t: Tasks) -> Vec<(u64, u64, str)> {
+    if !t.dirty { return [] }
+    t.dirty = false
+    if t.subscribers.len() == 0 { return [] }
+    let values = "[${encode_list_result(t.rows.view_of(), t.zone.name)}]"
+    let out: Vec<(u64, u64, str)> = Vec.with_capacity(t.subscribers.len())
+    for s in t.subscribers {
+        out.push((s.0, s.1, values.clone()))
+    }
+    out
+}
+
+/// Return current `ScheduledTaskListResult` JSON (useful for diagnostics and tests).
+pub fn Tasks.list_json(t: Tasks) -> str {
+    encode_list_result(t.rows.view_of(), t.zone.name)
+}
+
+// --- Internal handlers ---
+
+priv fn handle_upsert(mut t: Tasks, payload: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { TasksError, bsqlite.Error } {
+    let input = parse_upsert_input(payload)?
+    let id = match input.id {
+        .Some(given) => given,
+        .None => match input.command_id {
+            .Some(cmd) => "scheduled-task:${cmd}",
+            .None => "scheduled-task:${random_hex_id()}",
+        },
+    }
+
+    let existing_idx = find_index(t.rows.view_of(), id)
+    if input.require_existing && existing_idx.is_none() {
+        fail task_err("Schedule task not found.", .Some(id))
+    }
+
+    let existing: Option<TaskRecord> = match existing_idx {
+        .Some(idx) => .Some(t.rows[idx].clone()),
+        .None => .None,
+    }
+
+    let thread_mode = match input.thread_mode {
+        .Some(tm) => tm,
+        .None => {
+            let stored = match existing {
+                .Some(ex) => ex.thread_mode.clone(),
+                .None => "new_thread",
+            }
+            if stored == "new_thread" && input.thread_id.is_some() { "continue" } else { stored }
+        },
+    }
+
+    let kept_thread_id: Option<str> = match input.thread_id {
+        .Some(tid) => .Some(tid),
+        .None => if input.unbind_thread {
+            .None
+        } else {
+            match existing {
+                .Some(ex) => ex.thread_id.clone(),
+                .None => .None,
+            }
+        },
+    }
+    let moved_off_thread = match existing {
+        .Some(ex) => ex.project_id != input.project_id && kept_thread_id == ex.thread_id,
+        .None => false,
+    }
+    let thread_id: Option<str> = if thread_mode == "new_thread" || moved_off_thread { .None } else { kept_thread_id }
+
+    let send_mode = match input.send_mode {
+        .Some(sm) => sm,
+        .None => match existing {
+            .Some(ex) => ex.send_mode.clone(),
+            .None => "queue",
+        },
+    }
+
+    let schedule_unchanged = match existing {
+        .Some(ex) => ex.enabled == input.enabled && is_same_schedule(ex.schedule, input.schedule),
+        .None => false,
+    }
+
+    if !schedule_unchanged && input.enabled {
+        if input.schedule is .Once { run_at_ms, .. } {
+            if run_at_ms <= now_ms {
+                fail task_err("The run time has passed. Pick a time in the future.", .Some(id))
+            }
+        }
+    }
+
+    let next_ms: Option<i64> = if schedule_unchanged {
+        match existing {
+            .Some(ex) => ex.next_run_ms,
+            .None => .None,
+        }
+    } else if input.enabled {
+        next_run_ms(input.schedule, t.zone, now_ms, .None)
+    } else {
+        .None
+    }
+
+    let gate_script: Option<str> = if input.has_gate_script {
+        input.gate_script
+    } else {
+        match existing {
+            .Some(ex) => ex.gate_script.clone(),
+            .None => .None,
+        }
+    }
+
+    let now_iso = iso(now_ms)
+    let record = match existing {
+        .Some(ex) => TaskRecord {
+            id: id.clone(),
+            title: input.title,
+            prompt: input.prompt,
+            enabled: input.enabled,
+            schedule: input.schedule,
+            project_id: input.project_id,
+            thread_id,
+            thread_mode,
+            send_mode,
+            workspace_strategy: input.workspace_strategy,
+            model_selection: input.model_selection,
+            runtime_mode: input.runtime_mode,
+            interaction_mode: input.interaction_mode,
+            created_by: ex.created_by,
+            creation_source: input.creation_source ?? "web",
+            created_from: ex.created_from,
+            created_at: ex.created_at,
+            updated_at: now_iso,
+            next_run_at: opt_iso(next_ms),
+            next_run_ms: next_ms,
+            last_run_at: ex.last_run_at,
+            last_run_ms: ex.last_run_ms,
+            last_run_status: ex.last_run_status,
+            last_run_error: ex.last_run_error,
+            last_run_queued: ex.last_run_queued,
+            pending_outcome_thread_id: ex.pending_outcome_thread_id,
+            pending_outcome_message_id: ex.pending_outcome_message_id,
+            run_count: ex.run_count,
+            gate_script,
+            active_run_id: ex.active_run_id,
+            active_trigger: ex.active_trigger,
+            active_slot_ms: ex.active_slot_ms,
+            last_fired_slot_ms: if schedule_unchanged { ex.last_fired_slot_ms } else { .None },
+        },
+        .None => TaskRecord {
+            id: id.clone(),
+            title: input.title,
+            prompt: input.prompt,
+            enabled: input.enabled,
+            schedule: input.schedule,
+            project_id: input.project_id,
+            thread_id,
+            thread_mode,
+            send_mode,
+            workspace_strategy: input.workspace_strategy,
+            model_selection: input.model_selection,
+            runtime_mode: input.runtime_mode,
+            interaction_mode: input.interaction_mode,
+            created_by: input.created_by ?? "user",
+            creation_source: input.creation_source ?? "web",
+            created_from: input.created_from,
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+            next_run_at: opt_iso(next_ms),
+            next_run_ms: next_ms,
+            last_run_at: .None,
+            last_run_ms: .None,
+            last_run_status: "never",
+            last_run_error: .None,
+            last_run_queued: false,
+            pending_outcome_thread_id: .None,
+            pending_outcome_message_id: .None,
+            run_count: 0,
+            gate_script,
+            active_run_id: .None,
+            active_trigger: .None,
+            active_slot_ms: .None,
+            last_fired_slot_ms: .None,
+        },
+    }
+
+    save_task_row(mut t.db, record)?
+    let out_json = "{\"task\":${encode_task(record)}}"
+    match existing_idx {
+        .Some(idx) => t.rows[idx] = move record,
+        .None => {
+            t.rows.push(move record)
+            sort_rows(mut t.rows)
+        },
+    }
+    t.dirty = true
+    out_json
+}
+
+priv fn handle_set_enabled(mut t: Tasks, payload: str, now_ms: i64) -> str needs { std.sys.Fs } fails { TasksError, bsqlite.Error } {
+    let (id, enabled) = parse_set_enabled_input(payload)?
+    let .Some(idx) = find_index(t.rows.view_of(), id) else {
+        fail task_err("Schedule task not found.", .Some(id))
+    }
+    let task = t.rows[idx].clone()
+    if task.enabled == enabled {
+        return "{\"task\":${encode_task(task)}}"
+    }
+    if enabled {
+        if task.schedule is .Once { run_at_ms, .. } {
+            if run_at_ms <= now_ms {
+                fail task_err("The run time has passed. Pick a time in the future.", .Some(id))
+            }
+        }
+    }
+    let next_ms: Option<i64> = if enabled { next_run_ms(task.schedule, t.zone, now_ms, .None) } else { .None }
+    task.enabled = enabled
+    task.next_run_ms = next_ms
+    task.next_run_at = opt_iso(next_ms)
+    task.updated_at = iso(now_ms)
+    if !enabled { task.last_fired_slot_ms = .None }
+
+    save_task_row(mut t.db, task)?
+    let out_json = "{\"task\":${encode_task(task)}}"
+    t.rows[idx] = move task
+    t.dirty = true
+    out_json
+}
+
+priv fn handle_delete(mut t: Tasks, payload: str) -> str needs { std.sys.Fs } fails { TasksError, bsqlite.Error } {
+    let id = parse_id_input(payload)?
+    delete_task_row(mut t.db, id)?
+    t.rows.retain { r => r.id != id }
+    t.pending_launches.retain { l => l.task_id != id }
+    t.dirty = true
+    "{\"id\":${std.json.encode(id)}}"
+}
+
+priv fn handle_run_now(mut t: Tasks, payload: str, now_ms: i64) -> str needs { std.sys.Fs } fails { TasksError, bsqlite.Error } {
+    let id = parse_id_input(payload)?
+    let .Some(idx) = find_index(t.rows.view_of(), id) else {
+        fail task_err("Schedule task not found.", .Some(id))
+    }
+    if t.rows[idx].last_run_status == "running" {
+        fail task_err("Schedule task is already running.", .Some(id))
+    }
+    let launch = begin_run(mut t, idx, now_ms, "manual", .None)?
+    t.pending_launches.push(move launch)
+    "{\"task\":${encode_task(t.rows[idx])}}"
+}
+
+/// Mark a task as running in SQLite first, track it in `active_runs`, and build its `Launch`.
+priv fn begin_run(mut t: Tasks, idx: u64, now_ms: i64, trigger: str, slot_ms: Option<i64>) -> Launch needs { std.sys.Fs } fails { bsqlite.Error } {
+    t.seq += 1
+    let seq = t.seq
+    let task = t.rows[idx].clone()
+    let launch = build_launch(task, now_ms, trigger, seq)
+    let active = ActiveRun {
+        task_id: task.id.clone(),
+        started_ms: now_ms,
+        trigger: trigger.clone(),
+        schedule_snapshot: task.schedule.clone(),
+        message_id: launch.message_id.clone(),
+        original_project_id: task.project_id.clone(),
+        original_created_at: task.created_at.clone(),
+        prior_last_run_at: task.last_run_at.clone(),
+        prior_last_run_ms: task.last_run_ms,
+        prior_last_run_status: task.last_run_status.clone(),
+        prior_last_run_error: task.last_run_error.clone(),
+    }
+
+    let now_iso = iso(now_ms)
+    task.updated_at = now_iso.clone()
+    task.last_run_at = .Some(now_iso)
+    task.last_run_ms = .Some(now_ms)
+    task.last_run_status = "running"
+    task.last_run_error = .None
+    task.last_run_queued = false
+    task.pending_outcome_thread_id = .None
+    task.pending_outcome_message_id = .None
+    task.active_run_id = .Some(launch.run_id.clone())
+    task.active_trigger = .Some(trigger.clone())
+    task.active_slot_ms = slot_ms
+    if slot_ms is .Some(s) {
+        task.last_fired_slot_ms = .Some(s)
+    }
+
+    save_task_row(mut t.db, task)?
+    t.rows[idx] = move task
+    t.active_runs.insert(launch.run_id.clone(), move active)
+    t.dirty = true
+    launch
+}
+
+/// Recover crash-interrupted `'running'` rows and restore missing `next_run_at` values on open.
+priv fn recover_on_open(mut t: Tasks, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..t.rows.len() {
+        let task = t.rows[i].clone()
+        if task.last_run_status == "running" {
+            let started_ms = task.last_run_ms
+            let recovery_ms = match started_ms {
+                .Some(s) => if s > now_ms { s } else { now_ms },
+                .None => now_ms,
+            }
+            let cur_slot: Option<i64> = if task.enabled {
+                current_fixed_time_slot(task.schedule, t.zone, recovery_ms)
+            } else {
+                .None
+            }
+            // A later fixed-time slot still inside its grace period that started strictly after
+            // the interrupted run was never sent (unless an edit already saved an even later slot).
+            let use_cur_slot = match (cur_slot, started_ms) {
+                (.Some(slot), .Some(started)) if started < slot => {
+                    let later = next_run_ms(task.schedule, t.zone, slot, .None)
+                    let superseded = match (later, task.next_run_ms) {
+                        (.Some(l), .Some(saved)) => saved >= l,
+                        _ => false,
+                    }
+                    !superseded
+                },
+                _ => false,
+            }
+            let keep_cadence = task.active_trigger == .Some("scheduled")
+            let next_ms = if use_cur_slot {
+                cur_slot
+            } else {
+                next_run_after_run(
+                    task.enabled,
+                    task.schedule,
+                    t.zone,
+                    started_ms,
+                    now_ms,
+                    if keep_cadence { task.next_run_ms } else { .None },
+                )
+            }
+            task.last_run_status = "failed"
+            task.last_run_error = .Some(RESTART_RUN_ERROR)
+            task.next_run_ms = next_ms
+            task.next_run_at = opt_iso(next_ms)
+            task.updated_at = iso(now_ms)
+            task.run_count += 1
+            task.active_run_id = .None
+            task.active_trigger = .None
+            task.active_slot_ms = .None
+            save_task_row(mut t.db, task)?
+            t.rows[i] = move task
+        } else if task.enabled && task.next_run_at.is_none() {
+            // Restore missing next_run_at on enabled recurring tasks.
+            let next_ms = next_run_after_run(true, task.schedule, t.zone, task.last_run_ms, now_ms, .None)
+            if next_ms is .Some(ms) && ms > now_ms {
+                task.next_run_ms = .Some(ms)
+                task.next_run_at = .Some(iso(ms))
+                save_task_row(mut t.db, task)?
+                t.rows[i] = move task
+            }
+        }
+    }
+}
+
+/// Adjust saved slots after a clock step-back or time-zone change.
+priv fn correct_slots(mut t: Tasks, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..t.rows.len() {
+        let task = t.rows[i].clone()
+        if !task.enabled || task.last_run_status == "running" { continue }
+        let .Some(saved_slot_ms) = task.next_run_ms else { continue }
+        let updated_ms = parse_stored_iso(task.updated_at)
+        let saved_at_ms: Option<i64> = match (updated_ms, task.last_run_ms) {
+            (.Some(u), .Some(l)) => .Some(if l > u { l } else { u }),
+            (.Some(u), .None) => .Some(u),
+            (.None, .Some(l)) => .Some(l),
+            (.None, .None) => .None,
+        }
+        let corrected: Option<i64> = match t.slot_corrections.correct(
+            task.id,
+            task.schedule,
+            t.zone,
+            saved_slot_ms,
+            now_ms,
+            saved_at_ms,
+            task.last_run_ms,
+        ) {
+            .Some(ms) => .Some(ms),
+            .None => rezoned_fixed_time_slot(task.schedule, t.zone, saved_slot_ms, now_ms),
+        }
+        if corrected is .Some(new_ms) {
+            task.next_run_ms = .Some(new_ms)
+            task.next_run_at = .Some(iso(new_ms))
+            task.updated_at = iso(now_ms)
+            save_task_row(mut t.db, task)?
+            t.rows[i] = move task
+            t.dirty = true
+        }
+    }
+}
+
+priv fn find_index(rows: [TaskRecord], id: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sort_rows(mut rows: Vec<TaskRecord>) {
+    rows.sort_by { a, b =>
+        // created_at DESC, task_id ASC
+        let c = b.created_at.cmp(a.created_at)
+        if c == .Equal { a.id.cmp(b.id) } else { c }
+    }
+}
+
+priv fn opt_iso(opt: Option<i64>) -> Option<str> {
+    match opt {
+        .Some(ms) => .Some(iso(ms)),
+        .None => .None,
+    }
+}
+
+priv fn random_hex_id() -> str needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(16)).ok().unwrap_or([])
+    if bytes.len() == 0 { return "0000000000000000" }
+    let hex: str = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}

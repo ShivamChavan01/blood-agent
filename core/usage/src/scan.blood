@@ -1,0 +1,149 @@
+namespace usage
+
+// Each block contains only counters and attribution. Keeping the timestamp and
+// identity lets a later query change zones, filters or the set of fork files.
+@derive(std.Json)
+struct Block {
+    end: u64 = 0,
+    state: State = State {},
+    rows: Vec<Record> = [],
+}
+
+@derive(std.Json)
+struct Index {
+    path: str,
+    size: u64,
+    modified: i64,
+    blocks: u64 = 0,
+    generation: u64,
+    guard: u64 = 0,
+}
+
+fn save(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, text)).is_ok()
+}
+
+fn replay(mut summary: Summary, w: Window, block: Block, path: str) {
+    for i in 0..block.rows.len() { add(mut summary, w, block.rows[i], path) }
+}
+
+// A file may be replaced in place and already be larger by the next scan.
+// Check the old boundary before treating growth as an append.
+fn boundary(path: str, end: u64) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return 0
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let size = std.num.min(end, 4096u64)
+    if (std.sys.Fs.read_at(fd, end - size, size, mut bytes) ?? 0) != size { return 0 }
+    std.hash.xxh64(bytes.view_of(), 0)
+}
+
+fn load_cache(mut summary: Summary, w: Window, base: str, mut index: Index) -> Block needs { std.sys.Fs } {
+    let old = std.json.decode<Index>(std.sys.Fs.read_text(base) ?? return Block {}) ?? return Block {}
+    if old.path != index.path || old.size > index.size || (old.size == index.size && old.modified != index.modified) { return Block {} }
+    if old.size < index.size && (old.guard == 0 || boundary(index.path, old.size) != old.guard) { return Block {} }
+    let block = Block {}
+    index.generation = old.generation
+    for i in 0..old.blocks {
+        let path = "$base.${old.generation}.$i"
+        let next = std.json.decode<Block>(std.sys.Fs.read_text(path) ?? break) ?? break
+        if next.end <= block.end || next.end > old.size { break }
+        block = next
+        replay(mut summary, w, block, index.path)
+        block.rows.clear()
+        index.blocks += 1
+    }
+    block
+}
+
+fn flush_block(mut summary: Summary, w: Window, base: str, mut index: Index, mut block: Block, mut writable: bool) needs { std.sys.Fs } {
+    replay(mut summary, w, block, index.path)
+    if writable {
+        writable = save("$base.${index.generation}.${index.blocks}", std.json.encode(block))
+        index.blocks += 1
+    }
+    block.rows.clear()
+}
+
+fn consume(line: [u8], claude_file: bool, mut block: Block) {
+    if line.len == 0 { return }
+    parse_line(line, claude_file, mut block.state, mut block.rows) catch { std.json.Bad { .. } => block.state.malformed += 1 }
+}
+
+fn scan_file(mut s: Summary, w: Window, path: str, cache: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) { s.skipped += 1; return }
+    let base = "$cache/v1-${s.provider}-${st.dev}-${st.inode}"
+    let index = Index { path: path.clone(), size: st.len, modified: st.modified.ns, generation: std.sys.Clock.now() }
+    let writable = !cache.is_empty()
+    let block = if writable { load_cache(mut s, w, base, mut index) } else { Block {} }
+    if block.end == st.len { s.malformed += block.state.malformed; s.scanned += 1; return }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let offset = block.end
+    let committed = offset
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    let tail = std.bytes.Bytes.new()
+    let claude_file = s.provider == "claude"
+    while offset < st.len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, offset, std.num.min(st.len - offset, 131072u64), mut buf)?
+        if n == 0 { s.skipped += 1; return }
+        let bytes = buf.view_of()
+        let start: u64 = 0
+        while start < n {
+            let end = std.bytes.find_byte(bytes, start, n, '\n')
+            if end == n { tail.push_bytes(bytes[start..end]); break }
+            if tail.is_empty() { consume(bytes[start..end], claude_file, mut block) }
+            else {
+                tail.push_bytes(bytes[start..end])
+                consume(tail.view_of(), claude_file, mut block)
+                tail.clear()
+            }
+            start = end + 1
+            block.end = offset + start
+            if block.rows.len() >= 1024 {
+                flush_block(mut s, w, base, mut index, mut block, mut writable)
+                committed = block.end
+            }
+        }
+        offset += n
+    }
+    if block.end > committed { flush_block(mut s, w, base, mut index, mut block, mut writable) }
+    if writable {
+        index.guard = boundary(path, st.len)
+        let _ = save(base, std.json.encode(index))
+    }
+    // An unterminated line may still be growing. Do not commit its state.
+    if !tail.is_empty() {
+        consume(tail.view_of(), claude_file, mut block)
+        replay(mut s, w, block, path)
+    }
+    s.malformed += block.state.malformed
+    s.scanned += 1
+}
+
+fn collect(dir: str, mut paths: Vec<str>, mut skipped: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { skipped += 1; return } }
+    for i in 0..entries.len() {
+        let path = std.path.join(dir, entries[i].name)
+        if entries[i].kind is .Dir { collect(path, mut paths, mut skipped) }
+        else if entries[i].kind is .File && path.ends_with(".jsonl") { paths.push(path) }
+    }
+}
+
+fn source(provider: str, root: str, cache: str, w: Window, host: str, mut buckets: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let s = Summary { provider: provider.clone(), root: root.clone() }
+    let volume = if (try std.sys.Fs.stat(root)) is .Ok(st) { "${st.dev}:${st.inode}" } else { "" }
+    let paths: Vec<str> = []
+    if !volume.is_empty() { collect(root, mut paths, mut s.skipped) }
+    paths.sort()
+    for i in 0..paths.len() {
+        scan_file(mut s, w, paths[i], cache) catch { std.sys.IoError { .. } => s.skipped += 1 }
+    }
+    for i in 0..s.buckets.len() { buckets.push(std.json.encode(s.buckets[i])) }
+    let status = if volume.is_empty() { "missing" } else if s.skipped > 0 && s.scanned == 0 { "failed" }
+        else if s.skipped > 0 || s.malformed > 0 { "partial" } else { "ok" }
+    let fp = "{\"hostId\":${std.json.encode(host)},\"provider\":\"$provider\",\"resolvedHomePath\":${std.json.encode(root)},\"volumeId\":\"$volume\"}"
+    "{\"fingerprint\":$fp,\"status\":\"$status\",\"scannedFiles\":${s.scanned},\"skippedFiles\":${s.skipped},\"malformedRecords\":${s.malformed},\"distinctSessions\":${s.sessions.len()},\"message\":null}"
+}

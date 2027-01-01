@@ -1,0 +1,515 @@
+/// Pull request writes. User text is passed as arguments or on stdin, never through a shell.
+namespace hosts
+
+pub fn pr_comment(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let body: str = req_str_field(c, "body")?
+    let (b, number) = read_pr_ref(h, payload)?
+    let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "comment", "$number", "--repo", b.repo.name_with_owner.clone(), "--body", body], "", "comment")?
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_reply_thread(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let thread_id: str = req_str_field(c, "threadId")?
+    let body: str = req_str_field(c, "body")?
+    let (b, _n) = read_pr_ref(h, payload)?
+    let vars: str = "{\"id\":${std.json.encode(thread_id)},\"body\":${std.json.encode(body)}}"
+    let q: str = "mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}"
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "replyToThread")?
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_set_thread_resolution(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let thread_id: str = req_str_field(c, "threadId")?
+    let resolved: bool = bool_field(c, "resolved", false)?
+    let (b, _n) = read_pr_ref(h, payload)?
+    let vars: str = "{\"id\":${std.json.encode(thread_id)}}"
+    let q: str = if resolved {
+        "mutation($$id:ID!){resolveReviewThread(input:{threadId:$$id}){thread{id}}}"
+    } else {
+        "mutation($$id:ID!){unresolveReviewThread(input:{threadId:$$id}){thread{id}}}"
+    }
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "setThreadResolution")?
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_submit_review(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let verdict: str = req_str_field(c, "verdict")?
+    let body: str = opt_str_field(c, "body")? ?? ""
+    let (b, number) = read_pr_ref(h, payload)?
+    match opt_str_field(c, "expectedHeadSha")? {
+        .Some(expected) => {
+            let view: str = pr_view_head(h, b, number)?
+            if view != expected {
+                fail operation("submitReview", "The head commit changed.")
+            }
+        },
+        .None => (),
+    }
+    let flag: str = if verdict == "approve" { "--approve" } else if verdict == "request-changes" { "--request-changes" } else { "--comment" }
+    let args: Vec<str> = ["pr", "review", "$number", "--repo", b.repo.name_with_owner.clone(), flag]
+    if !body.trim().is_empty() {
+        args.push("--body")
+        args.push(body)
+    } else if verdict == "comment" {
+        args.push("--body")
+        args.push(" ")
+    }
+    let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "submitReview")?
+    // Inline comments, if any, go as a follow-up review comment on the same pull request.
+    match field_cursor(c, "comments") {
+        .Some(comments) => {
+            let comments = comments
+            loop {
+                let next: Option<std.json.Cursor> = try { comments.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(draft) => post_inline(h, b, number, draft)?,
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    bump(mut h)
+    "null"
+}
+
+priv fn pr_view_head(h: Hosts, b: Bound, number: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let text: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "headRefOid"], "", "submitReview")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    cursor_str(std.json.Cursor.new(bytes.view_of()), "headRefOid", "")
+}
+
+priv fn post_inline(h: Hosts, b: Bound, number: u64, draft: std.json.Cursor) -> () needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let path: str = cursor_str(draft, "path", "")
+    let body: str = cursor_str(draft, "body", "")
+    let line: u64 = match field_cursor(draft, "position") {
+        .Some(p) => {
+            let kind: str = cursor_str(p, "kind", "added")
+            if kind == "deleted" { cursor_u64(p, "oldLine", 1u64) } else { cursor_u64(p, "newLine", cursor_u64(p, "oldLine", 1u64)) }
+        },
+        .None => 1u64,
+    }
+    let side: str = match field_cursor(draft, "position") {
+        .Some(p) => {
+            let kind: str = cursor_str(p, "kind", "added")
+            if kind == "deleted" { "LEFT" } else { "RIGHT" }
+        },
+        .None => "RIGHT",
+    }
+    let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "id"], "", "submitReview")?
+    let vb: Vec<u8> = std.bytes.of_str(view)
+    let pr_id: str = cursor_str(std.json.Cursor.new(vb.view_of()), "id", "")
+    if pr_id.is_empty() { return }
+    let vars: str = "{\"id\":${std.json.encode(pr_id)},\"path\":${std.json.encode(path)},\"body\":${std.json.encode(body)},\"line\":$line,\"side\":${std.json.encode(side)}}"
+    let q: str = "mutation($$id:ID!,$$path:String!,$$body:String!,$$line:Int!,$$side:DiffSide!){addPullRequestReview(input:{pullRequestId:$$id,event:COMMENT,threads:[{path:$$path,body:$$body,line:$$line,side:$$side}]}){pullRequestReview{id}}}"
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "submitReview")?
+}
+
+pub fn pr_run_action(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let action: str = req_str_field(c, "action")?
+    let (b, number) = read_pr_ref(h, payload)?
+    match opt_str_field(c, "expectedHeadSha")? {
+        .Some(expected) => {
+            if action == "merge" {
+                let head: str = pr_view_head(h, b, number)?
+                if head != expected { fail operation("runAction", "The head commit changed.") }
+            }
+        },
+        .None => (),
+    }
+    if action == "merge" {
+        let method: str = opt_str_field(c, "mergeMethod")? ?? "merge"
+        let flag: str = if method == "squash" { "--squash" } else if method == "rebase" { "--rebase" } else { "--merge" }
+        let args: Vec<str> = ["pr", "merge", "$number", "--repo", b.repo.name_with_owner.clone(), flag]
+        // GitHub checks this again at the moment of the merge, when someone may just have pushed.
+        if opt_str_field(c, "expectedHeadSha")? is .Some(expected) {
+            args.push("--match-head-commit")
+            args.push(expected)
+        }
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "runAction")?
+    } else if action == "close" {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "close", "$number", "--repo", b.repo.name_with_owner.clone()], "", "runAction")?
+    } else if action == "reopen" {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "reopen", "$number", "--repo", b.repo.name_with_owner.clone()], "", "runAction")?
+    } else if action == "ready" {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "ready", "$number", "--repo", b.repo.name_with_owner.clone()], "", "runAction")?
+    } else if action == "draft" {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "ready", "$number", "--repo", b.repo.name_with_owner.clone(), "--undo"], "", "runAction")?
+    } else if action == "delete-branch" {
+        let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "headRefName"], "", "runAction")?
+        let vb: Vec<u8> = std.bytes.of_str(view)
+        let branch: str = cursor_str(std.json.Cursor.new(vb.view_of()), "headRefName", "")
+        if !branch.is_empty() {
+            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "--method", "DELETE", "repos/${b.repo.name_with_owner}/git/refs/heads/$branch"], "", "runAction")?
+        }
+    } else if action == "update-branch" {
+        let method: str = opt_str_field(c, "updateMethod")? ?? "merge"
+        let body: str = if method == "rebase" { "{\"update_method\":\"rebase\"}" } else { "{\"update_method\":\"merge\"}" }
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "--method", "PUT", "repos/${b.repo.name_with_owner}/pulls/$number/update-branch", "--input", "-"], body, "runAction")?
+    } else if action == "enable-auto-merge" {
+        let method: str = opt_str_field(c, "mergeMethod")? ?? "merge"
+        let flag: str = if method == "squash" { "--squash" } else if method == "rebase" { "--rebase" } else { "--merge" }
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "merge", "$number", "--repo", b.repo.name_with_owner.clone(), "--auto", flag], "", "runAction")?
+    } else if action == "disable-auto-merge" {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "merge", "$number", "--repo", b.repo.name_with_owner.clone(), "--disable-auto"], "", "runAction")?
+    } else if action == "revert" {
+        fail operation("runAction", "Revert is not offered through this host.")
+    } else if action == "approve-workflows" {
+        fail operation("runAction", "Approving workflows is not offered through this host.")
+    } else {
+        fail bad_input("unknown pull request action")
+    }
+    bump(mut h)
+    if bool_field(c, "replyWithSummary", false)? {
+        let fake_payload: str = "{\"projectId\":${std.json.encode(b.project.id.clone())},\"repository\":${std.json.encode(b.repo.name_with_owner.clone())},\"number\":$number}"
+        return pr_summary(mut h, fake_payload)?
+    }
+    "null"
+}
+
+pub fn pr_update(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let (b, number) = read_pr_ref(h, payload)?
+    let args: Vec<str> = ["pr", "edit", "$number", "--repo", b.repo.name_with_owner.clone()]
+    match opt_str_field(c, "title")? {
+        .Some(t) => { args.push("--title"); args.push(t) },
+        .None => (),
+    }
+    match opt_str_field(c, "body")? {
+        .Some(body) => { args.push("--body"); args.push(body) },
+        .None => (),
+    }
+    if args.len() == 4u64 {
+        match field_cursor(c, "maintainerCanModify") {
+            .Some(_) => (),
+            .None => fail bad_input("nothing to update"),
+        }
+    }
+    if args.len() > 4u64 {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "update")?
+    }
+    match field_cursor(c, "maintainerCanModify") {
+        .Some(_) => {
+            let allow: bool = bool_field(c, "maintainerCanModify", false)?
+            let body: str = if allow { "{\"maintainer_can_modify\":true}" } else { "{\"maintainer_can_modify\":false}" }
+            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "--method", "PATCH", "repos/${b.repo.name_with_owner}/pulls/$number", "--input", "-"], body, "update")?
+        },
+        .None => (),
+    }
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_update_comment(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let comment_id: str = req_str_field(c, "commentId")?
+    let kind: str = req_str_field(c, "kind")?
+    let body: str = req_str_field(c, "body")?
+    let (b, _n) = read_pr_ref(h, payload)?
+    let vars: str = "{\"id\":${std.json.encode(comment_id)},\"body\":${std.json.encode(body)}}"
+    let q: str = if kind == "review-comment" {
+        "mutation($$id:ID!,$$body:String!){updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$$id,body:$$body}){pullRequestReviewComment{id}}}"
+    } else {
+        "mutation($$id:ID!,$$body:String!){updateIssueComment(input:{id:$$id,body:$$body}){issueComment{id}}}"
+    }
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "updateComment")?
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_set_labels(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let applied: bool = bool_field(c, "applied", true)?
+    let (b, number) = read_pr_ref(h, payload)?
+    match field_cursor(c, "labels") {
+        .Some(labels) => {
+            let labels = labels
+            loop {
+                let next: Option<std.json.Cursor> = try { labels.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        let name: str = try { item.as_str()? } catch { _ => cursor_str(item, "name", "") }
+                        if name.trim().is_empty() { continue }
+                        if applied {
+                            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "edit", "$number", "--repo", b.repo.name_with_owner.clone(), "--add-label", name], "", "setLabels")?
+                        } else {
+                            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "edit", "$number", "--repo", b.repo.name_with_owner.clone(), "--remove-label", name], "", "setLabels")?
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => fail bad_input("missing labels"),
+    }
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_label_candidates(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let (b, number) = read_pr_ref(h, payload)?
+    let applied_json: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "labels"], "", "labelCandidates")?
+    let all: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["label", "list", "--repo", b.repo.name_with_owner.clone(), "--json", "name,color,description", "--limit", "100"], "", "labelCandidates")?
+    let applied_bytes: Vec<u8> = std.bytes.of_str(applied_json)
+    let applied_c: std.json.Cursor = std.json.Cursor.new(applied_bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"candidates\":[")
+    let bytes: Vec<u8> = std.bytes.of_str(all)
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                if !first { j.byte(',') }
+                first = false
+                let name: str = cursor_str(item, "name", "")
+                j.raw("{\"name\":")
+                j.str_val(nonempty(name.clone(), "label"))
+                j.raw(",\"color\":")
+                j.opt_str(cursor_opt_str(item, "color"))
+                j.raw(",\"description\":")
+                j.opt_str(cursor_opt_str(item, "description"))
+                j.raw(",\"isApplied\":")
+                j.bool_val(label_applied(applied_c, name))
+                j.byte('}')
+            },
+            .None => break,
+        }
+    }
+    j.raw("],\"truncated\":false}")
+    j.into_str()
+}
+
+priv fn label_applied(pr: std.json.Cursor, name: str) -> bool {
+    match field_cursor(pr, "labels") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        if ascii_lower(cursor_str(item, "name", "")) == ascii_lower(name.clone()) { return true }
+                    },
+                    .None => break,
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn pr_reviewer_candidates(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let query: str = ascii_lower(opt_str_field(c, "query")? ?? "")
+    let (b, number) = read_pr_ref(h, payload)?
+    let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "reviewRequests"], "", "reviewerCandidates")?
+    let collab: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "repos/${b.repo.name_with_owner}/collaborators?per_page=50"], "", "reviewerCandidates")?
+    let vb: Vec<u8> = std.bytes.of_str(view)
+    let vc: std.json.Cursor = std.json.Cursor.new(vb.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"candidates\":[")
+    let bytes: Vec<u8> = std.bytes.of_str(collab)
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                let login: str = cursor_str(item, "login", "")
+                if login.is_empty() { continue }
+                if !query.is_empty() && !ascii_lower(login.clone()).contains(query.clone()) { continue }
+                if !first { j.byte(',') }
+                first = false
+                j.raw("{\"login\":")
+                j.str_val(login.clone())
+                j.raw(",\"name\":null,\"avatarUrl\":")
+                j.opt_str(cursor_opt_str(item, "avatar_url"))
+                j.raw(",\"id\":")
+                j.str_val(login.clone())
+                j.raw(",\"kind\":\"user\",\"isRequested\":")
+                j.bool_val(reviewer_requested(vc, login))
+                j.byte('}')
+            },
+            .None => break,
+        }
+    }
+    j.raw("],\"truncated\":false}")
+    j.into_str()
+}
+
+priv fn reviewer_requested(pr: std.json.Cursor, login: str) -> bool {
+    match field_cursor(pr, "reviewRequests") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        if ascii_lower(cursor_str(item, "login", "")) == ascii_lower(login.clone()) { return true }
+                    },
+                    .None => break,
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn pr_request_reviewers(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let requested: bool = bool_field(c, "requested", true)?
+    let (b, number) = read_pr_ref(h, payload)?
+    match field_cursor(c, "reviewers") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        let id: str = cursor_str(item, "id", "")
+                        if id.is_empty() { continue }
+                        if requested {
+                            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "edit", "$number", "--repo", b.repo.name_with_owner.clone(), "--add-reviewer", id], "", "requestReviewers")?
+                        } else {
+                            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "edit", "$number", "--repo", b.repo.name_with_owner.clone(), "--remove-reviewer", id], "", "requestReviewers")?
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => fail bad_input("missing reviewers"),
+    }
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_set_reaction(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let content: str = reaction_content_to_gh(req_str_field(c, "content")?)?
+    let reacted: bool = bool_field(c, "reacted", true)?
+    let (b, number) = read_pr_ref(h, payload)?
+    let subject: str = match opt_str_field(c, "subjectId")? {
+        .Some(id) => id,
+        .None => {
+            let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "id"], "", "setReaction")?
+            let vb: Vec<u8> = std.bytes.of_str(view)
+            cursor_str(std.json.Cursor.new(vb.view_of()), "id", "")
+        },
+    }
+    if subject.is_empty() { fail operation("setReaction", "The reaction target was not found.") }
+    let vars: str = "{\"id\":${std.json.encode(subject)},\"content\":${std.json.encode(content)}}"
+    let q: str = if reacted {
+        "mutation($$id:ID!,$$content:ReactionContent!){addReaction(input:{subjectId:$$id,content:$$content}){reaction{id}}}"
+    } else {
+        "mutation($$id:ID!,$$content:ReactionContent!){removeReaction(input:{subjectId:$$id,content:$$content}){reaction{id}}}"
+    }
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "setReaction")?
+    bump(mut h)
+    "null"
+}
+
+pub fn pr_files_viewed(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let (b, number) = read_pr_ref(h, payload)?
+    let vars: str = "{\"owner\":${std.json.encode(b.repo.owner.clone())},\"name\":${std.json.encode(b.repo.name.clone())},\"number\":$number}"
+    let q: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){files(first:100){nodes{path viewerViewedState}}}}}"
+    let text: str = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "filesViewed")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"files\":[")
+    let first: bool = true
+    match field_cursor(root, "data") {
+        .Some(data) => match field_cursor(data, "repository") {
+            .Some(repo) => match field_cursor(repo, "pullRequest") {
+                .Some(pr) => match field_cursor(pr, "files") {
+                    .Some(files) => match field_cursor(files, "nodes") {
+                        .Some(nodes) => {
+                            let nodes = nodes
+                            loop {
+                                let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                                match next {
+                                    .Some(n) => {
+                                        let state_raw: str = cursor_str(n, "viewerViewedState", "UNVIEWED")
+                                        let state: str = if state_raw == "VIEWED" { "viewed" } else if state_raw == "DISMISSED" { "dismissed" } else { "unviewed" }
+                                        if state == "unviewed" { continue }
+                                        if !first { j.byte(',') }
+                                        first = false
+                                        j.raw("{\"path\":")
+                                        j.str_val(nonempty(cursor_str(n, "path", ""), "file"))
+                                        j.raw(",\"state\":\"$state\"}")
+                                    },
+                                    .None => break,
+                                }
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    j.raw("],\"truncated\":false}")
+    j.into_str()
+}
+
+pub fn pr_set_files_viewed(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let (b, number) = read_pr_ref(h, payload)?
+    let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "id"], "", "setFilesViewed")?
+    let vb: Vec<u8> = std.bytes.of_str(view)
+    let pr_id: str = cursor_str(std.json.Cursor.new(vb.view_of()), "id", "")
+    match field_cursor(c, "files") {
+        .Some(files) => {
+            let files = files
+            loop {
+                let next: Option<std.json.Cursor> = try { files.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(f) => {
+                        let path: str = cursor_str(f, "path", "")
+                        let viewed: bool = cursor_bool(f, "viewed", false)
+                        if path.is_empty() || pr_id.is_empty() { continue }
+                        let vars: str = "{\"id\":${std.json.encode(pr_id.clone())},\"path\":${std.json.encode(path)}}"
+                        let q: str = if viewed {
+                            "mutation($$id:ID!,$$path:String!){markFileAsViewed(input:{pullRequestId:$$id,path:$$path}){clientMutationId}}"
+                        } else {
+                            "mutation($$id:ID!,$$path:String!){unmarkFileAsViewed(input:{pullRequestId:$$id,path:$$path}){clientMutationId}}"
+                        }
+                        let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "setFilesViewed")?
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => fail bad_input("missing files"),
+    }
+    bump(mut h)
+    "null"
+}

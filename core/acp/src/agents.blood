@@ -1,0 +1,512 @@
+/// One small description per ACP agent. Shared code in `manager.blood`, `parse.blood` and
+/// `wire.blood` reads `agent_spec(profile)` instead of scattering profile checks.
+namespace acp
+
+/// Static description of one ACP agent's command, defaults, and protocol quirks.
+pub struct AgentSpec {
+    pub profile: Profile,
+    pub driver: str,
+    pub display_name: str,
+    pub command: str,
+    pub args: Vec<str>,
+    pub home_suffix: str,
+    /// Config directory env var when `Config.config_dir` is set (empty when unused).
+    pub config_dir_env: str,
+    /// Model id that means "use agent default" and must never be sent to ACP.
+    pub default_model_placeholder: str,
+    /// Alias emitted on the default model for compatibility with earlier chats.
+    pub default_model_alias: str,
+    /// Preferred mode id for normal (non-plan) operation when the agent offers it.
+    pub default_mode: str,
+    pub sign_in_message: str,
+    /// Agent exposes session mode through `configOptions` (`category: "mode"`) rather than `modes`.
+    pub mode_via_config: bool,
+    /// Explicitly write selected model and shown effort on first sync even if `session/new` matches
+    /// (`github/copilot-cli#5363`).
+    pub always_write_model_and_effort: bool,
+    /// Settle foreground turn on root `github.com/copilot/sessionEvent` `assistant.idle` after
+    /// `assistant.turn_start` when an async shell holds `session/prompt` (`github/copilot-cli#5293`).
+    pub settle_on_copilot_idle: bool,
+    /// OpenCode 1.19.6 reports a missing resumed session as `-32603` with `data.service == "session"`.
+    pub opencode_lost_session_error: bool,
+    /// Whether the provider entry advertises `reportsContextWindow: true`.
+    pub reports_context_window: bool,
+}
+
+priv const CURSOR_SIGN_IN_MSG: str = "Grok Build isn't signed in. Run `cursor-agent login` in a terminal, then send the message again."
+priv const OPENCODE_SIGN_IN_MSG: str = "OpenCode isn't signed in. Run `opencode auth login` in a terminal, then send the message again."
+priv const COPILOT_SIGN_IN_MSG: str = "GitHub Copilot isn't signed in. Run `copilot login` in a terminal, then send the message again."
+priv const GENERIC_SIGN_IN_MSG: str = "The ACP agent isn't signed in. Sign in and try again."
+
+pub fn agent_spec(profile: Profile) -> AgentSpec {
+    match profile {
+        .Antigravity => AgentSpec {
+            profile: .Antigravity,
+            driver: "antigravity",
+            display_name: "Antigravity",
+            command: "agy",
+            args: ["acp"],
+            home_suffix: "/.gemini",
+            config_dir_env: "",
+            default_model_placeholder: ANTIGRAVITY_DEFAULT_MODEL,
+            default_model_alias: ANTIGRAVITY_DEFAULT_MODEL,
+            default_mode: "default",
+            sign_in_message: ANTIGRAVITY_SIGN_IN_MSG,
+            mode_via_config: false,
+            always_write_model_and_effort: false,
+            settle_on_copilot_idle: false,
+            opencode_lost_session_error: false,
+            reports_context_window: true,
+        },
+        .Cursor => AgentSpec {
+            profile: .Cursor,
+            driver: "cursor",
+            display_name: "Grok Build",
+            command: "cursor-agent",
+            args: ["acp"],
+            home_suffix: "/.cursor",
+            config_dir_env: "",
+            default_model_placeholder: "",
+            default_model_alias: "",
+            default_mode: "agent",
+            sign_in_message: CURSOR_SIGN_IN_MSG,
+            mode_via_config: false,
+            always_write_model_and_effort: false,
+            settle_on_copilot_idle: false,
+            opencode_lost_session_error: false,
+            reports_context_window: false,
+        },
+        .OpenCode => AgentSpec {
+            profile: .OpenCode,
+            driver: "opencode",
+            display_name: "OpenCode",
+            command: "opencode",
+            args: ["acp"],
+            home_suffix: "/.local/share/opencode",
+            config_dir_env: "",
+            default_model_placeholder: "",
+            default_model_alias: "",
+            default_mode: "build",
+            sign_in_message: OPENCODE_SIGN_IN_MSG,
+            mode_via_config: true,
+            always_write_model_and_effort: false,
+            settle_on_copilot_idle: false,
+            opencode_lost_session_error: true,
+            reports_context_window: false,
+        },
+        .Copilot => AgentSpec {
+            profile: .Copilot,
+            driver: "githubCopilot",
+            display_name: "GitHub Copilot",
+            command: "copilot",
+            args: ["--acp"],
+            home_suffix: "/.copilot",
+            config_dir_env: "COPILOT_HOME",
+            default_model_placeholder: "",
+            default_model_alias: "",
+            default_mode: "default",
+            sign_in_message: COPILOT_SIGN_IN_MSG,
+            mode_via_config: false,
+            always_write_model_and_effort: true,
+            settle_on_copilot_idle: true,
+            opencode_lost_session_error: false,
+            reports_context_window: false,
+        },
+        .Generic => AgentSpec {
+            profile: .Generic,
+            driver: "acp",
+            display_name: "ACP Agent",
+            command: "",
+            args: [],
+            home_suffix: "",
+            config_dir_env: "",
+            default_model_placeholder: "",
+            default_model_alias: "",
+            default_mode: "default",
+            sign_in_message: GENERIC_SIGN_IN_MSG,
+            mode_via_config: false,
+            always_write_model_and_effort: false,
+            settle_on_copilot_idle: false,
+            opencode_lost_session_error: false,
+            reports_context_window: false,
+        },
+    }
+}
+
+priv fn agent_spawn_args(config: Config) -> Vec<str> {
+    if config.profile is .Antigravity {
+        return antigravity_spawn_args(config)
+    }
+    let spec = agent_spec(config.profile)
+    if config.args.is_empty() { spec.args.clone() } else { config.args.clone() }
+}
+
+priv fn agent_spawn_env(config: Config) -> Vec<str> {
+    if config.profile is .Antigravity {
+        return antigravity_env(config)
+    }
+    let spec = agent_spec(config.profile)
+    let pairs: Vec<str> = []
+    if !spec.config_dir_env.is_empty() && !config.config_dir.is_empty() {
+        pairs.push("${spec.config_dir_env}=${config.config_dir}")
+    }
+    pairs
+}
+
+priv fn agent_auth_method(profile: Profile, configured: str, advertised: Vec<str>) -> str {
+    if profile is .Antigravity {
+        return antigravity_auth_method(configured, advertised)
+    }
+    configured.clone()
+}
+
+pub fn agent_supports_steering(profile: Profile, version: str) -> bool {
+    if profile is .Antigravity {
+        return antigravity_supports_steering(version)
+    }
+    false
+}
+
+pub fn agent_is_sign_in_error(profile: Profile, code: i64, message: str) -> bool {
+    if profile is .Antigravity {
+        return antigravity_is_sign_in_error(code, message)
+    }
+    if code == -32000 { return true }
+    let low = ascii_lower(message)
+    low.contains("auth required") || low.contains("authentication required") || low.contains("not signed in") || low.contains("not authenticated") || low.contains("login required")
+}
+
+pub fn agent_is_lost_session_error(profile: Profile, code: i64, message: str, error_service: str) -> bool {
+    let low = ascii_lower(message)
+    if code == -32602 || code == -32002 || low.contains("not found") || low.contains("invalid session") || low.contains("another workspace") {
+        return true
+    }
+    let spec = agent_spec(profile)
+    if spec.opencode_lost_session_error && code == -32603 {
+        return error_service == "session" || low.contains("opencode service failure")
+    }
+    false
+}
+
+/// Maps T3's runtime mode to the ACP session mode for `profile`.
+/// `full-access` and `auto-accept-edits` stay in the agent's default mode so policy is enforced
+/// per permission request (and questions are still shown to the person).
+pub fn agent_session_mode(profile: Profile, mode: str, available_modes: Vec<str>) -> str {
+    if profile is .Antigravity {
+        return antigravity_session_mode(mode, available_modes)
+    }
+    let spec = agent_spec(profile)
+    let fallback = if available_modes.is_empty() || available_modes.contains(spec.default_mode) {
+        spec.default_mode.clone()
+    } else if available_modes.contains("default") {
+        "default"
+    } else {
+        available_modes[0].clone()
+    }
+    if mode == PLAN_MODE {
+        return if available_modes.contains("plan") { "plan" } else { fallback }
+    }
+    if mode == AUTO_MODE {
+        return if available_modes.contains("auto") { "auto" } else { fallback }
+    }
+    if mode == FULL_ACCESS || mode == AUTO_ACCEPT_EDITS {
+        return fallback
+    }
+    fallback
+}
+
+priv fn agent_is_question(profile: Profile, tool_call_id: str) -> bool {
+    if profile is .Antigravity {
+        return antigravity_is_question(tool_call_id)
+    }
+    false
+}
+
+priv fn agent_is_plan_tool(profile: Profile, kind: str, title: str) -> bool {
+    if profile is .Antigravity {
+        return antigravity_is_update_steps(kind, title)
+    }
+    false
+}
+
+priv fn agent_tool_name(profile: Profile, kind: str, title: str, has_old_text: bool) -> str {
+    if profile is .Antigravity {
+        return antigravity_tool_name(kind, title, has_old_text)
+    }
+    let t = title.trim()
+    if kind == "execute" { return "Bash" }
+    if kind == "edit" { return if has_old_text { "Edit" } else { "Write" } }
+    if kind == "delete" || kind == "move" { return "Edit" }
+    if kind == "read" { return "Read" }
+    if kind == "search" {
+        let low = ascii_lower(t)
+        return if low.contains("web") { "WebSearch" } else { "Grep" }
+    }
+    if kind == "fetch" { return "WebFetch" }
+    if !t.is_empty() { t } else { "Tool" }
+}
+
+/// Parses Cursor CLI date versions like `2026.05.09-abc1234` into `(year, month, day)`.
+pub fn parse_cursor_version(version: str) -> Option<(u64, u64, u64)> {
+    let s = version.trim()
+    let parts = s.split(".")
+    if parts.len() < 3 { return .None }
+    let year = parse_leading_u64(parts[0])?
+    let month = parse_leading_u64(parts[1])?
+    let day = parse_leading_u64(parts[2])?
+    if year < 2000 || month == 0 || month > 12 || day == 0 || day > 31 { return .None }
+    .Some((year, month, day))
+}
+
+/// Extracts a clean version token from `--version` stdout for `profile`.
+pub fn parse_cli_version(profile: Profile, raw: str) -> str {
+    let line = raw.trim()
+    if line.is_empty() { return "unknown" }
+    let first_line = line.split("\n")[0].trim()
+    if profile is .Antigravity {
+        let parts = first_line.split(" ")
+        let last = parts[parts.len() - 1].trim()
+        return if last.is_empty() { "unknown" } else { last }
+    }
+    // Find the first whitespace-separated token starting with a digit or `v` + digit.
+    for tok in first_line.split(" ") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let b0 = t.byte(0)
+        if b0 >= '0' && b0 <= '9' { return t }
+        if t.len() >= 2 && (b0 == 'v' || b0 == 'V') && t.byte(1) >= '0' && t.byte(1) <= '9' {
+            return t[1..t.len()].clone()
+        }
+    }
+    first_line
+}
+
+/// Builds the JSON `models` array for the screen's model picker from an ACP session's
+/// `configOptions` array (or legacy `{ "availableModels": [...], "currentModelId": "..." }`).
+/// Supports `thought_level` (`role: "reasoning"`), `context_window` / `contextWindow`,
+/// `fast_mode` / `fastMode`, and other boolean descriptors.
+pub fn models_from_session(profile: Profile, config_options_json: str) -> str {
+    let spec = agent_spec(profile)
+    let bytes = std.bytes.of_str(config_options_json)
+    let built: Option<str> = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let count: u64 = 0
+        if root.kind()? is .Array {
+            let current_model = ""
+            let descriptors: Vec<str> = []
+            let model_options: Vec<(str, str)> = []
+            let each = root
+            while each.next_elem()? is .Some(opt) {
+                let id = opt.str_or("id", "")?
+                let cat = opt.str_or("category", "")?
+                let typ = opt.str_or("type", "")?
+                if id == "mode" || cat == "mode" { continue }
+                if typ == "select" {
+                    // Some agents (e.g. fx) list a backend `provider` with category `model` before `model`.
+                    if id == "model" || (cat == "model" && id != "provider") {
+                        current_model = opt.str_or("currentValue", "")?
+                        if opt.opt_field("options")? is .Some(opts) {
+                            collect_select_options(opts, mut model_options)?
+                        }
+                    } else if cat == "thought_level" {
+                        let d = option_descriptor_json(opt, id, "reasoning")?
+                        if !d.is_empty() { descriptors.push(d) }
+                    } else if id == "context_window" || id == "contextWindow" || cat == "context_window" || id == "fast_mode" || id == "fastMode" || cat == "fast_mode" {
+                        let d = option_descriptor_json(opt, id, "")?
+                        if !d.is_empty() { descriptors.push(d) }
+                    }
+                } else if typ == "boolean" {
+                    let d = boolean_descriptor_json(opt, id)?
+                    if !d.is_empty() { descriptors.push(d) }
+                }
+            }
+            let joined = std.text.join(descriptors, ",")
+            let caps_trimmed = if descriptors.is_empty() {
+                r#"{"optionDescriptors":[]}"#
+            } else {
+                "{\"optionDescriptors\":[$joined]}"
+            }
+            for (slug, label) in model_options {
+                if count > 0 { out.push_str(",") }
+                count += 1
+                let is_def = if slug == current_model { "true" } else { "false" }
+                out.push_str("{\"slug\":")
+                std.json.push_str(mut out, slug)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, if label.is_empty() { slug } else { label })
+                // A chat begun before the list was known keeps pointing at a real model.
+                if slug == current_model && !spec.default_model_alias.is_empty() {
+                    out.push_str(",\"aliases\":[")
+                    std.json.push_str(mut out, spec.default_model_alias)
+                    out.push_str("]")
+                }
+                out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":$caps_trimmed}")
+            }
+        } else if root.kind()? is .Object {
+            let current = root.str_or("currentModelId", "")?
+            if root.opt_field("availableModels")? is .Some(list) {
+                let each = list
+                while each.next_elem()? is .Some(m) {
+                    let slug = m.str_or("modelId", "")?
+                    if slug.is_empty() { continue }
+                    let label = m.str_or("name", slug)?
+                    if count > 0 { out.push_str(",") }
+                    count += 1
+                    let is_def = if slug == current { "true" } else { "false" }
+                    out.push_str("{\"slug\":")
+                    std.json.push_str(mut out, slug)
+                    out.push_str(",\"name\":")
+                    std.json.push_str(mut out, label)
+                    out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":{\"optionDescriptors\":[]}}")
+                }
+            }
+        }
+        out.push_str("]")
+        .Some(std.text.from_utf8_lossy(out.view_of()))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    built ?? "[]"
+}
+
+priv fn boolean_descriptor_json(opt: std.json.Cursor, id: str) -> str fails { std.json.Bad } {
+    if id.is_empty() { return "" }
+    let label = opt.str_or("name", id)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"type\":\"boolean\",\"label\":")
+    std.json.push_str(mut out, label)
+    if opt.opt_field("currentValue")? is .Some(v) {
+        if v.kind()? is .Bool {
+            let val = if v.as_bool()? { "true" } else { "false" }
+            out.push_str(",\"currentValue\":$val")
+        }
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Converts newline-separated output of `opencode models` into a `configOptions` JSON array.
+pub fn opencode_models_to_config_options(cli_output: str, current_model: str) -> str {
+    let slugs: Vec<str> = []
+    for raw in cli_output.split("\n") {
+        let slug = raw.trim()
+        if slug.is_empty() || slug.starts_with("#") || slug.contains(" ") { continue }
+        if !slugs.contains(slug) { slugs.push(slug) }
+    }
+    if slugs.is_empty() { return "[]" }
+    let chosen = if !current_model.is_empty() && slugs.contains(current_model) {
+        current_model.clone()
+    } else if slugs.contains("opencode/big-pickle") {
+        "opencode/big-pickle"
+    } else {
+        slugs[0].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"#)
+    std.json.push_str(mut out, chosen)
+    out.push_str(r#","options":["#)
+    for i in 0..slugs.len() {
+        if i > 0 { out.push_str(",") }
+        let s = slugs[i].clone()
+        out.push_str(r#"{"value":"#)
+        std.json.push_str(mut out, s)
+        out.push_str(r#","name":"#)
+        std.json.push_str(mut out, s)
+        out.push_str("}")
+    }
+    out.push_str(r#"]}]"#)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns the provider entry JSON matching `packages/contracts/src/server.ts` (`ServerProvider`)
+/// and `core/app/data/{claude,codex}.json`.
+/// When `installed` is `false`, returns an unavailable snapshot (`installed: false`, `enabled: false`,
+/// `version: null`, `availability: "unavailable"`, `models: []`).
+pub fn provider_entry(
+    profile: Profile,
+    installed: bool,
+    version: str,
+    now: str,
+    home: str,
+    config_options_json: str,
+    problem: str,
+) -> str {
+    let spec = agent_spec(profile)
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"instanceId":"#)
+    std.json.push_str(mut out, spec.driver)
+    out.push_str(r#","driver":"#)
+    std.json.push_str(mut out, spec.driver)
+    out.push_str(r#","displayName":"#)
+    std.json.push_str(mut out, spec.display_name)
+    out.push_str(r#","continuation":{"groupKey":"#)
+    std.json.push_str(mut out, "${spec.driver}:home:$home${spec.home_suffix}")
+    out.push_str(r#"},"showInteractionModeToggle":true,"reportsContextWindow":"#)
+    out.push_str(if spec.reports_context_window { "true" } else { "false" })
+    out.push_str(r#","investigatesCheckout":true,"setup":{"canAuthenticate":false,"canInstall":false}"#)
+    if !installed {
+        out.push_str(r#","enabled":false,"installed":false,"version":null,"status":"error","availability":"unavailable","unavailableReason":"#)
+        std.json.push_str(mut out, "${spec.display_name} CLI is not installed.")
+        out.push_str(r#","auth":{"status":"unknown"},"checkedAt":"#)
+        std.json.push_str(mut out, now)
+        out.push_str(r#","models":[],"slashCommands":[],"skills":[]}"#)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let models = if config_options_json.trim().is_empty() {
+        "[]"
+    } else {
+        models_from_session(profile, config_options_json)
+    }
+    out.push_str(r#","enabled":true,"installed":true,"version":"#)
+    std.json.push_str(mut out, if version.is_empty() { "unknown" } else { version })
+    if problem.is_empty() {
+        out.push_str(r#","status":"ready","auth":{"status":"unknown"}"#)
+    } else {
+        let is_signin = problem == spec.sign_in_message
+        out.push_str(if is_signin {
+            r#","status":"warning","auth":{"status":"unauthenticated"},"message":"#
+        } else {
+            r#","status":"error","auth":{"status":"unknown"},"message":"#
+        })
+        std.json.push_str(mut out, problem)
+    }
+    out.push_str(r#","checkedAt":"#)
+    std.json.push_str(mut out, now)
+    out.push_str(r#","models":"#)
+    out.push_str(models)
+    out.push_str(r#","slashCommands":[],"skills":[]}"#)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Looks up the agent's binary on `PATH` without spawning any process.
+pub fn find_profile_binary(profile: Profile) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let spec = agent_spec(profile)
+    if spec.command.is_empty() { return .None }
+    std.sys.which(spec.command, .AllowScripts)
+}
+
+/// Builds a provider entry JSON without starting the ACP server.
+/// If the binary is absent from `PATH`, returns an unavailable snapshot without spawning any process.
+pub fn discover_provider_entry(
+    profile: Profile,
+    now: str,
+    home: str,
+    cached_options_json: str,
+    problem: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = find_profile_binary(profile) else {
+        return provider_entry(profile, false, "", now, home, "[]", "")
+    }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--version")
+    let out: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 4096u64)
+    let version = match out {
+        .Some(o) if o.status is .Code(0) => parse_cli_version(profile, std.sys.decode_utf8_lossy(o.stdout)),
+        _ => "unknown",
+    }
+    provider_entry(profile, true, version, now, home, cached_options_json, problem)
+}

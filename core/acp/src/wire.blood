@@ -32,12 +32,11 @@ priv fn refusal_line(rpc: str, message: str) -> str {
 }
 
 priv fn initialize_line(id: u64, profile: Profile, file_reads: bool) -> str {
-    let caps = match profile {
-        .Antigravity => antigravity_client_caps(file_reads),
-        .Generic => {
-            let read = if file_reads { "true" } else { "false" }
-            "{\"fs\":{\"readTextFile\":$read,\"writeTextFile\":false},\"terminal\":false}"
-        },
+    let caps = if profile is .Antigravity {
+        antigravity_client_caps(file_reads)
+    } else {
+        let read = if file_reads { "true" } else { "false" }
+        "{\"fs\":{\"readTextFile\":$read,\"writeTextFile\":false},\"terminal\":false}"
     }
     request_line(id, "initialize", "{\"protocolVersion\":2,\"clientCapabilities\":$caps,\"clientInfo\":{\"name\":\"blood\",\"title\":\"Blood\",\"version\":\"0.0.1\"}}")
 }
@@ -46,16 +45,20 @@ priv fn authenticate_line(id: u64, method_id: str) -> str {
     request_line(id, "authenticate", "{\"methodId\":${json_string(method_id)}}")
 }
 
-priv fn new_session_line(id: u64, cwd: str) -> str {
-    request_line(id, "session/new", "{\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+priv fn mcp_or_empty(mcp: str) -> str {
+    if mcp.is_empty() { "[]" } else { mcp.clone() }
 }
 
-priv fn resume_session_line(id: u64, session_id: str, cwd: str) -> str {
-    request_line(id, "session/resume", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+priv fn new_session_line(id: u64, cwd: str, mcp: str) -> str {
+    request_line(id, "session/new", "{\"cwd\":${json_string(cwd)},\"mcpServers\":${mcp_or_empty(mcp)}}")
 }
 
-priv fn load_session_line(id: u64, session_id: str, cwd: str) -> str {
-    request_line(id, "session/load", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":[]}")
+priv fn resume_session_line(id: u64, session_id: str, cwd: str, mcp: str) -> str {
+    request_line(id, "session/resume", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":${mcp_or_empty(mcp)}}")
+}
+
+priv fn load_session_line(id: u64, session_id: str, cwd: str, mcp: str) -> str {
+    request_line(id, "session/load", "{\"sessionId\":${json_string(session_id)},\"cwd\":${json_string(cwd)},\"mcpServers\":${mcp_or_empty(mcp)}}")
 }
 
 priv fn set_mode_line(id: u64, session_id: str, mode_id: str) -> str {

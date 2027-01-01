@@ -1,0 +1,95 @@
+/// Runs the scheduled tasks: when one is due it becomes a message in a chat, like one the user sends.
+namespace coreapp
+
+/// The clock can be set, and the computer can sleep, so a far task is looked at again this often.
+const LOOK_NS: u64 = 60_000_000_000u64
+
+pub linear struct Planned {
+    priv tasks: tasks.Tasks,
+    /// Runs whose script decides first whether they go on.
+    priv asking: Vec<tasks.Launch>,
+    /// Chats where the task waits behind a turn that is still running.
+    priv behind: Set<str>,
+}
+
+pub fn Planned.open(data: str) -> Planned needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    Planned { tasks: tasks.Tasks.open(std.path.join(data, "tasks.db"), wall_ms())?, asking: [], behind: Set.new() }
+}
+
+pub fn Planned.close(move p: Planned) needs { std.sys.Fs } {
+    let Planned { tasks: all, .. } = move p
+    all.close()
+}
+
+pub fn Planned.request(mut p: Planned, conn: u64, id: u64, tag: str, payload: str, hub: link.Hub) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match p.tasks.request(conn, id, tag, payload, wall_ms()) {
+        .Value(v) => hub.succeed(conn, id, v),
+        .Open(v) => hub.chunk(conn, id, v),
+        .Failed(e) => hub.fail(conn, id, e),
+    }
+    p.tell(hub)
+}
+
+pub fn Planned.leave(mut p: Planned, conn: u64, id: u64) { p.tasks.leave(conn, id) }
+
+pub fn Planned.leave_all(mut p: Planned, conn: u64) { p.tasks.leave_all(conn) }
+
+/// When to look again, or 0.
+pub fn Planned.deadline(p: Planned) -> u64 needs { std.sys.Clock } {
+    let due: u64 = p.tasks.deadline()
+    if due == 0u64 { return 0u64 }
+    let now: u64 = wall_ms().to_u64()
+    let left: u64 = if due > now { (due - now) * 1_000_000u64 } else { 0u64 }
+    std.sys.Clock.now() + if left < LOOK_NS { left } else { LOOK_NS }
+}
+
+/// Starts what is due.
+pub fn Planned.on_time(mut p: Planned, mut chats: Chats, hub: link.Hub, jobs: std.sync.Sink<Job>, long_jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let due: u64 = p.tasks.deadline()
+    if due == 0u64 || due > wall_ms().to_u64() { return }
+    let ready: Vec<tasks.Launch> = try { p.tasks.due(wall_ms())? } catch { _ => [] }
+    for launch in ready {
+        if launch.gate_script is .Some(script) {
+            p.asking.push(launch.clone())
+            let _ = long_jobs.send(Job.Gate { run: launch.run_id.clone(), script: script.clone(), cwd: chats.folder_of(launch.project_id) })
+        } else {
+            p.start(launch, mut chats, hub, jobs)
+        }
+    }
+    p.tell(hub)
+}
+
+/// The script of a task answered.
+pub fn Planned.gated(mut p: Planned, run: str, passed: bool, error: str, mut chats: Chats, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let found: Option<tasks.Launch> = .None
+    for launch in p.asking { if launch.run_id == run { found = .Some(launch.clone()) } }
+    p.asking.retain { l => l.run_id != run }
+    let .Some(launch) = found else { return }
+    if passed { p.start(launch, mut chats, hub, jobs) } else { let _ = try p.tasks.gate_skipped(run, error, wall_ms()) }
+    p.tell(hub)
+}
+
+priv fn Planned.start(mut p: Planned, launch: tasks.Launch, mut chats: Chats, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let busy: bool = chats.is_busy(launch.thread_id ?? "") && launch.payload.contains("\"explicitQueue\":true")
+    let (thread, error) = match chats.command(launch.tag, launch.payload, hub, jobs) {
+        .Ok(body) => (if launch.thread_id is .Some(known) { known.clone() } else { text_field(body, "threadId") }, ""),
+        .Err(why) => ("", why),
+    }
+    if busy && error.is_empty() { let _ = p.behind.insert(thread.clone()) }
+    let _ = try p.tasks.started_with(launch.run_id, thread, busy, error, wall_ms())
+}
+
+/// A turn in `thread` is over.
+pub fn Planned.ended(mut p: Planned, thread: str, outcome: shape.Outcome, error: str, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
+    if p.behind.remove(thread) { return }
+    let _ = try p.tasks.ended_with(thread, outcome, error, wall_ms())
+    p.tell(hub)
+}
+
+pub fn Planned.thread_deleted(mut p: Planned, thread: str, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = p.behind.remove(thread)
+    let _ = try p.tasks.thread_deleted(thread, wall_ms())
+    p.tell(hub)
+}
+
+priv fn Planned.tell(mut p: Planned, hub: link.Hub) { for (conn, id, values) in p.tasks.changes() { hub.chunk(conn, id, values) } }

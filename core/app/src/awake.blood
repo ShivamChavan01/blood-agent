@@ -1,0 +1,63 @@
+/// Keeps the computer from going to sleep while agents work.
+namespace coreapp
+
+/// Agents often start again right after they stop, so the hold is let go a little later.
+const LET_GO_AFTER_NS: u64 = 60_000_000_000u64
+
+pub linear struct Awake {
+    priv holder: Option<std.sys.IoChild>,
+    /// When to let go, or 0.
+    priv until: u64,
+    /// This computer has no way to do it, so it isn't tried again.
+    priv cannot: bool,
+}
+
+pub fn Awake.new() -> Awake { Awake { holder: .None, until: 0u64, cannot: false } }
+
+pub fn Awake.deadline(a: Awake) -> u64 { a.until }
+
+/// Called after every event. `working` says whether the computer has to stay awake now.
+pub fn Awake.want(mut a: Awake, working: bool, now: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if working {
+        a.until = 0u64
+        if a.holder.is_none() && !a.cannot { a.hold() }
+        return
+    }
+    if a.holder.is_none() { return }
+    if a.until == 0u64 { a.until = now + LET_GO_AFTER_NS }
+    if now >= a.until { a.let_go() }
+}
+
+/// The hold lasts as long as our end of the pipe is open, so it also ends when this program dies.
+priv fn Awake.hold(mut a: Awake) needs { std.sys.Process, std.sys.Fs } {
+    let cmd: std.sys.Command = std.sys.command("systemd-inhibit")
+    for word in ["--what=sleep", "--who=Blood", "--why=Agents are working", "--mode=block", "cat"] { std.sys.arg(mut cmd, word) }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try { Result.Ok(std.sys.spawn_io(cmd, options)?) } catch { e => Result.Err(e) }
+    match move started {
+        .Ok(child) => {
+            match std.mem.replace(mut a.holder, .Some(move child)) {
+                .Some(old) => std.sys.IoChild.abort(move old),
+                .None => (),
+            }
+        },
+        .Err(_) => a.cannot = true,
+    }
+}
+
+priv fn Awake.let_go(mut a: Awake) needs { std.sys.Process, std.sys.Fs } {
+    a.until = 0u64
+    match std.mem.replace(mut a.holder, .None) {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => (),
+    }
+}
+
+pub fn Awake.close(move a: Awake) needs { std.sys.Process, std.sys.Fs } {
+    let Awake { holder, .. } = move a
+    match move holder {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => (),
+    }
+}

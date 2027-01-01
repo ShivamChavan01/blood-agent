@@ -1,0 +1,656 @@
+/// Attachments and images: file picker, HTTP upload/download on a background thread,
+/// off-thread decode + resize via `pkg/image`, GPU upload, and eviction when leaving the view.
+namespace window
+
+const ATT_MAX_W: u32 = 320
+const ATT_MAX_H: u32 = 220
+const ATT_BOX_H: f32 = 172.0
+const ATT_CHIP_H: f32 = 28.0
+const THUMB_MAX: u32 = 56
+const MAX_HTTP_BYTES: u64 = 33_554_432
+
+struct AttachRef {
+    id: str,
+    att_type: str,
+    name: str,
+    mime: str,
+    size: u64,
+}
+
+enum MediaMsg {
+    OpenPicker,
+    BrowseDir(str),
+    UpDir,
+    PickFile(str),
+    RemovePending(u64),
+}
+
+struct PickerEntry {
+    name: str,
+    path: str,
+    is_dir: bool,
+}
+
+struct PendingAttach {
+    local_id: u64,
+    name: str,
+    path: str,
+    att_type: str,
+    mime: str,
+    size: u64,
+    attachment_id: str = "",
+    ready: bool = false,
+    failed: bool = false,
+    error: str = "",
+    thumb: ui.ImageId = ui.ImageId.none(),
+    thumb_w: u32 = 0,
+    thumb_h: u32 = 0,
+}
+
+@derive(Copy, Eq)
+enum TexState { WantUrl, Loading, Ready, Failed }
+
+struct TexSlot {
+    gpu: ui.ImageId = ui.ImageId.none(),
+    w: u32 = 0,
+    h: u32 = 0,
+    state: TexState = .WantUrl,
+}
+
+enum MediaOrder {
+    ListDir(str),
+    StatPick(str),
+    Upload { local_id: u64, path: str, relative_url: str, mime: str },
+    Preview { local_id: u64, path: str },
+    Fetch { id: str, relative_url: str },
+    /// A settings page call that is HTTP, not the chat socket: pairing and signed-in devices.
+    Http { of: u64, method: str, path: str, body: str },
+    Stop,
+}
+
+enum MediaNews {
+    DirListed { dir: str, entries: Vec<PickerEntry> },
+    FileStatted { path: str, name: str, size: u64 },
+    Thumb { local_id: u64, rgba: Vec<u8>, w: u32, h: u32 },
+    Uploaded { local_id: u64, ok: bool, err: str },
+    Decoded { id: str, rgba: Vec<u8>, w: u32, h: u32 },
+    FetchFailed { id: str },
+    Http { of: u64, status: u16, body: str },
+}
+
+linear struct MediaLink {
+    url: str,
+    cookie: str,
+    orders: std.sync.Channel<MediaOrder>,
+    news: std.sync.Sink<MediaNews>,
+    host: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+struct MediaState {
+    pending: Vec<PendingAttach> = [],
+    next_local: u64 = 1,
+    textures: Map<str, TexSlot> = Map.new(),
+    pending_thumbs: Vec<(u64, Vec<u8>, u32, u32)> = [],
+    pending_decoded: Vec<(str, Vec<u8>, u32, u32)> = [],
+    to_free: Vec<ui.ImageId> = [],
+    upload_reqs: Map<u64, u64> = Map.new(),
+    url_reqs: Map<u64, str> = Map.new(),
+    orders: Vec<MediaOrder> = [],
+    file_dir: str = "",
+    file_entries: Vec<PickerEntry> = [],
+}
+
+fn MediaLink.release(move l: MediaLink) {
+    let MediaLink { orders, news, host, .. } = move l
+    std.sync.Channel.release(move orders)
+    news.release()
+    std.sync.Shared.release_atomic(move host)
+}
+
+fn is_image_name(name: view str) -> bool {
+    let l = lower_ascii(name)
+    l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".webp") || l.ends_with(".gif") || l.ends_with(".bmp") || l.ends_with(".qoi")
+}
+
+fn mime_of_name(name: view str) -> str {
+    let l = lower_ascii(name)
+    if l.ends_with(".png") { "image/png" }
+    else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" }
+    else if l.ends_with(".webp") { "image/webp" }
+    else if l.ends_with(".gif") { "image/gif" }
+    else if l.ends_with(".bmp") { "image/bmp" }
+    else if l.ends_with(".qoi") { "image/qoi" }
+    else if l.ends_with(".txt") || l.ends_with(".md") || l.ends_with(".log") { "text/plain" }
+    else if l.ends_with(".json") { "application/json" }
+    else if l.ends_with(".pdf") { "application/pdf" }
+    else { "application/octet-stream" }
+}
+
+fn fit_box(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 { return (1, 1) }
+    if src_w <= max_w && src_h <= max_h { return (src_w, src_h) }
+    let sw = src_w.to_f32()
+    let sh = src_h.to_f32()
+    let s = std.num.min(max_w.to_f32() / sw, max_h.to_f32() / sh)
+    let w = std.num.max((sw * s).to_u32(), 1u32)
+    let h = std.num.max((sh * s).to_u32(), 1u32)
+    (w, h)
+}
+
+fn parse_attach_refs(c: std.json.Cursor) -> Vec<AttachRef> {
+    let out: Vec<AttachRef> = []
+    let _ = try {
+        let .Some(list) = c.get_field("attachments")? else { return out }
+        if list.kind()? != .Array { return out }
+        let arr = list
+        while arr.next_elem()? is .Some(a) {
+            let id = text_of(a, "id")
+            if id.is_empty() { continue }
+            out.push(AttachRef {
+                id,
+                att_type: text_of(a, "type"),
+                name: text_of(a, "name"),
+                mime: text_of(a, "mimeType"),
+                size: a.u64_or("sizeBytes", 0)?,
+            })
+        }
+    }
+    out
+}
+
+fn port_of_url(url: view str) -> u16 {
+    let at = (try url.find(":")).ok() ?? return 80u16
+    let p = (try std.num.parse_u64(url[at + 1..url.len()].clone())).ok() ?? 80
+    p.to_u16()
+}
+
+priv fn http_exchange(url: str, cookie: str, method: str, path: str, content_type: str, body: [u8]) -> Result<(u16, Vec<u8>), str> needs { std.sys.Net } {
+    let port = port_of_url(url)
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch { e => return .Err(std.text.show(e)) }
+    defer std.sys.Net.close_quiet(move fd)
+    let head = "$method $path HTTP/1.1\r\nHost: $url\r\nOrigin: http://$url\r\nCookie: $cookie\r\nConnection: close\r\n"
+    if !content_type.is_empty() { head.push("Content-Type: $content_type\r\n") }
+    if body.len > 0 || method == "POST" || method == "PUT" { head.push("Content-Length: ${body.len}\r\n") }
+    head.push("\r\n")
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head).view_of())?
+        if body.len > 0 { std.sys.Net.send(fd, body)? }
+        true
+    } catch { e => return .Err(std.text.show(e)) }
+    let _ = sent
+    let raw = std.bytes.Bytes.new()
+    loop {
+        if raw.len() >= MAX_HTTP_BYTES { break }
+        let got = (try std.sys.Net.recv_upto(fd, mut raw, 65_536)).ok() ?? break
+        if got == 0 { break }
+    }
+    let reply = try { http.parse_reply_bounded(raw.view_of(), false, MAX_HTTP_BYTES)? } catch { _ => return .Err("Bad HTTP reply.") }
+    .Ok((reply.status, reply.body))
+}
+
+priv fn decode_fit(bytes: [u8], max_w: u32, max_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let img = (try image.decode(bytes, image.Caps.default())).ok() ?? return .None
+    let (tw, th) = fit_box(img.w, img.h, max_w, max_h)
+    if tw == img.w && th == img.h {
+        return .Some((move img.pixels, img.w, img.h))
+    }
+    let small = (try image.resize(img, tw, th)).ok() ?? return .None
+    .Some((move small.pixels, small.w, small.h))
+}
+
+/// Background worker for HTTP attachment upload/download and off-thread image decode/resize.
+fn media_thread(move l: MediaLink) needs { std.sys.Fs, std.sys.Net, WakeSys } {
+    let MediaLink { url, cookie, orders, news, host } = move l
+    loop {
+        let .Some(order) = (try orders.recv()).ok() else { break }
+        match move order {
+            .Http { of, method, path, body } => {
+                let bytes = std.bytes.of_str(body)
+                match http_exchange(url, cookie, method, path, "application/json", bytes.view_of()) {
+                    .Ok((status, reply)) => {
+                        let _ = news.send(MediaNews.Http { of, status, body: std.text.from_utf8_lossy(reply.view_of()) })
+                    }
+                    .Err(why) => {
+                        let _ = news.send(MediaNews.Http { of, status: 0, body: why })
+                    }
+                }
+                wake(host)
+            }
+            .Stop => break,
+            .ListDir(target) => {
+                let out: Vec<PickerEntry> = []
+                if (try std.sys.Fs.list(target)).ok() is .Some(list) {
+                    for de in list {
+                        if de.name.starts_with(".") { continue }
+                        let full = std.path.join(target, de.name)
+                        let is_dir = de.kind is std.sys.FileKind.Dir
+                        out.push(PickerEntry { name: de.name.clone(), path: full, is_dir })
+                    }
+                }
+                out.sort_by { a, b =>
+                    if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } }
+                    else { std.text.cmp(a.name, b.name) }
+                }
+                let _ = news.send(MediaNews.DirListed { dir: target, entries: out })
+                wake(host)
+            }
+            .StatPick(path) => {
+                let name = (try std.path.file_name(path)).ok() ?? path
+                let size: u64 = (try std.sys.Fs.stat(path)).ok().map { move st => st.len } ?? 0
+                let _ = news.send(MediaNews.FileStatted { path, name, size })
+                wake(host)
+            }
+            .Preview { local_id, path } => {
+                if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+                    if decode_fit(bytes.view_of(), THUMB_MAX, THUMB_MAX) is .Some((rgba, w, h)) {
+                        let _ = news.send(MediaNews.Thumb { local_id, rgba, w, h })
+                        wake(host)
+                    }
+                }
+            }
+            .Upload { local_id, path, relative_url, mime } => {
+                let raw: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(path)?) } catch { e => Result.Err(e) }
+                let bytes = match move raw {
+                    .Ok(b) => b,
+                    .Err(e) => {
+                        let _ = news.send(MediaNews.Uploaded { local_id, ok: false, err: std.text.show(e) })
+                        wake(host)
+                        continue
+                    }
+                }
+                match http_exchange(url, cookie, "POST", relative_url, mime, bytes.view_of()) {
+                    .Ok((status, _)) => {
+                        let ok = status >= 200u16 && status < 300u16
+                        let _ = news.send(MediaNews.Uploaded { local_id, ok, err: if ok { "" } else { "Upload refused ($status)." } })
+                    }
+                    .Err(why) => {
+                        let _ = news.send(MediaNews.Uploaded { local_id, ok: false, err: why })
+                    }
+                }
+                wake(host)
+            }
+            .Fetch { id, relative_url } => {
+                let empty: Vec<u8> = []
+                let got = http_exchange(url, cookie, "GET", relative_url, "", empty.view_of())
+                match move got {
+                    .Ok((status, bytes)) => {
+                        if status >= 200u16 && status < 300u16 {
+                            if decode_fit(bytes.view_of(), ATT_MAX_W, ATT_MAX_H) is .Some((rgba, w, h)) {
+                                let _ = news.send(MediaNews.Decoded { id, rgba, w, h })
+                            } else {
+                                let _ = news.send(MediaNews.FetchFailed { id })
+                            }
+                        } else {
+                            let _ = news.send(MediaNews.FetchFailed { id })
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = news.send(MediaNews.FetchFailed { id })
+                    }
+                }
+                wake(host)
+            }
+        }
+    }
+    std.sync.Channel.release(move orders)
+    news.release()
+    std.sync.Shared.release_atomic(move host)
+}
+
+fn State.take_media(mut s: State, move n: MediaNews) {
+    match move n {
+        .DirListed { dir, entries } => {
+            s.media.file_dir = dir
+            s.media.file_entries = entries
+        }
+        .FileStatted { path, name, size } => {
+            let is_img = is_image_name(name)
+            let att_type = if is_img { "image" } else { "file" }
+            let mime = mime_of_name(name)
+            let local_id = s.media.next_local
+            s.media.next_local += 1
+            s.media.pending.push(PendingAttach { local_id, name: name.clone(), path: path.clone(), att_type: att_type.clone(), mime: mime.clone(), size })
+            if is_img {
+                s.media.orders.push(.Preview { local_id, path })
+            }
+            let payload = "{\"type\":${std.json.encode(att_type)},\"name\":${std.json.encode(name)},\"mimeType\":${std.json.encode(mime)},\"sizeBytes\":$size}"
+            let of = s.order("attachments.createUploadUrl", payload)
+            s.media.upload_reqs.insert(of, local_id)
+            s.jobs.insert(of, .UploadUrl)
+        }
+        .Thumb { local_id, rgba, w, h } => {
+            // Drop thumbnail if the user already removed the pending attachment.
+            let keep = false
+            for p in s.media.pending { if p.local_id == local_id { keep = true; break } }
+            if keep { s.media.pending_thumbs.push((local_id, move rgba, w, h)) }
+        }
+        .Http { of, status, body } => {
+            if s.pages.at == .Settings && of == s.pages.settings.http {
+                if status >= 200u16 && status < 300u16 { s.take_http(body) }
+                else { s.pages.settings.why = if body.is_empty() { "The core refused this." } else { body } }
+            }
+        }
+        .Uploaded { local_id, ok, err } => {
+            for p in mut s.media.pending {
+                if p.local_id == local_id {
+                    p.ready = ok
+                    p.failed = !ok
+                    p.error = err
+                    break
+                }
+            }
+            if !ok { s.note = "Could not upload attachment." }
+        }
+        .Decoded { id, rgba, w, h } => {
+            if s.media.textures.contains(id) {
+                s.media.pending_decoded.push((id, move rgba, w, h))
+            }
+        }
+        .FetchFailed { id } => {
+            if s.media.textures.get_view(id) is .Some(slot) {
+                s.media.textures.insert(id, TexSlot { gpu: slot.gpu, w: slot.w, h: slot.h, state: .Failed })
+            }
+        }
+    }
+}
+
+fn State.take_upload_url(mut s: State, of: u64, value: str) {
+    let .Some(local_id) = s.media.upload_reqs.remove(of) else { return }
+    let att_id = ""
+    let rel_url = ""
+    let bytes = std.bytes.of_str(value)
+    let _ = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        att_id = cur.str_or("attachmentId", "")?
+        rel_url = cur.str_or("relativeUrl", "")?
+    }
+    if att_id.is_empty() || rel_url.is_empty() {
+        for p in mut s.media.pending { if p.local_id == local_id { p.failed = true; break } }
+        return
+    }
+    let path = ""
+    let mime = ""
+    for p in mut s.media.pending {
+        if p.local_id == local_id {
+            p.attachment_id = att_id
+            path = p.path.clone()
+            mime = p.mime.clone()
+            break
+        }
+    }
+    if !path.is_empty() {
+        s.media.orders.push(.Upload { local_id, path, relative_url: rel_url, mime })
+    }
+}
+
+fn State.take_asset_url(mut s: State, of: u64, value: str) {
+    let .Some(att_id) = s.media.url_reqs.remove(of) else { return }
+    if !s.media.textures.contains(att_id) { return }
+    let rel_url = ""
+    let bytes = std.bytes.of_str(value)
+    let _ = try { rel_url = std.json.Cursor.new(bytes.view_of()).str_or("relativeUrl", "")? }
+    if rel_url.is_empty() {
+        s.media.textures.insert(att_id, TexSlot { state: .Failed })
+        return
+    }
+    s.media.orders.push(.Fetch { id: att_id, relative_url: rel_url })
+}
+
+fn State.attach_h(s: State) -> f32 { if s.media.pending.len() > 0 { 68.0 } else { 0.0 } }
+
+fn State.attach_pending_json(s: State) -> str {
+    if s.media.pending.len() == 0 { return "[]" }
+    let parts: Vec<str> = []
+    for p in s.media.pending {
+        if !p.ready || p.attachment_id.is_empty() { continue }
+        parts.push("{\"type\":${std.json.encode(p.att_type)},\"id\":${std.json.encode(p.attachment_id)},\"name\":${std.json.encode(p.name)},\"mimeType\":${std.json.encode(p.mime)},\"sizeBytes\":${p.size}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn State.has_uploading(s: State) -> bool {
+    for p in s.media.pending { if !p.ready && !p.failed { return true } }
+    false
+}
+
+fn State.clear_pending_media(mut s: State) {
+    for p in s.media.pending {
+        if !p.thumb.is_none() { s.media.to_free.push(p.thumb) }
+    }
+    s.media.pending = []
+}
+
+fn State.release_chat_media(mut s: State) {
+    for id in s.media.textures.keys_view() {
+        if s.media.textures.get_view(id) is .Some(slot) && !slot.gpu.is_none() {
+            s.media.to_free.push(slot.gpu)
+        }
+    }
+    s.media.textures = Map.new()
+    s.media.pending_decoded = []
+    s.media.url_reqs = Map.new()
+}
+
+fn State.sync_media(mut s: State, handle: u64) needs { ui.WindowHost } {
+    if handle == 0 { return }
+    // Free any released GPU textures first.
+    let frees = std.mem.replace(mut s.media.to_free, [])
+    for img in frees {
+        if !img.is_none() && !img.is_external() {
+            let _ = ui.WindowHost.release_image(handle, img.raw.to_u64())
+        }
+    }
+    // Upload pending attachment thumbnails.
+    let thumbs = std.mem.replace(mut s.media.pending_thumbs, [])
+    for (local_id, rgba, w, h) in move thumbs {
+        let gpu = ui.ImageId { raw: ui.WindowHost.image(handle, 0u64, rgba.view_of(), w.to_u64(), h.to_u64()).to_u32() }
+        let used = false
+        for p in mut s.media.pending {
+            if p.local_id == local_id {
+                if !p.thumb.is_none() { let _ = ui.WindowHost.release_image(handle, p.thumb.raw.to_u64()) }
+                p.thumb = gpu
+                p.thumb_w = w
+                p.thumb_h = h
+                used = true
+                break
+            }
+        }
+        if !used && !gpu.is_none() { let _ = ui.WindowHost.release_image(handle, gpu.raw.to_u64()) }
+    }
+    // Upload decoded message pictures.
+    let decoded = std.mem.replace(mut s.media.pending_decoded, [])
+    for (id, rgba, w, h) in move decoded {
+        if !s.media.textures.contains(id) { continue }
+        let gpu = ui.ImageId { raw: ui.WindowHost.image(handle, 0u64, rgba.view_of(), w.to_u64(), h.to_u64()).to_u32() }
+        if s.media.textures.get_view(id) is .Some(old) && !old.gpu.is_none() {
+            let _ = ui.WindowHost.release_image(handle, old.gpu.raw.to_u64())
+        }
+        s.media.textures.insert(id, TexSlot { gpu, w, h, state: .Ready })
+    }
+    // Track which image attachments are currently in view (with a small scroll buffer).
+    let visible: Set<str> = Set.new()
+    let lo = s.scroll - 160.0
+    let hi = s.scroll + s.feed_h() + 160.0
+    for i in 0..s.items.len() {
+        if i >= s.tops.len() { break }
+        if s.items[i].attachments.len() == 0 { continue }
+        let top = s.tops[i]
+        let bot = top + tall_of(s.items[i])
+        if bot < lo || top > hi { continue }
+        for att in s.items[i].attachments {
+            if att.att_type != "image" { continue }
+            let _ = visible.insert(att.id.clone())
+            if !s.media.textures.contains(att.id) {
+                s.media.textures.insert(att.id.clone(), TexSlot { state: .WantUrl })
+                let payload = "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${std.json.encode(att.id)}}}"
+                let of = s.order("assets.createUrl", payload)
+                s.media.url_reqs.insert(of, att.id.clone())
+                s.jobs.insert(of, .AssetUrl)
+            }
+        }
+    }
+    // Evict and free GPU textures that scrolled out of view.
+    let drop_ids: Vec<str> = []
+    for id in s.media.textures.keys_view() {
+        if !visible.contains(id) { drop_ids.push(id.clone()) }
+    }
+    for id in drop_ids {
+        if s.media.textures.remove(id) is .Some(slot) && !slot.gpu.is_none() {
+            let _ = ui.WindowHost.release_image(handle, slot.gpu.raw.to_u64())
+        }
+    }
+}
+
+fn State.release_all_media(mut s: State, handle: u64) needs { ui.WindowHost } {
+    s.clear_pending_media()
+    s.release_chat_media()
+    if handle != 0 {
+        for img in std.mem.replace(mut s.media.to_free, []) {
+            if !img.is_none() && !img.is_external() {
+                let _ = ui.WindowHost.release_image(handle, img.raw.to_u64())
+            }
+        }
+    }
+}
+
+priv fn State.list_picker_dir(mut s: State, dir: view str) {
+    let target = if dir.is_empty() {
+        let cwd = s.active_cwd()
+        if cwd.is_empty() { "/" } else { cwd }
+    } else {
+        dir.to_owned()
+    }
+    s.media.file_dir = target.clone()
+    s.media.orders.push(.ListDir(target))
+}
+
+fn State.on_media(mut s: State, move msg: MediaMsg, mut cmds: ui.Cmds<Msg>) {
+    let box = ui.key("root").child("main").child("chat").child("foot").child("box").child("type")
+    match move msg {
+        .OpenPicker => {
+            s.menu = .Files
+            s.list_picker_dir(s.media.file_dir.clone())
+        }
+        .BrowseDir(dir) => { s.list_picker_dir(dir) }
+        .UpDir => {
+            let parent = (try std.path.parent(s.media.file_dir)).ok() ?? "/"
+            s.list_picker_dir(parent)
+        }
+        .PickFile(path) => {
+            s.menu = .None
+            s.media.orders.push(.StatPick(path))
+            cmds.focus(box)
+        }
+        .RemovePending(local_id) => {
+            let kept: Vec<PendingAttach> = []
+            for p in move std.mem.take(mut s.media.pending) {
+                if p.local_id == local_id {
+                    if !p.thumb.is_none() { s.media.to_free.push(p.thumb) }
+                } else {
+                    kept.push(move p)
+                }
+            }
+            s.media.pending = kept
+            cmds.focus(box)
+        }
+    }
+}
+
+/// Extra vertical height needed below a user message bubble for its attachments.
+fn item_attach_h(item: Item) -> f32 {
+    if item.who != .User || item.attachments.len() == 0 { return 0.0 }
+    let h: f32 = 8.0
+    for att in item.attachments {
+        h += if att.att_type == "image" { ATT_BOX_H + 8.0 } else { ATT_CHIP_H + 6.0 }
+    }
+    h
+}
+
+/// Draws pending attachment previews right above the message input box.
+fn draw_pending_attachments(s: State, l: Looks, mut v: ui.View<Msg>) {
+    if s.media.pending.len() == 0 { return }
+    let card = v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 10.0, pad: ui.Insets.xy(6.0, 4.0) })
+    v.row("atts", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(s.attach_h()), align: .Center, gap: 8.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        for i in 0..s.media.pending.len() {
+            let p = s.media.pending[i]
+            v.row_ix(i, ui.Box { h: .Fixed(56.0), align: .Center, gap: 8.0, style: card }) { mut v =>
+                if !p.thumb.is_none() {
+                    let (dw, dh) = fit_box(p.thumb_w, p.thumb_h, 46u32, 46u32)
+                    v.image("th", ui.Size { w: dw.to_f32(), h: dh.to_f32() }, p.thumb)
+                } else {
+                    let badge = v.style(ui.Style { bg: .Some(rgb(HOT)), radius: 6.0 })
+                    v.rect("ph", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), style: badge })
+                }
+                v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("n", p.name, l.body)
+                    let st = if p.failed { "Failed" } else if p.ready { "Ready" } else { "Uploading..." }
+                    v.text("st", st, l.small)
+                }
+                v.button_styled("rm", "x", l.chip, .MediaAct(.RemovePending(p.local_id)))
+            }
+        }
+    }
+}
+
+/// Draws the file chooser modal (built-in directory browser showing folders and files).
+fn draw_file_picker(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 560.0) / 2.0, 10.0), top: 90.0 } }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(560.0), h: .Fixed(460.0), style: l.panel, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.on_click(.MediaAct(.BrowseDir(s.media.file_dir.clone())))
+            v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("t", "Choose a file to attach", l.title)
+                v.space()
+                v.button_styled("up", "Up", l.chip, .MediaAct(.UpDir))
+            }
+            v.text_box("dir", s.media.file_dir, .Fill, .Fixed(20.0), l.small)
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..s.media.file_entries.len() {
+                    let e = s.media.file_entries[i]
+                    let label = if e.is_dir { "${e.name}/" } else { e.name.clone() }
+                    let msg = if e.is_dir { Msg.MediaAct(.BrowseDir(e.path.clone())) } else { Msg.MediaAct(.PickFile(e.path.clone())) }
+                    choice_row(i, label, if e.is_dir { "folder" } else { "" }, false, move msg, l, mut v)
+                }
+            }
+            v.row("do", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                v.button_styled("no", "Cancel", l.button, .Menu(.None))
+            }
+        }
+    }
+}
+
+/// Draws attachment images / file chips below a user message bubble inside the chat feed.
+fn draw_item_attachments(s: State, i: u64, l: Looks, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    if item.who != .User || item.attachments.len() == 0 { return }
+    let y = item.laid.h + 8.0
+    for k in 0..item.attachments.len() {
+        let att = item.attachments[k]
+        if att.att_type == "image" {
+            let slot_opt = s.media.textures.get_view(att.id)
+            if slot_opt is .Some(slot) && slot.state == .Ready && !slot.gpu.is_none() {
+                let (dw, dh) = fit_box(slot.w, slot.h, ATT_MAX_W, 160u32)
+                let x = std.num.max(s.chat_w - dw.to_f32(), 0.0)
+                v.col_at("att", k, ui.Box { h: .Fixed(0.0), pad: ui.Insets { left: x, top: y } }) { mut v =>
+                    v.image("img", ui.Size { w: dw.to_f32(), h: dh.to_f32() }, slot.gpu)
+                }
+            } else {
+                let label = if slot_opt is .Some(slot) && slot.state == .Failed { "Image failed: ${att.name}" } else { "Loading ${att.name}..." }
+                let ph = v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+                v.col_at("att", k, ui.Box { h: .Fixed(0.0), pad: ui.Insets { left: std.num.max(s.chat_w - 220.0, 0.0), top: y } }) { mut v =>
+                    v.row("ph", ui.Box { w: .Fixed(220.0), h: .Fixed(120.0), align: .Center, justify: .Center, style: ph }) { mut v =>
+                        v.text("t", label, l.small)
+                    }
+                }
+            }
+            y += ATT_BOX_H + 8.0
+        } else {
+            let chip = v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets.xy(10.0, 4.0) })
+            v.col_at("att", k, ui.Box { h: .Fixed(0.0), pad: ui.Insets { left: std.num.max(s.chat_w - 220.0, 0.0), top: y } }) { mut v =>
+                v.row("fc", ui.Box { w: .Fixed(220.0), h: .Fixed(ATT_CHIP_H), align: .Center, style: chip }) { mut v =>
+                    v.text_box("t", att.name, .Fill, .Fixed(18.0), l.small)
+                }
+            }
+            y += ATT_CHIP_H + 6.0
+        }
+    }
+}

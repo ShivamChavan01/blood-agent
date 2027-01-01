@@ -1,0 +1,129 @@
+/// Unit tests for chat list actions, search, turn actions, media helpers, and completions.
+namespace window
+
+priv fn mk_chat(id: str, title: str, project: str, at: str) -> Chat {
+    Chat {
+        id: id.clone(), project: project.clone(), title: title.clone(), status: "completed", busy: false, asks: false, at: at.clone(),
+        choice: Choice { driver: "claudeAgent", model: "claude-opus-5-6" },
+        mode: "full-access", hidden: false, error: "",
+    }
+}
+
+test "unread marks clear when visitedAt catches up to completedAt" {
+    let c = mk_chat("c1", "Test", "p1", "2026-01-01T00:00:00Z")
+    c.completed_at = "2026-01-01T00:05:00Z"
+    assert chat_unread(c)
+    assert chat_dot_ink(c) == .Add
+    c.visited_at = "2026-01-01T00:04:00Z"
+    assert chat_unread(c)
+    c.visited_at = "2026-01-01T00:05:00Z"
+    assert !chat_unread(c)
+    assert chat_dot_ink(c) == .Body
+    c.busy = true
+    assert !chat_unread(c)
+    assert chat_dot_ink(c) == .Link
+    c.asks = true
+    assert chat_dot_ink(c) == .Warn
+}
+
+test "sidebar orders pinned on top, collapses folders, and groups settled at bottom" {
+    provide { ui.WindowHost } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.projects = [Project { id: "p1", title: "Alpha", root: "/tmp/a" }]
+        let a = mk_chat("a", "Normal", "p1", "2026-01-01T00:01:00Z")
+        let b = mk_chat("b", "Pinned one", "p1", "2026-01-01T00:00:30Z")
+        b.pinned = true
+        let c = mk_chat("c", "Done one", "p1", "2026-01-01T00:00:10Z")
+        c.settled = true
+        s.chats = [a, b, c]
+        s.tidy()
+        assert s.side.len() == 6
+        assert s.side[0] is .Section { .. }
+        assert s.side[1] is .Chat { id: "b", .. }
+        assert s.side[2] is .Folder { id: "p1", closed: false, .. }
+        assert s.side[3] is .Chat { id: "a", .. }
+        assert s.side[4] is .Folder { id: "__settled__", .. }
+        let _ = s.side_ui.collapsed.insert("p1")
+        s.tidy()
+        assert s.side.len() == 5
+    }
+}
+
+test "quick search filters titles case-insensitively and merges remote hits without duplicates" {
+    provide { ui.WindowHost } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.projects = [Project { id: "p1", title: "Demo", root: "/tmp/d" }]
+        s.chats = [mk_chat("c1", "Cache design", "p1", "2026-01-01T00:02:00Z"), mk_chat("c2", "Other", "p1", "2026-01-01T00:01:00Z")]
+        s.find.quick_query = "CACHE"
+        s.find.quick_local = [QuickHit { id: "c1", title: "Cache design" }]
+        s.find.quick_req = 42
+        s.take_search_threads(42, "{\"matches\":[{\"threadId\":\"c1\",\"snippet\":\"dup\"},{\"threadId\":\"c2\",\"snippet\":\"mentions cache\"}]}")
+        let hits = s.quick_hits()
+        assert hits.len() == 2
+        assert hits[0].id == "c1"
+        assert hits[1].id == "c2"
+        assert hits[1].snippet == "mentions cache"
+    }
+}
+
+test "step output expands and collapses and preserves fork/rewind lookup" {
+    provide { ui.WindowHost } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.open = "t1"
+        s.chats = [mk_chat("t1", "Chat", "p1", "2026-01-01T00:00:00Z")]
+        s.turns.runs = [RunInfo { id: "r1", ordinal: 1, status: "completed", checkpoint_id: "cp1" }]
+        s.turns.checkpoints = [CheckpointInfo { id: "cp1", scope_id: "sc1", run_id: "r1", ordinal: 1, status: "ready" }]
+        s.items = [Item { id: "i1", who: .Step, verb: "Ran", text: "ls", rev: 1, run_id: "r1", output: "a.txt\nb.txt" }]
+        s.lay(0)
+        s.stack(0)
+        let h_closed = s.items[0].laid.h
+        assert s.can_fork_item(0)
+        assert s.can_rewind_item(0)
+        s.toggle_step(0)
+        assert s.items[0].expanded
+        assert s.items[0].laid.h > h_closed
+        s.toggle_step(0)
+        assert !s.items[0].expanded
+        assert s.items[0].laid.h == h_closed
+    }
+}
+
+test "fit_box, mime detection, and attachment JSON parsing work" {
+    assert is_image_name("photo.PNG")
+    assert !is_image_name("notes.txt")
+    assert mime_of_name("a.webp") == "image/webp"
+    assert fit_box(640, 480, 320, 220) == (293u32, 220u32)
+    assert fit_box(100, 50, 320, 220) == (100u32, 50u32)
+    let bytes = std.bytes.of_str("{\"attachments\":[{\"id\":\"a1\",\"type\":\"image\",\"name\":\"pic.png\",\"mimeType\":\"image/png\",\"sizeBytes\":42}]}")
+    let atts = parse_attach_refs(std.json.Cursor.new(bytes.view_of()))
+    assert atts.len() == 1
+    assert atts[0].id == "a1"
+    assert atts[0].size == 42
+}
+
+test "trigger detection handles @ files, / commands, and Up recalls history" {
+    provide { ui.WindowHost } {
+        let .Some(t1) = find_trigger("/com", 4) else { assert false }
+        assert t1.0 == '/' && t1.1 == 0 && t1.2 == "com"
+        assert find_trigger("hi /com", 7).is_none()
+        let .Some(t2) = find_trigger("check @src/m", 12) else { assert false }
+        assert t2.0 == '@' && t2.1 == 6 && t2.2 == "src/m"
+
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.draft.place(400.0, mut s.ruler)
+        s.comp.remember("first message")
+        s.comp.remember("second message")
+        assert s.comp_key(.Up, ui.Mods {})
+        assert s.draft.text == "second message"
+        assert s.comp_key(.Up, ui.Mods {})
+        assert s.draft.text == "first message"
+        assert s.comp_key(.Down, ui.Mods {})
+        assert s.draft.text == "second message"
+        assert s.comp_key(.Down, ui.Mods {})
+        assert s.draft.text == ""
+    }
+}

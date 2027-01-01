@@ -1,0 +1,1115 @@
+/// What the window knows, and what each click, key and message from the core does to it.
+namespace window
+
+const SIDE: f32 = 264.0
+const HEAD: f32 = 48.0
+/// Most rows the box you type in grows to before it scrolls.
+const ROWS: u64 = 10
+
+enum Msg {
+    Size(ui.WindowInfo), Ready,
+    Open(str), Fresh(str), Hide(str),
+    Press { x: f32, y: f32, clicks: u32 }, Drag { x: f32, y: f32 }, Drop, Roll(f32), ToEnd,
+    Point { x: f32, y: f32, clicks: u32, extend: bool }, Pull { x: f32, y: f32 }, RollDraft(f32),
+    Typed(str), Key { key: ui.KeyIn, mods: ui.Mods, chat: bool },
+    Send, Stop,
+    Menu(Menu), Model(u64), Level(u64), Access(u64),
+    Allow(str), Pick { q: u64, o: u64 }, Reply,
+    SendNow(str), Unsend(str),
+    Path(str), Folder(str), AddFolder, Close, DropNote,
+    TermToggle, TermNew, TermPick(str), TermClose(str), TermGrip, TermDrag(f32),
+    TermKey { key: ui.KeyIn, mods: ui.Mods }, TermText(str), TermFocus(bool),
+    TermPtr { x: f32, y: f32, kind: ui.InputKind, mods: ui.Mods },
+    TogglePanel, Scope(Scope), RollPanel(f32), PressDiff { y: f32 }, DragPanel(f32),
+    Switch(str), AskCommit, DoCommit, CommitText(str), Push, MakePr,
+    AskBranch, MakeBranch, BranchText(str), Place(str), Base(str), OpenTurn(u64),
+    Go(Page), WorkAct(WorkMsg), TasksAct(TasksMsg), UsageAct(UsageMsg), SettingsAct(SettingsMsg),
+    SideAct(SideMsg),
+    FindAct(FindMsg),
+    TurnAct(TurnMsg),
+    MediaAct(MediaMsg),
+    CompAct(CompMsg),
+}
+
+@derive(Copy, Eq)
+enum Menu { None, Model, Level, Access, Folder, Files, Scope, Branch, Base, Commit, NewBranch }
+
+/// A place in the chat: which item, line and byte of that line.
+@derive(Copy, Eq)
+struct Spot { item: u64, line: u64, byte: u64 }
+
+/// A selected stretch of one line, as it is painted.
+@derive(Copy)
+struct Mark { item: u64, x: f32, y: f32, w: f32, h: f32 }
+
+/// What a request was for, so that its answer finds its way.
+@derive(Copy, Eq)
+enum Job { Browse, Folder, Send, Archived, SearchThreads, SearchInChat, Fork, TurnItem, UploadUrl, AssetUrl, Entries, Preview, Patches, TurnDiff, Refs, Git, Contents, PrSummary, Earlier }
+
+/// One row of the list on the left.
+enum SideRow {
+    Section { name: str },
+    Folder { id: str, name: str, closed: bool },
+    Chat { id: str, name: str, dot: Ink, unread: bool, pinned: bool, settled: bool, run: bool },
+}
+
+struct Entry { name: str, path: str }
+
+struct State {
+    chats: Vec<Chat> = [],
+    projects: Vec<Project> = [],
+    models: Vec<Model> = [],
+    side: Vec<SideRow> = [],
+    side_rev: u64 = 1,
+    open: str = "",
+    /// The project a new chat is for, while its first message isn't sent.
+    fresh: str = "",
+    want: str = "",
+    following: u64 = 0,
+    next: u64 = 10,
+    salt: str = "",
+    items: Vec<Item> = [],
+    tops: Vec<f32> = [],
+    tall: f32 = 0.0,
+    scroll: f32 = 0.0,
+    stuck: bool = true,
+    w: f32 = 1440.0,
+    h: f32 = 870.0,
+    chat_w: f32 = 736.0,
+    ruler: Ruler = Ruler {},
+    draft: Draft = Draft {},
+    /// The selection in each row you typed, and where the caret is, for drawing.
+    draft_marks: Vec<(f32, f32)> = [],
+    caret_x: f32 = 0.0,
+    from: Option<Spot> = .None,
+    till: Option<Spot> = .None,
+    picking: bool = false,
+    pulling: bool = false,
+    marks: Vec<Mark> = [],
+    copied: Option<(u64, u64)> = .None,
+    menu: Menu = .None,
+    choice: Choice = Choice { driver: "claudeAgent", model: "" },
+    mode: str = "full-access",
+    jobs: Map<u64, Job> = Map.new(),
+    chosen: Vec<Vec<bool>> = [],
+    /// The box you type in should get the keys back.
+    ready: bool = false,
+    ask: Laid = Laid {},
+    path: str = "~/",
+    entries: Vec<Entry> = [],
+    /// Messages that wait until the agent is free, and the newest ones sent, to know their words.
+    waits: Vec<Wait> = [],
+    said: Vec<(str, str)> = [],
+    note: str = "",
+    lost: bool = false,
+    /// Requests for the network thread, sent after each turn of the window.
+    out: Vec<str> = [],
+    terms: Vec<ChatTerm> = [],
+    panes: Vec<Pane> = [],
+    term_focus: bool = false,
+    term_drag: bool = false,
+    now: u64 = 0,
+    /// Wall clock in nanoseconds, for a task that should run soon and for usage days.
+    wall: i64 = 0,
+    /// The core's settings JSON, kept so new chats and confirms follow it.
+    held: str = "",
+    confirm_archive: bool = false,
+    confirm_delete: bool = true,
+    changes: Changes = Changes {},
+    pages: Pages = Pages {},
+    side_ui: SideState = SideState {},
+    find: FindState = FindState {},
+    turns: TurnState = TurnState {},
+    media: MediaState = MediaState {},
+    comp: CompState = CompState {},
+    pending_work: PendingWork = PendingWork {},
+    earlier: Earlier = Earlier {},
+}
+
+fn State.main_w(s: State) -> f32 { s.main_with_panel() }
+
+fn State.current(s: State) -> Option<u64> {
+    for i in 0..s.chats.len() { if s.chats[i].id == s.open { return .Some(i) } }
+    .None
+}
+
+fn State.busy(s: State) -> bool { if s.current() is .Some(i) { s.chats[i].busy } else { false } }
+
+/// The thing the agent waits for, if it waits.
+fn State.asked(s: State) -> Option<u64> {
+    if !s.busy() { return .None }
+    for k in 0..s.items.len() {
+        let i = s.items.len() - 1 - k
+        if s.items[i].ask.is_some() { return .Some(i) }
+        if s.items[i].who == .User { return .None }
+    }
+    .None
+}
+
+fn State.draft_h(s: State) -> f32 { std.num.min(s.draft.rows.len(), ROWS).to_f32() * LINE }
+fn State.foot_h(s: State) -> f32 { s.draft_h() + 84.0 + s.attach_h() + s.comp_h() }
+fn State.note_h(s: State) -> f32 { if s.trouble().is_empty() { 0.0 } else { 40.0 } }
+
+/// What went wrong, in one line, or nothing.
+fn State.trouble(s: State) -> str {
+    if !s.note.is_empty() { return s.note.clone() }
+    if s.current() is .Some(i) && s.chats[i].status == "failed" && !s.chats[i].error.is_empty() { return s.chats[i].error.clone() }
+    ""
+}
+
+/// How tall the card with a question is.
+fn State.ask_h(s: State) -> f32 {
+    let .Some(i) = s.asked() else { return 0.0 }
+    let .Some(ask) = s.items[i].ask else { return 0.0 }
+    if ask.questions.len() == 0 { return std.num.min(s.ask.h, 120.0) + 128.0 }
+    let h: f32 = 74.0
+    for q in ask.questions { h += 34.0 + q.options.len().to_f32() * 36.0 }
+    std.num.min(h, s.h * 0.5)
+}
+
+fn State.wait_h(s: State) -> f32 { std.num.min(s.waits.len(), 4).to_f32() * 36.0 }
+fn State.feed_h(s: State) -> f32 { std.num.max(s.h - HEAD - s.find_bar_h() - s.foot_h() - s.note_h() - s.ask_h() - s.wait_h() - s.place_h() - s.term_h(), 60.0) }
+
+fn State.order(mut s: State, tag: str, payload: str) -> u64 {
+    let id = s.next
+    s.next += 1
+    s.out.push("{\"_tag\":\"Request\",\"id\":$id,\"tag\":\"$tag\",\"payload\":$payload,\"headers\":[]}")
+    id
+}
+
+fn State.fresh_id(mut s: State) -> str {
+    s.next += 1
+    "${s.salt}-${s.next}"
+}
+
+/// Sends one command about a chat. `rest` is its own members, each with a comma in front.
+fn State.tell(mut s: State, kind: str, rest: str) {
+    let id = s.fresh_id()
+    let payload = "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${std.json.encode(s.open)}$rest}"
+    let of = s.order("orchestration.dispatchCommand", payload)
+    s.jobs.insert(of, .Send)
+}
+
+/// Places every item again, from `first` on, and keeps the end in view if it was.
+fn State.stack(mut s: State, first: u64) {
+    let y: f32 = if first == 0 || first > s.tops.len() { 20.0 } else { s.tops[first - 1] + tall_of(s.items[first - 1]) }
+    let from = if first > s.tops.len() { 0 } else { first }
+    if from == 0 { y = 20.0 }
+    while s.tops.len() > from { let _ = try s.tops.pop() }
+    // Only the answer that ends a turn has the line with the copy button.
+    let ends = true
+    for k in 0..s.items.len() {
+        let i = s.items.len() - 1 - k
+        if s.items[i].who == .Ask { continue }
+        let last = ends && s.items[i].who == .Agent && s.items[i].laid.lines.len() > 0
+        ends = s.items[i].who == .User
+        if s.items[i].last == last { if i < from { break } else { continue } }
+        s.items[i].last = last
+        if i < from { s.stack(i); return }
+    }
+    for i in from..s.items.len() {
+        if i > 0 && s.items[i].who != .Ask && (s.items[i].who != .User || s.items[i].laid.lines.len() > 0) { y += if s.items[i].who == .Step && s.items[i - 1].who == .Step { 2.0 } else { 18.0 } }
+        s.tops.push(y)
+        y += tall_of(s.items[i])
+    }
+    s.tall = y + 24.0
+    s.settle()
+}
+
+/// An answer has a line under it with a button that copies it.
+const TAIL: f32 = 26.0
+fn tall_of(i: Item) -> f32 { (if i.last { i.laid.h + TAIL } else { i.laid.h }) + item_attach_h(i) }
+
+fn State.settle(mut s: State) {
+    let most = std.num.max(s.tall - s.feed_h(), 0.0)
+    if s.stuck || s.scroll > most { s.scroll = most }
+    if s.scroll < 0.0 { s.scroll = 0.0 }
+}
+
+priv fn State.held(s: State, message: str) -> bool {
+    if !message.is_empty() { for w in s.waits { if w.message == message { return true } } }
+    false
+}
+
+fn State.lay(mut s: State, i: u64) needs { ui.WindowHost } {
+    let width = s.chat_w
+    s.items[i].laid = match s.items[i].who {
+        // While it waits it shows above the box you type in, not here.
+        .User => if s.held(s.items[i].message) { Laid {} } else { lay_said(s.items[i].text, width, mut s.ruler) }
+        .Agent => if s.items[i].text.is_empty() { Laid {} } else { lay_reply(s.items[i].text, width, mut s.ruler) }
+        .Step => {
+            let has_out = !s.items[i].output.is_empty() || s.items[i].output_omitted
+            lay_step_view(s.items[i].verb, s.items[i].text, s.items[i].output, has_out, s.items[i].expanded, s.items[i].loading_output, s.items[i].bad, width, mut s.ruler)
+        }
+        .Ask => Laid {}
+    }
+}
+
+/// Fits everything to the window's size.
+fn State.fit(mut s: State) needs { ui.WindowHost } {
+    s.fit_term()
+    let wide = std.num.clamp(s.main_w() - 48.0, 280.0, 760.0)
+    if wide != s.chat_w || s.draft.width == 0.0 {
+        s.chat_w = wide
+        for i in 0..s.items.len() { s.lay(i) }
+        s.draft.place(wide - 32.0, mut s.ruler)
+        s.forget()
+        s.stack(0)
+        s.tidy()
+    }
+    s.settle()
+}
+
+fn State.forget(mut s: State) { s.from = .None; s.till = .None; s.marks = []; s.picking = false }
+
+/// Measures what drawing the box you type in needs, after anything that may have changed it.
+fn State.after(mut s: State) needs { ui.WindowHost } {
+    s.caret_x = s.draft.x(s.ruler)
+    let marks: Vec<(f32, f32)> = []
+    let (from, to) = (s.draft.from(), s.draft.to())
+    if from != to {
+        for row in s.draft.rows {
+            if to <= row.from || from > row.to { marks.push((0.0, 0.0)); continue }
+            let a = s.ruler.exact(s.draft.text[row.from..std.num.max(from, row.from)], .Body)
+            let b = s.ruler.exact(s.draft.text[row.from..std.num.min(to, row.to)], .Body)
+            marks.push((a, std.num.max(b - a, 4.0)))
+        }
+    }
+    s.draft_marks = marks
+}
+
+/// Orders the list on the left: newest first, in projects, the one used last on top.
+fn State.tidy(mut s: State) needs { ui.WindowHost } {
+    s.side = build_side_rows(mut s)
+    s.side_rev += 1
+}
+
+/// `text` as much as fits in `width`.
+fn cut(text: view str, width: f32, mut r: Ruler) -> str needs { ui.WindowHost } {
+    if r.host == 0 || r.exact(text, .Body) <= width { return text.to_owned() }
+    let n = r.byte_at(text, .Body, width - 12.0)
+    "${text[0..n].trim()}…"
+}
+
+priv fn State.leave(mut s: State) {
+    if s.following != 0 { s.out.push("{\"_tag\":\"Interrupt\",\"requestId\":${s.following}}"); s.following = 0 }
+    s.items = []
+    s.tops = []
+    s.tall = 0.0
+    s.scroll = 0.0
+    s.stuck = true
+    s.note = ""
+    s.copied = .None
+    s.chosen = []
+    s.waits = []
+    s.earlier = Earlier {}
+    s.said = []
+    s.menu = .None
+    s.find.in_entry = ""
+    s.find.in_total = 0
+    s.find.in_index = 0
+    s.find.in_req = 0
+    s.turns.clear()
+    s.release_chat_media()
+    s.comp.clear_popup()
+    s.forget()
+    s.term_focus = false
+    s.term_drag = false
+    s.side_rev += 1
+    if s.changes.follow != 0 { s.out.push("{\"_tag\":\"Interrupt\",\"requestId\":${s.changes.follow}}"); s.changes.follow = 0 }
+}
+
+fn State.follow(mut s: State, id: str) needs { ui.WindowHost, std.sys.Fs } {
+    s.go_page(.Chat)
+    s.leave()
+    s.fresh = ""
+    s.open = id.clone()
+    if s.current() is .Some(i) {
+        s.choice = s.chats[i].choice.clone()
+        s.mode = s.chats[i].mode.clone()
+    }
+    s.mark_seen(id)
+    s.listen()
+    if s.drawer_open() { s.attach_open(); s.term_focus = true; s.fit_term() }
+    s.watch_git()
+    s.ask_refs()
+    s.check_linked_pr_state()
+}
+
+/// Asks the core for the open chat and everything that changes in it.
+priv fn State.listen(mut s: State) {
+    let id = std.json.encode(s.open)
+    s.following = s.order("orchestration.subscribeThread", "{\"threadId\":$id,\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true}")
+}
+
+fn State.take(mut s: State, move n: News) needs { ui.WindowHost, std.sys.Fs } {
+    if n is .TermMeta { .. } | .TermGone { .. } | .TermSnap { .. } | .TermOut { .. } | .TermLive { .. } | .TermErr { .. } {
+        let _ = s.take_term(move n)
+        return
+    }
+    match move n {
+        .Chats { chats, projects } => {
+            s.chats = move chats
+            s.projects = move projects
+            s.tidy()
+            if !s.open.is_empty() { return }
+            let first = ""
+            for c in s.chats { if !s.want.is_empty() && c.title == s.want { first = c.id.clone() } }
+            for row in s.side { if first.is_empty() && row is .Chat { id, .. } { first = id.clone() } }
+            if !first.is_empty() { s.follow(first) } else if s.projects.len() > 0 { s.fresh = s.projects[0].id.clone() } else { s.ask_folder() }
+        }
+        .Changed { chat } => {
+            if !chat.archived { s.side_ui.archived.retain { c => c.id != chat.id } }
+            let cid = chat.id.clone()
+            let found = false
+            for i in 0..s.chats.len() { if s.chats[i].id == chat.id { s.chats[i] = chat.clone(); found = true; break } }
+            if !found { s.chats.push(move chat) }
+            if cid == s.open { s.mark_seen(cid) }
+            s.tidy()
+            s.settle()
+        }
+        .Gone { id } => {
+            s.chats.retain { c => c.id != id }
+            if s.open == id { s.start(if s.projects.len() > 0 { s.projects[0].id.clone() } else { "" }) }
+            s.tidy()
+        }
+        .Folder { project } => {
+            s.projects.retain { p => p.id != project.id }
+            s.projects.push(move project)
+            s.tidy()
+        }
+        .FolderGone { id } => { s.projects.retain { p => p.id != id }; s.tidy() }
+        .Models { list } => {
+            s.models = move list
+            if s.choice.model.is_empty() { s.default_model() }
+        }
+        .Held { json } => {
+            s.held = json
+            s.follow_held()
+            if s.pages.at == .Settings { s.read_held() }
+        }
+        .Commands { list } => { s.comp.commands = move list }
+        .Up => {
+            s.lost = false
+            s.note = ""
+            s.out.push("{\"_tag\":\"Request\",\"id\":$SHELL,\"tag\":\"orchestration.subscribeShell\",\"payload\":{\"requestCompletionMarker\":true},\"headers\":[]}")
+            s.out.push("{\"_tag\":\"Request\",\"id\":$MODELS,\"tag\":\"subscribeServerConfig\",\"payload\":{},\"headers\":[]}")
+            s.out.push("{\"_tag\":\"Request\",\"id\":$META,\"tag\":\"subscribeTerminalMetadata\",\"payload\":{},\"headers\":[]}")
+            if !s.open.is_empty() { s.listen(); s.watch_git() }
+            if s.drawer_open() { s.attach_open() }
+            s.pages.asked = Map.new()
+            s.open_page()
+            s.settle()
+        }
+        .Turn { of, wait, waiting } => if of == s.following {
+            let was = s.waits.len()
+            let message = wait.message.clone()
+            s.waits.retain { w => w.run != wait.run }
+            if waiting {
+                for m in s.said { if m.0 == wait.message { wait.text = m.1.clone() } }
+                s.waits.push(move wait)
+            }
+            if waiting || s.waits.len() != was {
+                for i in 0..s.items.len() { if !message.is_empty() && s.items[i].message == message { s.items[i].rev += 1; s.lay(i); s.stack(i); break } }
+            }
+            s.settle()
+        }
+        .Said { of, id, text } => if of == s.following {
+            for w in mut s.waits { if w.message == id { w.text = text.clone() } }
+            if s.said.len() > 30 { s.said = [] }
+            s.said.push((id, text))
+        }
+        .Early { of, items, earlier } => s.take_earlier(of, move items, earlier)
+        .Whole { of, items, waits, earlier } => if of == s.following {
+            s.earlier = Earlier { place: earlier }
+            s.waits = move waits
+            s.items = move items
+            for i in 0..s.items.len() { s.lay(i) }
+            s.forget()
+            s.stack(0)
+            s.open_ask()
+            s.note_turns()
+            s.near_top()
+            if s.changes.open { s.load_diff() }
+        }
+        .Meta { of, runs, checkpoints } => if of == s.following {
+            s.turns.runs = move runs
+            s.turns.checkpoints = move checkpoints
+        }
+        .RunChanged { of, run } => if of == s.following { s.take_run_changed(move run) }
+        .CheckpointChanged { of, cp } => if of == s.following { s.take_cp_changed(move cp) }
+        .One { of, item } => if of == s.following {
+            let at = s.items.len()
+            for k in 0..s.items.len() { let i = s.items.len() - 1 - k; if s.items[i].id == item.id { at = i; break } }
+            // A change to something in a part that isn't here yet comes with that part.
+            if at == s.items.len() && !s.earlier.place.is_empty() && s.items.len() > 0 && item.place < s.items[0].place { return }
+            if at == s.items.len() { s.items.push(move item) }
+            else if s.items[at].text == item.text && s.items[at].verb == item.verb && item.who != .Ask { return }
+            else { s.items[at] = move item }
+            s.lay(at)
+            s.stack(at)
+            s.open_ask()
+            s.note_turns()
+        }
+        .More { of, id, chunk } => if of == s.following {
+            for k in 0..s.items.len() {
+                let i = s.items.len() - 1 - k
+                if s.items[i].id == id {
+                    s.items[i].text.push(chunk)
+                    s.items[i].rev += 1
+                    s.lay(i)
+                    s.stack(i)
+                    return
+                }
+            }
+        }
+        .PagePart { of, value } => s.take_page(of, .Part, value)
+        .Answer { of, value } => {
+            if of >= PAGE_IDS { s.take_page(of, .Answer, value); return }
+            let .Some(job) = s.jobs.remove(of) else { return }
+            if job == .Browse { s.entries = read_entries(value) }
+            if job == .Preview { s.take_preview(of, value) }
+            if job == .Patches { s.take_patches(of, value) }
+            if job == .TurnDiff { s.take_turn_diff(of, value) }
+            if job == .Refs { s.take_refs(value) }
+            if job == .PrSummary { s.take_pr_summary(value) }
+            if job == .Contents { s.take_contents(value) }
+            if job == .Git { s.changes.busy = ""; s.changes.progress = ""; if s.changes.open { s.load_diff() } }
+            if job == .Archived { s.take_archived(value) }
+            if job == .SearchThreads { s.take_search_threads(of, value) }
+            if job == .SearchInChat { s.take_in_chat(of, value) }
+            if job == .TurnItem { s.take_turn_item(of, value) }
+            if job == .UploadUrl { s.take_upload_url(of, value) }
+            if job == .AssetUrl { s.take_asset_url(of, value) }
+            if job == .Entries { s.take_file_entries(of, value) }
+            if job == .Fork {
+                let id = s.turns.pending_fork_id.clone()
+                s.turns.pending_fork_id = ""
+                if !id.is_empty() { s.follow(id); s.fit(); s.ready = true }
+            }
+            if job == .Folder {
+                s.menu = .None
+                let id = (try { std.json.Cursor.new(std.bytes.of_str(value).view_of()).str_or("id", "")? }).ok() ?? ""
+                if !id.is_empty() { s.start(move id); s.tidy(); s.ready = true }
+            }
+        }
+        .Chunk { of, value } => {
+            if of == s.find.in_req { s.take_in_chat(of, value) }
+        }
+        .Refused { of, why } => {
+            if of >= PAGE_IDS { s.take_page(of, .Refused, why); return }
+            let _ = s.take_term(News.TermErr { of, why: why.clone() })
+            let .Some(job) = s.jobs.remove(of) else { return }
+            if job == .Browse { s.entries = [] }
+            else if job == .SearchThreads { s.find.quick_busy = false }
+            else if job == .SearchInChat { s.find.in_total = 0; s.find.in_entry = "" }
+            else if job == .TurnItem { let _ = s.turns.item_reqs.remove(of) }
+            else if job == .UploadUrl { let _ = s.media.upload_reqs.remove(of); s.note = why }
+            else if job == .AssetUrl { let _ = s.media.url_reqs.remove(of) }
+            else if job == .Entries { s.comp.files = [] }
+            else if job == .Earlier { s.earlier = Earlier {} }
+            else { s.note = why; s.changes.waiting = false; s.changes.busy = ""; s.changes.progress = "" }
+        }
+        .Lost { why } => {
+            s.lost = true
+            s.note = why
+            for p in mut s.panes { p.attach = 0 }
+        }
+        .TermMeta { .. } | .TermGone { .. } | .TermSnap { .. } | .TermOut { .. } | .TermLive { .. } | .TermErr { .. } => {}
+        .Vcs { of, json } => if of == s.changes.follow { s.take_vcs_json(json) }
+        .GitChunk { of, json } => if s.jobs.get_view(of).is_some() { s.take_git_chunk(json) }
+    }
+}
+
+/// Gets the card for a new question ready.
+priv fn State.open_ask(mut s: State) needs { ui.WindowHost } {
+    let .Some(i) = s.asked() else { return }
+    let .Some(ask) = s.items[i].ask.clone() else { return }
+    let width = s.chat_w
+    s.ask = if ask.questions.len() == 0 { lay_plain(ask.prompt, width - 60.0, mut s.ruler) } else { Laid {} }
+    if s.chosen.len() != ask.questions.len() {
+        s.chosen = []
+        for q in ask.questions { s.chosen.push(Vec.filled(q.options.len(), false)) }
+    }
+    s.settle()
+}
+
+priv fn read_entries(json: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let list = std.json.Cursor.new(bytes.view_of()).field("entries")?
+        while list.next_elem()? is .Some(e) { out.push(Entry { name: e.str_or("name", "")?, path: e.str_or("fullPath", "")? }) }
+    }
+    out
+}
+
+fn State.default_model(mut s: State) {
+    if !s.held.is_empty() {
+        let model = json_inner(s.held.clone(), "defaultModelSelection")
+        let driver = jtext(model.clone(), "instanceId")
+        let slug = jtext(model, "model")
+        if !slug.is_empty() { s.choice = Choice { driver: if driver.is_empty() { s.choice.driver.clone() } else { driver }, model: slug }; return }
+    }
+    for m in s.models { if m.first && m.driver == s.choice.driver { s.choice = Choice { driver: m.driver.clone(), model: m.slug.clone() }; return } }
+    if s.models.len() > 0 { s.choice = Choice { driver: s.models[0].driver.clone(), model: s.models[0].slug.clone() } }
+}
+
+/// The chosen model, if it is one the core offers.
+fn State.model(s: State) -> Option<u64> {
+    for i in 0..s.models.len() { if s.models[i].slug == s.choice.model && s.models[i].driver == s.choice.driver { return .Some(i) } }
+    .None
+}
+
+/// How hard it thinks: what was chosen, or what the model does by itself.
+fn State.level(s: State) -> str {
+    let .Some(i) = s.model() else { return "" }
+    let id = s.models[i].level.clone()
+    for l in s.models[i].levels { if s.choice.options.contains("\"value\":${std.json.encode(l.id)}") { id = l.id.clone() } }
+    for l in s.models[i].levels { if l.id == id { return l.name.clone() } }
+    ""
+}
+
+fn State.selection(s: State) -> str {
+    let options = if s.choice.options.is_empty() || s.choice.options == "null" { "" } else { ",\"options\":${s.choice.options}" }
+    "{\"instanceId\":${std.json.encode(s.choice.driver)},\"model\":${std.json.encode(s.choice.model)}$options}"
+}
+
+/// Shows an empty chat for a project. The core hears of it with the first message.
+fn State.start(mut s: State, move project: str) needs { ui.WindowHost, std.sys.Fs } {
+    s.go_page(.Chat)
+    s.leave()
+    s.open = ""
+    s.fresh = project
+    if s.choice.model.is_empty() { s.default_model() }
+    s.watch_git()
+    s.ask_refs()
+    s.check_linked_pr_state()
+}
+
+priv fn State.ask_folder(mut s: State) {
+    s.menu = .Folder
+    s.browse()
+}
+
+priv fn State.browse(mut s: State) {
+    let of = s.order("filesystem.browse", "{\"partialPath\":${std.json.encode(s.path)}}")
+    s.jobs.insert(of, .Browse)
+}
+
+priv fn State.send(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let text = s.draft.text.trim()
+    let has_atts = s.media.pending.len() > 0
+    if (text.is_empty() && !has_atts) || s.lost { return }
+    if s.has_uploading() { s.note = "Wait for files to finish uploading."; return }
+    let atts_json = s.attach_pending_json()
+    // While the agent waits for an answer, what you type is the answer.
+    if s.asked() is .Some(i) && s.items[i].ask is .Some(ask) && ask.questions.len() > 0 {
+        let parts: Vec<str> = []
+        for q in ask.questions { parts.push("${std.json.encode(q.id)}:${std.json.encode(text)}") }
+        s.tell("runtime-request.respond", ",\"requestId\":${std.json.encode(ask.request)},\"answers\":{${std.text.join(parts, ",")}}")
+        s.draft.set("", mut s.ruler)
+        return
+    }
+    s.comp.remember(text)
+    s.comp.clear_popup()
+    let message = s.fresh_id()
+    s.stuck = true
+    s.note = ""
+    if s.open.is_empty() {
+        if s.fresh.is_empty() { s.ask_folder(); return }
+        let id = s.fresh_id()
+        let command = s.fresh_id()
+        let line = match text.find("\n") catch { NotFound {} => text.len() } { n => text[0..n] }
+        let title = if line.is_empty() { "Attachment" } else { line[0..line.floor_char_boundary(std.num.min(line.len(), 60))].clone() }
+        let payload = "{\"commandId\":\"$command\",\"creationSource\":\"web\",\"threadId\":\"$id\",\"projectId\":${std.json.encode(s.fresh)},\"title\":${std.json.encode(title)},\"modelSelection\":${s.selection()},\"runtimeMode\":\"${s.mode}\",\"interactionMode\":\"default\",\"workspaceStrategy\":${s.work_workspace_json()},\"initialMessage\":{\"messageId\":\"$message\",\"text\":${std.json.encode(text)},\"attachments\":$atts_json}}"
+        let of = s.order("orchestration.launchThread", payload)
+        s.jobs.insert(of, .Send)
+        let (choice, mode) = (s.choice.clone(), s.mode.clone())
+        s.follow(id)
+        s.send_pending_work_link(id)
+        s.choice = choice
+        s.mode = mode
+    } else {
+        s.tell("message.dispatch", ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"$message\",\"text\":${std.json.encode(text)},\"attachments\":$atts_json,\"modelSelection\":${s.selection()},\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+    }
+    s.clear_pending_media()
+    s.draft.set("", mut s.ruler)
+    s.settle()
+}
+
+priv fn State.reply(mut s: State) {
+    let .Some(i) = s.asked() else { return }
+    let .Some(ask) = s.items[i].ask.clone() else { return }
+    let parts: Vec<str> = []
+    for q in 0..ask.questions.len() {
+        let labels: Vec<str> = []
+        for o in 0..ask.questions[q].options.len() { if s.chosen[q][o] { labels.push(std.json.encode(ask.questions[q].options[o].label)) } }
+        if labels.len() == 0 { return }
+        let value = if ask.questions[q].many { "[${std.text.join(labels, ",")}]" } else { labels[0].clone() }
+        parts.push("${std.json.encode(ask.questions[q].id)}:$value")
+    }
+    s.tell("runtime-request.respond", ",\"requestId\":${std.json.encode(ask.request)},\"answers\":{${std.text.join(parts, ",")}}")
+}
+
+/// Whether every question has an answer.
+fn State.answered(s: State) -> bool {
+    for q in s.chosen { if !q.contains(true) { return false } }
+    true
+}
+
+// Selecting and copying
+
+/// The item at `y`, counted from the top of the chat.
+priv fn State.item_at(s: State, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.tops.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if s.tops[mid] <= y { lo = mid } else { hi = mid } }
+    lo
+}
+
+priv fn State.spot(mut s: State, x: f32, y: f32) -> Option<Spot> needs { ui.WindowHost } {
+    if s.items.len() == 0 { return .None }
+    let item = s.item_at(y)
+    while item > 0 && s.items[item].laid.lines.len() == 0 { item -= 1 }
+    let n = s.items[item].laid.lines.len()
+    if n == 0 { return .None }
+    let at = y - s.tops[item]
+    let best: u64 = 0
+    let least: f32 = 1.0e9
+    for i in 0..n {
+        let runs = s.items[item].laid.lines[i].runs.len()
+        let ly = s.items[item].laid.lines[i].y
+        let lh = s.items[item].laid.lines[i].h
+        let far = if at < ly { ly - at } else if at > ly + lh { at - ly - lh } else { 0.0 }
+        // Cells of a table share their height, so the nearest one across counts too.
+        if far == 0.0 && runs > 0 {
+            let left = s.items[item].laid.lines[i].runs[0].x
+            let right = s.items[item].laid.lines[i].runs[runs - 1].x + s.items[item].laid.lines[i].runs[runs - 1].w
+            far = if x < left { (left - x) / 10_000.0 } else if x > right { (x - right) / 10_000.0 } else { 0.0 }
+        }
+        if far < least { least = far; best = i }
+    }
+    let byte: u64 = 0
+    for run in s.items[item].laid.lines[best].runs {
+        if x >= run.x + run.w { byte += run.text.len(); continue }
+        if x > run.x { byte += s.ruler.byte_at(run.text, run.ink, x - run.x) }
+        break
+    }
+    .Some(Spot { item, line: best, byte })
+}
+
+fn before(a: Spot, b: Spot) -> bool {
+    a.item < b.item || (a.item == b.item && (a.line < b.line || (a.line == b.line && a.byte < b.byte)))
+}
+
+priv fn State.ends(s: State) -> Option<(Spot, Spot)> {
+    let .Some(a) = s.from else { return .None }
+    let .Some(b) = s.till else { return .None }
+    if a == b { return .None }
+    .Some(if before(a, b) { (a, b) } else { (b, a) })
+}
+
+priv fn x_of(line: Line, byte: u64, r: Ruler) -> f32 needs { ui.WindowHost } {
+    let left = byte
+    let x: f32 = 0.0
+    for run in line.runs {
+        if left <= run.text.len() { let w: f32 = measure(r.host, run.text[0..left], font_of(run.ink)); return run.x + w }
+        left -= run.text.len()
+        x = run.x + run.w
+    }
+    x
+}
+
+/// Works out what to paint for the selection.
+priv fn State.mark(mut s: State) needs { ui.WindowHost } {
+    let marks: Vec<Mark> = []
+    if s.ends() is .Some(pair) {
+        let (a, b) = pair
+        for i in a.item..=b.item {
+            for l in 0..s.items[i].laid.lines.len() {
+                if (i == a.item && l < a.line) || (i == b.item && l > b.line) { continue }
+                let line = s.items[i].laid.lines[l]
+                if line.runs.len() == 0 { continue }
+                let last = line.runs.len() - 1
+                let from = if i == a.item && l == a.line { x_of(line, a.byte, s.ruler) } else { line.runs[0].x }
+                let to = if i == b.item && l == b.line { x_of(line, b.byte, s.ruler) } else { line.runs[last].x + line.runs[last].w }
+                if to > from { marks.push(Mark { item: i, x: from, y: line.y, w: to - from, h: line.h }) }
+            }
+        }
+    }
+    s.marks = marks
+}
+
+fn text_of_line(line: Line) -> str {
+    let out = ""
+    for run in line.runs { out.push(run.text) }
+    out
+}
+
+fn State.selected(s: State) -> str {
+    let .Some(pair) = s.ends() else { return "" }
+    let (a, b) = pair
+    let out = ""
+    for i in a.item..=b.item {
+        let n = s.items[i].laid.lines.len()
+        for l in 0..n {
+            if (i == a.item && l < a.line) || (i == b.item && l > b.line) { continue }
+            let text = text_of_line(s.items[i].laid.lines[l])
+            let to = if i == b.item && l == b.line { b.byte } else { text.len() }
+            let from = if i == a.item && l == a.line { a.byte } else { 0 }
+            out.push(text[from..to])
+            if s.items[i].laid.lines[l].ends && !(i == b.item && l == b.line) { out.push("\n") }
+        }
+        if i < b.item && n > 0 { out.push("\n") }
+    }
+    out
+}
+
+/// Takes the word, or with three clicks the line, around the caret.
+priv fn State.widen(mut s: State, at: Spot, clicks: u32) {
+    let text = text_of_line(s.items[at.item].laid.lines[at.line])
+    let bytes: [u8] = text
+    let (from, to) = if clicks == 2 { ui.edit_run(bytes, 0, text.len(), at.byte) } else { (0u64, text.len()) }
+    s.from = .Some(Spot { byte: from, ..at })
+    s.till = .Some(Spot { byte: to, ..at })
+}
+
+priv fn State.press(mut s: State, x: f32, y: f32, clicks: u32, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    s.copied = .None
+    let inner = x - (s.main_w() - s.chat_w) / 2.0
+    let down = y + s.scroll
+    if s.items.len() == 0 { return }
+    let i = s.item_at(down)
+    let at = down - s.tops[i]
+    let plates = s.items[i].laid.plates.len()
+    for p in 0..plates {
+        let plate = s.items[i].laid.plates[p]
+        if plate.kind == .Code && inner > plate.x + plate.w - 64.0 && inner < plate.x + plate.w && at > plate.y && at < plate.y + 30.0 {
+            let code = ""
+            for l in plate.from..plate.to {
+                code.push(text_of_line(s.items[i].laid.lines[l]))
+                if s.items[i].laid.lines[l].ends && l + 1 < plate.to { code.push("\n") }
+            }
+            let _ = ui.engine.host_clipboard_write(s.ruler.host, code)
+            s.copied = .Some((i, p))
+            return
+        }
+    }
+    if s.items[i].verb == "Changed" && s.items[i].turn > 0 { s.open_turn(s.items[i].turn); return }
+    if s.items[i].last && at > s.items[i].laid.h && inner > -6.0 {
+        if inner < 46.0 {
+            let _ = ui.engine.host_clipboard_write(s.ruler.host, s.items[i].text)
+            s.copied = .Some((i, plates))
+            return
+        }
+        if inner >= 52.0 && inner < 88.0 && s.can_fork_item(i) {
+            s.on_turn(.Fork(i), mut cmds)
+            return
+        }
+        if inner >= 94.0 && inner < 162.0 && s.can_fork_item(i) {
+            s.on_turn(.SideChat(i), mut cmds)
+            return
+        }
+        if inner >= 168.0 && inner < 224.0 && s.can_rewind_item(i) {
+            s.on_turn(.AskRewind(i), mut cmds)
+            return
+        }
+    }
+    if s.items[i].who == .Step && (!s.items[i].output.is_empty() || s.items[i].output_omitted) && at >= 0.0 && at <= LINE {
+        s.on_turn(.ToggleStep(i), mut cmds)
+        return
+    }
+    for l in s.items[i].laid.lines {
+        if at < l.y || at > l.y + l.h { continue }
+        for run in l.runs {
+            if inner >= run.x && inner <= run.x + run.w && (run.link.starts_with("http://") || run.link.starts_with("https://") || run.link.starts_with("mailto:")) {
+                s.out.push("$OPEN${run.link}")
+                return
+            }
+        }
+    }
+    let .Some(spot) = s.spot(inner, down) else { return }
+    s.from = .Some(spot)
+    s.till = .Some(spot)
+    s.picking = true
+    if clicks > 1 { s.widen(spot, clicks) }
+    s.mark()
+}
+
+fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let fresh = s.fresh.clone()
+    s.act(move msg, mut cmds)
+    if s.fresh != fresh { s.tidy() }
+}
+
+priv fn State.act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let box = ui.key("root").child("main").child("chat").child("foot").child("box").child("type")
+    match move msg {
+        .Size(info) => { s.w = info.w; s.h = info.h; s.fit() }
+        .Ready => if s.term_focus { cmds.focus(s.term_box()) } else { cmds.focus(box) }
+        .Open(id) => { if id != s.open { s.follow(id) }; s.fit(); cmds.focus(box) }
+        .Fresh(project) => { s.start(if project.is_empty() { s.home() } else { project }); cmds.focus(box) }
+        .Hide(id) => {
+            if s.confirm_archive {
+                let title = ""
+                if s.chat_by_id(id) is .Some(i) { title = s.chats[i].title.clone() }
+                s.side_ui.menu = .ConfirmArchive { id, title }
+            } else {
+                s.open = id
+                s.tell("thread.archive", "")
+                let home = s.home()
+                s.start(move home)
+            }
+        }
+        .Press { x, y, clicks } => { s.term_focus = false; s.press(x, y, clicks, mut cmds) }
+        .Drag { x, y } => if s.picking {
+            if y < 0.0 { s.roll(y) } else if y > s.feed_h() { s.roll(y - s.feed_h()) }
+            let inner = x - (s.main_w() - s.chat_w) / 2.0
+            let down = y + s.scroll
+            if s.spot(inner, down) is .Some(spot) { s.till = .Some(spot); s.mark() }
+        }
+        .Drop => { s.picking = false; s.pulling = false; s.term_drag = false; s.changes.drag = false }
+        .Roll(dy) => s.roll(dy)
+        .ToEnd => { s.stuck = true; s.settle() }
+        .Point { x, y, clicks, extend } => {
+            s.term_focus = false
+            cmds.focus(box)
+            s.pulling = true
+            s.forget()
+            let top = s.draft.top
+            let at = s.draft.spot(x, y + top, mut s.ruler)
+            s.draft.caret = at
+            if !extend { s.draft.anchor = at }
+            s.draft.goal = -1.0
+            s.draft.typing = false
+            if clicks == 2 {
+                let bytes: [u8] = s.draft.text
+                let (from, to) = ui.edit_run(bytes, 0, bytes.len, at)
+                s.draft.anchor = from
+                s.draft.caret = to
+            } else if clicks > 2 { s.draft.anchor = 0; s.draft.caret = s.draft.text.len() }
+        }
+        .Pull { x, y } => { let top = s.draft.top; s.draft.caret = s.draft.spot(x, y + top, mut s.ruler); let h = s.draft_h(); s.draft.show(h) }
+        .RollDraft(dy) => {
+            let most = std.num.max(s.draft.rows.len().to_f32() * LINE - s.draft_h(), 0.0)
+            s.draft.top = std.num.clamp(s.draft.top + dy, 0.0, most)
+        }
+        .Typed(text) => { if s.term_focus { s.term_text(text); cmds.focus(s.term_box()); return }; s.forget(); s.comp.hist_idx = .None; s.draft.type(text, mut s.ruler); s.update_completion(); s.grown(); cmds.focus(box) }
+        .Key { key, mods, chat } => s.press_key(key, mods, chat, mut cmds)
+        .Send => s.send()
+        .Stop => s.tell("thread.stop", "")
+        .Menu(menu) => if menu == s.menu || menu == .None { s.menu = .None; cmds.focus(box) } else if menu == .Folder { s.ask_folder() } else { if menu == .Branch || menu == .Base { s.ask_refs() }; s.menu = menu }
+        .Model(i) => {
+            s.choice = Choice { driver: s.models[i].driver.clone(), model: s.models[i].slug.clone() }
+            s.menu = .None
+            cmds.focus(box)
+        }
+        .Level(i) => {
+            if s.model() is .Some(m) {
+                let id = std.json.encode(s.models[m].levels[i].id)
+                s.choice.options = "[{\"id\":\"${s.models[m].effort}\",\"value\":$id}]"
+            }
+            s.menu = .None
+            cmds.focus(box)
+        }
+        .Access(i) => {
+            s.mode = ACCESS[i].0.clone()
+            if !s.open.is_empty() { let mode = s.mode.clone(); s.tell("thread.runtime-mode.set", ",\"runtimeMode\":\"$mode\"") }
+            s.menu = .None
+            cmds.focus(box)
+        }
+        .Allow(decision) => if s.asked() is .Some(i) && s.items[i].ask is .Some(ask) {
+            s.tell("runtime-request.respond", ",\"requestId\":${std.json.encode(ask.request)},\"decision\":\"$decision\"")
+            cmds.focus(box)
+        }
+        .Pick { q, o } => if s.asked() is .Some(i) && s.items[i].ask is .Some(ask) && q < s.chosen.len() {
+            let was = s.chosen[q][o]
+            if !ask.questions[q].many { for k in 0..s.chosen[q].len() { s.chosen[q][k] = false } }
+            s.chosen[q][o] = !was
+        }
+        .Reply => { s.reply(); cmds.focus(box) }
+        .SendNow(run) => if s.busy() { s.note = "It goes out when the agent is done. Stop the agent to send it now." } else { s.tell("queued-run.start", ",\"runId\":${std.json.encode(run)}") }
+        .Unsend(run) => s.tell("queued-run.cancel", ",\"runId\":${std.json.encode(run)}")
+        .Path(text) => { s.path = text; s.browse() }
+        .Folder(path) => { s.path = "$path/"; s.browse() }
+        .AddFolder => {
+            let root = s.path.clone()
+            while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+            let name = (try { std.path.file_name(root)? }).ok() ?? root
+            for p in s.projects { if p.root == root { let id = p.id.clone(); s.menu = .None; s.start(move id); cmds.focus(box); return } }
+            let (command, id) = (s.fresh_id(), s.fresh_id())
+            let of = s.order("projects.mutate", "{\"type\":\"project.create\",\"commandId\":\"$command\",\"projectId\":\"$id\",\"title\":${std.json.encode(name)},\"workspaceRoot\":${std.json.encode(root)},\"defaultModelSelection\":null}")
+            s.jobs.insert(of, .Folder)
+        }
+        .DropNote => { s.note = ""; s.settle() }
+        .Close => cmds.quit()
+        .Go(page) => { s.go_page(page); if page == .Chat { s.fit(); cmds.focus(box) } }
+        .WorkAct(m) => s.on_work(move m, mut cmds)
+        .TasksAct(m) => s.on_tasks(move m, mut cmds)
+        .UsageAct(m) => s.on_usage(move m, mut cmds)
+        .SettingsAct(m) => s.on_settings(move m, mut cmds)
+        .SideAct(m) => s.on_side(move m, mut cmds)
+        .FindAct(m) => s.on_find(move m, mut cmds)
+        .TurnAct(m) => s.on_turn(move m, mut cmds)
+        .MediaAct(m) => s.on_media(move m, mut cmds)
+        .CompAct(m) => s.on_comp(move m)
+        .TermToggle => { s.toggle_term(); if s.term_focus { cmds.focus(s.term_box()) } else { cmds.focus(box) } }
+        .TermNew => { s.add_term(); cmds.focus(s.term_box()) }
+        .TermPick(id) => { s.pick_term(id); cmds.focus(s.term_box()) }
+        .TermClose(id) => { s.close_term(id); if s.drawer_open() { cmds.focus(s.term_box()) } else { cmds.focus(box) } }
+        .TermGrip => s.term_drag = true
+        .TermDrag(y) => if s.term_drag && s.chat_term() is .Some(i) {
+            let next = s.h - y
+            let most = std.num.max(s.h * 0.75, TERM_MIN)
+            s.terms[i].height = std.num.clamp(next, TERM_MIN, most)
+            s.fit()
+            s.fit_term()
+        }
+        .TermKey { key, mods } => { s.term_key(key, mods); if s.term_focus { cmds.focus(s.term_box()) } else { cmds.focus(box) } }
+        .TermText(text) => { s.term_text(text); cmds.focus(s.term_box()) }
+        .TermFocus(on) => {
+            // Blur must not hand keys back to the chat: only a click in the chat box does that.
+            if on { s.term_focus = true }
+            s.term_input(.Focus(on))
+        }
+        .TermPtr { x, y, kind, mods } => { s.term_pointer(x, y, kind, mods); cmds.focus(s.term_box()) }
+        .TogglePanel => s.toggle_panel()
+        .Scope(scope) => { s.changes.scope = scope; s.changes.diff = Diff {}; s.menu = .None; s.load_diff() }
+        .RollPanel(dy) => { let high = s.diff_h(); s.changes.diff.roll(dy, high) }
+        .PressDiff { y } => s.press_diff(y)
+        .DragPanel(x) => {
+            s.changes.drag = true
+            let most = std.num.max(s.w - SIDE - 320.0, 280.0)
+            s.changes.width = std.num.clamp(s.w - x, 280.0, most)
+            s.fit()
+        }
+        .Switch(name) => { s.switch_branch(name); cmds.focus(box) }
+        .AskCommit => { s.menu = .Commit; s.term_focus = false; cmds.focus(ui.key("root").child("over").child("at").child("menu").child("msg")) }
+        .DoCommit => { s.menu = .None; s.run_git("commit"); cmds.focus(box) }
+        .CommitText(text) => s.changes.commit_text = text
+        .Push => s.run_git("push")
+        .MakePr => s.run_git("create_pr")
+        .AskBranch => { s.menu = .NewBranch; s.term_focus = false; cmds.focus(ui.key("root").child("over").child("at").child("menu").child("name")) }
+        .MakeBranch => { s.make_branch(); cmds.focus(box) }
+        .BranchText(text) => s.changes.branch_text = text
+        .Place(place) => { s.changes.place = place; cmds.focus(box) }
+        .Base(name) => { s.changes.base = name; s.menu = .None; cmds.focus(box) }
+        .OpenTurn(turn) => s.open_turn(turn)
+    }
+}
+
+priv fn State.press_diff(mut s: State, y: f32) {
+    let down = y + s.changes.diff.scroll
+    for r in s.changes.diff.rows {
+        if down < r.y || down > r.y + r.h { continue }
+        if r.kind == .File { s.changes.diff.toggle_file(r.file) }
+        if r.kind == .Fold { s.expand_fold(r.file, r.line) }
+        return
+    }
+}
+
+/// The ways an agent may work, as the core names them.
+const ACCESS: [(str, str, str); 3] = [
+    ("full-access", "Full access", "Runs everything without asking"),
+    ("auto-accept-edits", "Edits allowed", "Changes files freely, asks before commands"),
+    ("approval-required", "Ask first", "Asks before commands and changes"),
+]
+
+/// The project of the open chat, for a new one beside it.
+fn State.home(s: State) -> str {
+    if !s.fresh.is_empty() { return s.fresh.clone() }
+    if s.current() is .Some(i) { return s.chats[i].project.clone() }
+    if s.projects.len() > 0 { s.projects[0].id.clone() } else { "" }
+}
+
+fn State.grown(mut s: State) {
+    let h = s.draft_h()
+    s.draft.show(h)
+    s.settle()
+}
+
+priv fn State.roll(mut s: State, dy: f32) {
+    let most = std.num.max(s.tall - s.feed_h(), 0.0)
+    s.scroll = std.num.clamp(s.scroll + dy, 0.0, most)
+    s.stuck = s.scroll >= most - 2.0
+    if dy < 0.0 { s.near_top() }
+}
+
+/// Handles window-wide Ctrl shortcuts before the message box or chat feed takes them.
+/// Returns true when the key was handled. Other panes (e.g. ctrl+j, ctrl+shift+d) hook in here.
+fn State.shortcut(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !(mods.cmd || mods.ctrl) || mods.opt { return false }
+    if !mods.shift {
+        match key {
+            .Char { ch: 'k' } => { s.on_find(.OpenQuick, mut cmds); return true }
+            .Char { ch: 'f' } => { s.on_find(.OpenInChat, mut cmds); return true }
+            .Char { ch: 'n' } => { s.start(s.home()); cmds.focus(ui.key("root").child("main").child("chat").child("foot").child("box").child("type")); return true }
+            _ => {}
+        }
+    }
+    if key is .Char { ch } && (ch == 100 || ch == 68) && mods.shift { s.toggle_panel(); return true }
+    false
+}
+
+priv fn State.press_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, chat: bool, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    if s.term_chord(key, mods) {
+        if s.term_focus { cmds.focus(s.term_box()) } else { cmds.focus(ui.key("root").child("main").child("chat").child("foot").child("box").child("type")) }
+        return
+    }
+    if s.term_focus { s.term_key(key, mods); return }
+    if key is .Escape {
+        if s.turns.rewind.is_some() { s.turns.rewind = .None; return }
+        if !s.turns.editing_run.is_empty() { s.turns.editing_run = ""; s.turns.editing_text = ""; return }
+        if s.find.quick_open { s.find.quick_open = false; return }
+        if s.find.in_open { s.find.in_open = false; s.find.in_entry = ""; s.settle(); return }
+        if !(s.side_ui.renaming.is_empty()) { s.side_ui.renaming = ""; s.side_ui.rename_text = ""; s.side_rev += 1; return }
+        s.side_ui.menu = .None
+        s.menu = .None
+        s.forget()
+        return
+    }
+    if s.shortcut(key, mods, mut cmds) { return }
+    if !chat && s.comp_key(key, mods) { return }
+    if key is .Enter && !chat {
+        if mods.shift { s.draft.type("\n", mut s.ruler); s.grown() } else { s.send() }
+        return
+    }
+    if key is .PageUp | .PageDown {
+        let page = s.feed_h() * 0.9
+        s.roll(if key is .PageUp { 0.0 - page } else { page })
+        return
+    }
+    match ui.edit_key(key, mods) {
+        .Copy => {
+            let text = if s.marks.len() > 0 { s.selected() } else { s.draft.picked() }
+            if !text.is_empty() { let _ = ui.engine.host_clipboard_write(s.ruler.host, text) }
+            return
+        }
+        .Cut => {
+            let text = s.draft.picked()
+            if !text.is_empty() { let _ = ui.engine.host_clipboard_write(s.ruler.host, text); s.draft.type("", mut s.ruler); s.grown() }
+            return
+        }
+        .Paste => {
+            if ui.engine.host_clipboard_read(s.ruler.host) is .Some(text) {
+                s.draft.type(text.replace("\r\n", "\n").replace("\r", "\n"), mut s.ruler)
+                s.grown()
+                cmds.focus(ui.key("root").child("main").child("chat").child("foot").child("box").child("type"))
+            }
+            return
+        }
+        .SelectAll => if chat && s.items.len() > 0 {
+            s.from = .Some(Spot { item: 0, line: 0, byte: 0 })
+            let item = s.items.len() - 1
+            while item > 0 && s.items[item].laid.lines.len() == 0 { item -= 1 }
+            let line = s.items[item].laid.lines.len()
+            if line == 0 { return }
+            s.till = .Some(Spot { item, line: line - 1, byte: text_of_line(s.items[item].laid.lines[line - 1]).len() })
+            s.mark()
+            return
+        }
+        _ => {}
+    }
+    if s.draft.key(key, mods, mut s.ruler) { s.update_completion(); s.forget(); s.grown() }
+}

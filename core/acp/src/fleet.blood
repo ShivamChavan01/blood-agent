@@ -84,6 +84,11 @@ pub fn Fleet.list_models(f: Fleet, cwd: str) {
     f.post(.List { cwd: cwd.clone() })
 }
 
+/// The program, and extra variables. A running process is swapped once nobody works in it.
+pub fn Fleet.set_launch(f: Fleet, command: Vec<str>, env: Vec<str>) {
+    f.post(.Launch { command: command.clone(), env: env.clone() })
+}
+
 /// Ends the agent process and everything it started. Returns once they are gone.
 pub fn Fleet.close(move f: Fleet) {
     f.post(.Close)

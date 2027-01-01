@@ -1,0 +1,50 @@
+/// Which of the other agents are installed. Some take a second to tell their version, so each is only asked
+/// again when its program changed.
+namespace coreapp
+
+pub fn other_versions(programs: Vec<(str, str)>, data: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads } {
+    let path: str = std.path.join(data, "versions.txt")
+    let known: Vec<str> = (((try std.sys.Fs.read_text(path)).ok()) ?? "").split("\n")
+    let asked: Vec<(str, str)> = []
+    let waiting: Vec<Result<std.sys.Thread<str>, str>> = Vec.new_linear()
+    let found: Vec<(str, str)> = []
+    for (driver, program) in programs {
+        let .Some(file) = std.sys.which(program, .AllowScripts) else { continue }
+        let mark: str = mark_of(driver, file)
+        let version: str = ""
+        for line in known { if !mark.is_empty() && line.starts_with(mark) { version = line[mark.len()..line.len()].clone() } }
+        if version.is_empty() {
+            asked.push((driver.clone(), mark))
+            waiting.push_linear(ask_version(file))
+        } else {
+            found.push((driver.clone(), version))
+        }
+    }
+    let i: u64 = 0u64
+    for thread in move waiting {
+        let version: str = told_version(move thread)
+        let (driver, mark) = asked[i].clone()
+        i += 1u64
+        if version == "unknown" { continue }
+        if !mark.is_empty() { known.push("$mark$version") }
+        found.push((driver, version))
+    }
+    if i > 0u64 {
+        // The newest answer about each agent is enough.
+        let lines: Vec<str> = []
+        for (driver, _) in found {
+            let last: str = ""
+            for line in known { if line.starts_with("$driver\t") { last = line.clone() } }
+            if !last.is_empty() { lines.push(last) }
+        }
+        let _ = try std.sys.Fs.write(path, std.bytes.of_str(std.text.join(lines, "\n")))
+    }
+    found
+}
+
+/// Differs when the program was updated. Empty when it can't be told.
+priv fn mark_of(driver: str, file: str) -> str needs { std.sys.Fs } {
+    let .Some(real) = (try std.sys.Fs.resolve(file)).ok() else { return "" }
+    let .Some(stat) = (try std.sys.Fs.stat(real)).ok() else { return "" }
+    "$driver\t$real\t${stat.len}\t${std.text.show(stat.modified)}\t"
+}

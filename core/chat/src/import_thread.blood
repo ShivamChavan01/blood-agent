@@ -1,0 +1,262 @@
+namespace chat
+
+/// Retain fields specific to each kind, including tool input and output that need
+/// not be strings. Empty replacements remove a field.
+priv fn with_fields(json: str, changes: Vec<(str, str)>) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    while c.next_field()? is .Some(entry) {
+        let replace = for (key, _) in changes {
+            if entry.key_eq(key) { break true }
+        } else { false }
+        if replace { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(entry.key_raw)
+        out.push_str("\":")
+        out.push_bytes(entry.value.raw()?)
+    }
+    for (key, value) in changes {
+        if value.is_empty() { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_str(quote(key))
+        out.push_byte(':')
+        out.push_str(value)
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Only projections are imported. No workflow, outbox, queue or pending approval is replayed.
+priv fn ended(kind: str, move json: str, at: str) -> str fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(json)
+    let status = cursor.str_or("status", "")?
+    let changes: Vec<(str, str)> = []
+    if kind == "session" {
+        if status != "error" { changes.push(("status", quote("stopped"))) }
+    } else if kind == "providerThread" {
+        if status == "active" { changes.push(("status", quote("idle"))) }
+        changes.push(("pendingBackgroundTasks", "[]"))
+        changes.push(("rollbackKeptBackgroundWork", ""))
+        changes.push(("goal", "null"))
+    } else if kind == "request" && status == "pending" {
+        changes.push(("status", quote("expired")))
+        changes.push(("resolvedAt", quote(at)))
+        changes.push(("responseCapability", "{\"type\":\"not_resumable\",\"reason\":\"Imported history\"}"))
+    } else if kind == "contextTransfer" {
+        if status == "pending" { changes.push(("status", quote("failed"))) }
+    } else if status == "pending" || status == "queued" || status == "running" || status == "waiting" || status == "starting" || status == "preparing" {
+        changes.push(("status", quote("interrupted")))
+        changes.push(("completedAt", quote(at)))
+        if kind == "run" {
+            changes.push(("queuePosition", "null"))
+            changes.push(("queueHeld", ""))
+            changes.push(("explicitQueue", ""))
+            changes.push(("steerWhenReadyRunId", ""))
+        }
+    }
+    if kind == "item" || kind == "message" {
+        if cursor.bool_or("streaming", false)? { changes.push(("streaming", "false")) }
+    }
+    if kind == "item" {
+        for key in ["secretStatus", "linkStatus", "handoffStatus", "feedbackStatus"] {
+            if cursor.str_or(key, "")? == "pending" { changes.push((key.clone(), quote("cancelled"))) }
+        }
+    }
+    if changes.is_empty() { return move json }
+    with_fields(json, changes)?
+}
+
+priv fn import_thread(mut src: bsqlite.Database, mut db: bsqlite.Database, tables: Vec<HistoryTable>, mut state: ImportState, id: str, json: str) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad, ImportError } {
+    let thread = std.json.decode<Thread>(json)?
+    if thread.deleted_at.is_some() { return }
+    if id.is_empty() || id.contains("\n") || thread.id != id || field(thread.model_selection, "model").is_empty() {
+        fail import_error("Invalid thread id or model in chat $id.")
+    }
+    if column(mut db, "SELECT id FROM project WHERE id=?", [text(thread.project_id)])?.is_empty() {
+        fail import_error("Missing project ${thread.project_id} for chat $id.")
+    }
+    thread.title_regeneration = "null"
+    thread.rollback_request_id = .None
+    let row = Row {
+        thread, provider: .None, session: .None, latest: .None, live: .None,
+        queue: [], capturing: .None, pending: .None, user_message_at: .None, last_error: .None,
+        stop_requested: false, items: 0, runs: 0, baseline: false, completed_ms: 0,
+    }
+    let _ = db.exec("BEGIN")?
+    defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+    let ord: u64 = 0
+    let native: Map<str, str> = Map.new()
+    for table in tables {
+        let name = "$PROJECTIONS${table.name}"
+        let keys = src.query_params("SELECT rowid FROM $name WHERE ${table.owner}=? ORDER BY ${table.order}", [text(id)])?
+        if keys.rows.is_empty() { continue }
+        let read = src.prepare("SELECT payload_json FROM $name WHERE rowid=?")?
+        try {
+            for key in keys.rows {
+                read.bind(1, key.vals[0])?
+                if !(read.step(mut src)? is .Row) { fail import_error("Missing record in $name for chat $id.") }
+                let payload = read.column(0)?.as_str() ?? fail import_error("Expected JSON in $name for chat $id.")
+                read.reset(mut src)?
+                ord += 1
+                import_record(mut db, mut state, mut row, mut native, table.kind, move payload, ord)?
+            }
+        } catch {
+            error => {
+                close_reader(move read, mut src)?
+                fail error
+            }
+        }
+        close_reader(move read, mut src)?
+    }
+    if row.latest is .Some(last) {
+        if last.completed_at is .Some(at) {
+            if (try std.time.parse_rfc3339(at)).ok() is .Some(stamp) { row.completed_ms = stamp.ns / 1_000_000 }
+        }
+    }
+    if row.provider is .Some(provider) {
+        row.thread.active_provider_thread_id = .Some(provider.id.clone())
+        let driver = provider.provider_instance_id.clone()
+        row.away = row.away.filter { agent => agent.driver != driver }
+    }
+    row.started = row.runs
+    row.knows = knows_of(row)
+    row.since = row.started
+    row.untold = row.knows < row.started || (row.items != 0 && row.provider.is_none())
+    state.doc = upsert_search_doc(mut db, state.doc, "t\n$id", id, "title", "", "title", row.thread.created_at, row.thread.title, "")?
+    put_keyed(mut db, "thread", id, std.json.encode(row))?
+    let _ = db.exec("COMMIT")?
+    state.report.chats += 1
+}
+
+priv fn close_reader(move read: bsqlite.Statement, mut src: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move read, mut src) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(st) => { bsqlite.internal.release_statement(move st); fail bsqlite.Error.Usage }
+    }
+}
+
+priv fn import_record(mut db: bsqlite.Database, mut state: ImportState, mut row: Row, mut native: Map<str, str>, kind: str, move payload: str, ord: u64) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad, ImportError } {
+    let thread = row.thread.id.clone()
+    let json = ended(kind, move payload, row.thread.updated_at)?
+    let c = std.json.Cursor.new(json)
+    let id = c.field("id")?.as_str()?
+    if id.is_empty() || c.str_or("threadId", thread)? != thread {
+        fail import_error("Invalid $kind record in chat $thread.")
+    }
+    if kind == "run" {
+        // A queued run may have neither a root node nor an attempt yet.
+        let ordinal = c.field("ordinal")?.as_u64()?
+        if ordinal == 0 || ordinal >= std.u64.MAX / 1_000_000 - 1 { fail import_error("Invalid run ordinal in chat $thread.") }
+        row.runs = std.num.max(row.runs, ordinal)
+        let status = c.field("status")?.as_str()?
+        if status != "rolled_back" {
+            row.latest = .Some(LatestRun {
+                id: id.clone(), ordinal, status, requested_at: c.field("requestedAt")?.as_str()?,
+                started_at: c.opt_str("startedAt")?, completed_at: c.opt_str("completedAt")?,
+            })
+        }
+    } else if kind == "attempt" {
+        if c.opt_str("nativeThreadId")? is .Some(session) {
+            if c.opt_str("providerThreadId")? is .Some(provider) { native.insert(provider, session) }
+        }
+    } else if kind == "providerThread" {
+        if c.opt_str("appThreadId")? == .Some(thread.clone()) && c.opt_str("ownerNodeId")?.is_none() {
+            let provider = std.json.decode<ProviderThread>(with_fields(json, [("nativeMetadata", "null"), ("nativeConversationHeadRef", "null")])?)?
+            if provider.native_thread_ref.is_none() && native.lookup(id) is .Some(session) {
+                provider.native_thread_ref = .Some(provider_ref(provider.driver, session, "strong"))
+                json = with_fields(json, [("nativeThreadRef", std.json.encode(provider.native_thread_ref))])?
+            }
+            remember_provider(mut row, move provider)
+        }
+    } else if kind == "message" {
+        let msg = std.json.decode<Message>(json)?
+        if msg.role == "user" { row.user_message_at = .Some(msg.created_at.clone()) }
+        if !msg.text.is_empty() && (msg.role == "assistant" || (msg.role == "user" && msg.created_by == "user")) {
+            state.doc = upsert_search_doc(mut db, state.doc, "m\n$thread\n$id", thread, "message", id, msg.role, msg.created_at, "", msg.text)?
+        }
+        import_attachments(mut db, mut state, thread, msg.attachments)?
+        state.report.messages += 1
+    } else if kind == "item" {
+        let _ = c.field("ordinal")?.as_u64()?
+        let item_type = c.field("type")?.as_str()?
+        if item_type == "user_input_request" && c.opt_field("questionAnswer")? is .Some(answer) {
+            if answer.opt_field("attachmentsByQuestionId")? is .Some(found) {
+                let groups = found
+                while groups.next_field()? is .Some(group) {
+                    import_attachments(mut db, mut state, thread, std.text.from_utf8_lossy(group.value.raw()?))?
+                }
+            }
+        }
+        if c.get_field("attachments")?.is_some() { import_attachments(mut db, mut state, thread, raw_field(json, "attachments"))? }
+        if item_type == "dynamic_tool" && c.opt_field("output")? is .Some(result) && result.kind()? is .Object {
+            for name in ["htmlRender", "t3McpApp"] {
+                if result.opt_field(name)? is .Some(render) && render.kind()? is .Object {
+                    if render.opt_str("attachmentId")? is .Some(file) { import_tool_file(mut db, mut state, thread, file)? }
+                }
+            }
+            if c.str_or("toolName", "")?.ends_with("preview_recording_stop") {
+                if result.opt_str("id")? is .Some(file) { import_tool_file(mut db, mut state, thread, file)? }
+            }
+        }
+        let output = c.get_field("output")?.is_some()
+        if output || c.get_field("oldStr")?.is_some() || c.get_field("newStr")?.is_some() {
+            // output is keyed by item id alone, even across unrelated chats.
+            if !column(mut db, "SELECT thread FROM output WHERE item=?", [text(id)])?.is_empty() {
+                fail import_error("Tool output $id already belongs to another chat.")
+            }
+            put_output(mut db, thread, id, json)?
+            json = with_fields(json, [("oldStr", ""), ("newStr", ""), ("output", ""), ("outputOmitted", if output { "true" } else { "" })])?
+        }
+        row.items += 1
+    }
+    // A new store starts its event sequence at zero. All imported history precedes it.
+    run(mut db, "INSERT INTO entity(key,thread,kind,ord,json) VALUES(?,?,?,?,?)", [
+        text("$thread\n$kind\n$id"), text(thread), text(kind), bsqlite.OwnedVal.Int(std.i64.MIN + ord.to_i64()), text(json),
+    ])?
+}
+
+priv fn remember_provider(mut row: Row, move provider: ProviderThread) {
+    if row.thread.active_provider_thread_id == .Some(provider.id.clone()) {
+        row.provider = .Some(move provider)
+        return
+    }
+    let driver = provider.provider_instance_id.clone()
+    if row.thread.active_provider_thread_id.is_none() && driver == row.thread.provider_instance_id {
+        if row.provider is .Some(old) {
+            if (old.last_run_ordinal ?? 0) > (provider.last_run_ordinal ?? 0) { return }
+        }
+        row.provider = .Some(move provider)
+        return
+    }
+    let knows = if provider.native_thread_ref.is_some() { provider.last_run_ordinal ?? 0 } else { 0 }
+    let away = Away { driver: driver.clone(), provider: .Some(move provider), knows }
+    for i in 0..row.away.len() {
+        if row.away[i].driver == driver {
+            if knows >= row.away[i].knows { row.away[i] = move away }
+            return
+        }
+    }
+    row.away.push(move away)
+}
+
+priv fn import_attachments(mut db: bsqlite.Database, mut state: ImportState, thread: str, attachments: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in attachment_ids_of(attachments) {
+        put_attachment_ref(mut db, id, thread)?
+        report_file(mut state, id)
+    }
+}
+
+priv fn report_file(mut state: ImportState, id: str) needs { std.sys.Fs } {
+    if !state.listed.insert(id.clone()) || attach.resolve_by_id(state.destination, id).is_some() { return }
+    if attach.resolve_by_id(state.files, id) is .Some(path) { state.report.attachments.push((path, id.clone())) }
+}
+
+priv fn import_tool_file(mut db: bsqlite.Database, mut state: ImportState, thread: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(segment) = attach.parse_thread_segment(id) else { return }
+    if attach.to_safe_thread_segment(thread) != .Some(segment) { return }
+    put_attachment_ref(mut db, id, thread)?
+    report_file(mut state, id)
+}

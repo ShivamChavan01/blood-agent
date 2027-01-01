@@ -1,0 +1,310 @@
+/// The changes panel and the Git actions: what they ask the core, and what they keep.
+namespace window
+
+@derive(Copy, Eq)
+enum Scope { Uncommitted, Turn, Chat }
+
+struct Vcs {
+    repo: bool = false,
+    branch: str = "",
+    dirty: bool = false,
+    adds: u64 = 0,
+    dels: u64 = 0,
+    ahead: u64 = 0,
+    behind: u64 = 0,
+    has_upstream: bool = false,
+}
+
+/// Extra fields the window keeps for the panel. Held on State as `changes`.
+struct Changes {
+    open: bool = false,
+    width: f32 = 420.0,
+    drag: bool = false,
+    scope: Scope = .Uncommitted,
+    turn_from: u64 = 0,
+    turn_to: u64 = 0,
+    turns: u64 = 0,
+    cwd: str = "",
+    vcs: Vcs = Vcs {},
+    follow: u64 = 0,
+    refs: Vec<str> = [],
+    busy: str = "",
+    progress: str = "",
+    commit_text: str = "",
+    branch_text: str = "",
+    place: str = "root",
+    base: str = "",
+    diff: Diff = Diff {},
+    waiting: bool = false,
+    /// The last request for a diff. Answers to older ones are dropped.
+    want: u64 = 0,
+    /// Files whose patches are still to be asked for, last first, and the patches so far.
+    todo: Vec<str> = [],
+    got: str = "",
+    fold_file: u64 = 0,
+    fold_line: u64 = 0,
+}
+
+fn State.main_with_panel(s: State) -> f32 {
+    s.w - SIDE - 1.0 - if s.changes.open { s.changes.width + 6.0 } else { 0.0 }
+}
+
+/// The row with Commit, Push and Pull request.
+const GIT_ROW: f32 = 48.0
+
+/// The row above an empty chat's message box, with where its work happens.
+fn State.place_h(s: State) -> f32 { if s.open.is_empty() && !s.fresh.is_empty() { 36.0 } else { 0.0 } }
+
+fn State.diff_h(s: State) -> f32 { s.h - HEAD - GIT_ROW }
+
+/// Folder Git should look at: the chat's worktree, or the project's folder.
+fn State.git_cwd(s: State) -> str {
+    if s.current() is .Some(i) {
+        if !s.chats[i].worktree.is_empty() { return s.chats[i].worktree.clone() }
+        for p in s.projects { if p.id == s.chats[i].project { return p.root.clone() } }
+    }
+    if !s.fresh.is_empty() { for p in s.projects { if p.id == s.fresh { return p.root.clone() } } }
+    ""
+}
+
+fn State.watch_git(mut s: State) {
+    if s.changes.follow != 0 { s.out.push("{\"_tag\":\"Interrupt\",\"requestId\":${s.changes.follow}}"); s.changes.follow = 0 }
+    let cwd = s.git_cwd()
+    s.changes.cwd = cwd.clone()
+    // Another chat: its diff and its turns are its own.
+    s.changes.diff = Diff {}
+    s.changes.want = 0
+    s.changes.scope = .Uncommitted
+    s.changes.turn_to = 0
+    if cwd.is_empty() { s.changes.vcs = Vcs {}; return }
+    s.changes.follow = s.order("subscribeVcsStatus", "{\"cwd\":${std.json.encode(cwd)}}")
+}
+
+fn State.toggle_panel(mut s: State) needs { ui.WindowHost } {
+    let scroll = s.scroll
+    let stuck = s.stuck
+    s.changes.open = !s.changes.open
+    s.fit()
+    if !stuck { s.scroll = scroll; s.stuck = false; s.settle() }
+    if s.changes.open { s.load_diff() }
+}
+
+fn State.load_diff(mut s: State) {
+    if s.changes.cwd.is_empty() { s.changes.cwd = s.git_cwd() }
+    if s.changes.cwd.is_empty() { return }
+    s.changes.waiting = true
+    match s.changes.scope {
+        .Uncommitted => {
+            let of = s.order("review.getDiffPreview", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"sourceKind\":\"working-tree\",\"ignoreWhitespace\":true,\"metadataOnly\":true}")
+            s.jobs.insert(of, .Preview)
+            s.changes.want = of
+        }
+        .Turn => {
+            if s.open.is_empty() || s.changes.turn_to == 0 { s.changes.waiting = false; return }
+            let of = s.order("orchestration.getTurnDiff", "{\"threadId\":${std.json.encode(s.open)},\"fromTurnCount\":${s.changes.turn_from},\"toTurnCount\":${s.changes.turn_to}}")
+            s.jobs.insert(of, .TurnDiff)
+            s.changes.want = of
+        }
+        .Chat => {
+            if s.open.is_empty() { s.changes.waiting = false; return }
+            let of = s.order("orchestration.getFullThreadDiff", "{\"threadId\":${std.json.encode(s.open)},\"toTurnCount\":${s.changes.turns}}")
+            s.jobs.insert(of, .TurnDiff)
+            s.changes.want = of
+        }
+    }
+}
+
+fn State.take_preview(mut s: State, of: u64, json: str) {
+    if of != s.changes.want { return }
+    let patch = patch_of_preview(json)
+    if !patch.is_empty() { s.changes.waiting = false; s.show_patch(patch); return }
+    let d = files_from_preview(json)
+    s.changes.todo = []
+    s.changes.got = ""
+    for f in d.files {
+        let prev = if f.previous.is_empty() { "" } else { ",\"previousPath\":${std.json.encode(f.previous)}" }
+        s.changes.todo.push("{\"path\":${std.json.encode(f.path)}$prev,\"sourceKind\":\"working-tree\",\"changeType\":${std.json.encode(f.change)}}")
+    }
+    if s.changes.todo.len() == 0 { s.changes.waiting = false; s.changes.diff = move d; return }
+    s.changes.todo.reverse()
+    s.ask_patches()
+}
+
+/// Asks for the patches of the next few files. A preview of everything is capped and would drop a long file.
+priv fn State.ask_patches(mut s: State) {
+    let parts: Vec<str> = []
+    while parts.len() < 32 {
+        let one = s.changes.todo.pop() ?? break
+        parts.push(move one)
+    }
+    let of = s.order("review.getDiffPreview", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"sourceKind\":\"working-tree\",\"ignoreWhitespace\":true,\"files\":[${std.text.join(parts, ",")}]}")
+    s.jobs.insert(of, .Patches)
+    s.changes.want = of
+}
+
+fn State.take_patches(mut s: State, of: u64, json: str) {
+    if of != s.changes.want { return }
+    s.changes.got.push(patch_of_preview(json))
+    if s.changes.todo.len() > 0 { s.ask_patches(); return }
+    s.changes.waiting = false
+    let got = std.mem.replace(mut s.changes.got, "")
+    s.show_patch(got)
+}
+
+/// Shows a patch at the place where the last one was scrolled to, since most are the same one a little later.
+priv fn State.show_patch(mut s: State, patch: str) {
+    let at = s.changes.diff.scroll
+    s.changes.diff = parse_patch(patch)
+    s.changes.diff.scroll = at
+    s.changes.diff.roll(0.0, s.diff_h())
+}
+
+fn State.take_turn_diff(mut s: State, of: u64, json: str) {
+    if of != s.changes.want { return }
+    s.changes.waiting = false
+    s.show_patch(patch_of_turn(json))
+}
+
+fn State.take_vcs_json(mut s: State, json: str) {
+    let bytes = std.bytes.of_str(json)
+    let was = (s.changes.vcs.branch.clone(), s.changes.vcs.dirty, s.changes.vcs.adds, s.changes.vcs.dels)
+    let first = false
+    let _ = try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        let tag = top.str_or("_tag", "")?
+        first = tag == "snapshot"
+        let local = if tag == "snapshot" || tag == "localUpdated" { top.field("local")? } else { top }
+        if tag == "snapshot" || tag == "localUpdated" || top.get_field("isRepo")? is .Some(_) {
+            s.changes.vcs.repo = local.bool_or("isRepo", false)?
+            s.changes.vcs.branch = (try { local.opt_str("refName")? }).ok().unwrap_or(.None) ?? s.changes.vcs.branch.clone()
+            s.changes.vcs.dirty = local.bool_or("hasWorkingTreeChanges", false)?
+            if local.get_field("workingTree")? is .Some(wt) {
+                s.changes.vcs.adds = (try { wt.field("insertions")?.as_u64()? }).ok() ?? 0
+                s.changes.vcs.dels = (try { wt.field("deletions")?.as_u64()? }).ok() ?? 0
+            }
+        }
+        if tag == "snapshot" && top.get_field("remote")? is .Some(remote) && remote.kind()? == .Object {
+            s.changes.vcs.has_upstream = remote.bool_or("hasUpstream", false)?
+            s.changes.vcs.ahead = (try { remote.field("aheadCount")?.as_u64()? }).ok() ?? 0
+            s.changes.vcs.behind = (try { remote.field("behindCount")?.as_u64()? }).ok() ?? 0
+        }
+        if tag == "remoteUpdated" && top.get_field("remote")? is .Some(remote) && remote.kind()? == .Object {
+            s.changes.vcs.has_upstream = remote.bool_or("hasUpstream", false)?
+            s.changes.vcs.ahead = (try { remote.field("aheadCount")?.as_u64()? }).ok() ?? 0
+            s.changes.vcs.behind = (try { remote.field("behindCount")?.as_u64()? }).ok() ?? 0
+        }
+    }
+    let moved = was.0 != s.changes.vcs.branch || was.1 != s.changes.vcs.dirty || was.2 != s.changes.vcs.adds || was.3 != s.changes.vcs.dels
+    if moved && !first { s.ask_refs() }
+    if s.changes.open && (first || moved && s.changes.scope == .Uncommitted) { s.load_diff() }
+}
+
+fn State.ask_refs(mut s: State) {
+    if s.changes.cwd.is_empty() { s.changes.cwd = s.git_cwd() }
+    if s.changes.cwd.is_empty() { return }
+    let of = s.order("vcs.listRefs", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"refKind\":\"local\",\"limit\":80}")
+    s.jobs.insert(of, .Refs)
+}
+
+fn State.take_refs(mut s: State, json: str) {
+    s.changes.refs = []
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let list = std.json.Cursor.new(bytes.view_of()).field("refs")?
+        while list.next_elem()? is .Some(r) { s.changes.refs.push(r.str_or("name", "")?) }
+    }
+}
+
+fn State.switch_branch(mut s: State, name: str) {
+    if s.changes.cwd.is_empty() { return }
+    let of = s.order("vcs.switchRef", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"refName\":${std.json.encode(name)}}")
+    s.jobs.insert(of, .Git)
+    s.menu = .None
+}
+
+fn State.make_branch(mut s: State) {
+    let name = s.changes.branch_text.trim()
+    if name.is_empty() || s.changes.cwd.is_empty() { return }
+    let of = s.order("vcs.createRef", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"refName\":${std.json.encode(name)},\"switchRef\":true}")
+    s.jobs.insert(of, .Git)
+    s.menu = .None
+    s.changes.branch_text = ""
+}
+
+fn State.run_git(mut s: State, action: str) {
+    if s.changes.cwd.is_empty() || !s.changes.busy.is_empty() { return }
+    s.next += 1
+    let action_id = "${s.salt}-git-${s.next}"
+    let message = if action == "commit" || action == "commit_push" || action == "commit_push_pr" {
+        ",\"commitMessage\":${std.json.encode(s.changes.commit_text)}"
+    } else { "" }
+    let of = s.order("git.runStackedAction", "{\"actionId\":\"$action_id\",\"cwd\":${std.json.encode(s.changes.cwd)},\"action\":\"$action\"$message}")
+    s.jobs.insert(of, .Git)
+    s.changes.busy = action.clone()
+    s.changes.progress = match action { "commit" => "Committing...", "push" => "Pushing...", "create_pr" => "Making a pull request...", _ => "Working..." }
+}
+
+fn State.take_git_chunk(mut s: State, json: str) {
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let v = std.json.Cursor.new(bytes.view_of())
+        let kind = v.str_or("kind", "")?
+        if kind == "phase_started" { s.changes.progress = v.str_or("label", s.changes.progress)? }
+        if kind == "hook_output" { s.changes.progress = v.str_or("text", s.changes.progress)? }
+        if kind == "action_failed" {
+            s.changes.busy = ""
+            s.note = v.str_or("message", "Git couldn't finish.")?
+            s.changes.progress = ""
+        }
+        if kind == "action_finished" {
+            s.changes.busy = ""
+            s.changes.progress = ""
+            s.changes.commit_text = ""
+            if s.changes.open { s.load_diff() }
+        }
+    }
+}
+
+fn State.open_turn(mut s: State, turn: u64) needs { ui.WindowHost } {
+    s.changes.scope = .Turn
+    s.changes.turn_to = turn
+    s.changes.turn_from = if turn > 0 { turn - 1 } else { 0 }
+    if !s.changes.open { s.toggle_panel() } else { s.load_diff() }
+}
+
+fn State.note_turns(mut s: State) {
+    let n: u64 = 0
+    for item in s.items { if item.turn > n { n = item.turn } }
+    s.changes.turns = n
+    if s.changes.turn_to == 0 && n > 0 { s.changes.turn_to = n; s.changes.turn_from = n - 1 }
+}
+
+fn State.expand_fold(mut s: State, file: u64, line: u64) {
+    if file >= s.changes.diff.files.len() || line >= s.changes.diff.lines.len() { return }
+    // Unchanged lines already in the patch only need the fold opened. Gaps between hunks need the file.
+    if s.changes.diff.lines[line].kind != .Hunk {
+        s.changes.diff.toggle_fold(file, line)
+        return
+    }
+    let f = s.changes.diff.files[file]
+    let of = s.order("review.getDiffFileContents", "{\"cwd\":${std.json.encode(s.changes.cwd)},\"sourceKind\":\"working-tree\",\"changeType\":${std.json.encode(f.change)},\"baseRef\":\"HEAD\",\"headRef\":null,\"oldPath\":${std.json.encode(if f.previous.is_empty() { f.path.clone() } else { f.previous.clone() })},\"newPath\":${std.json.encode(f.path)}}")
+    s.jobs.insert(of, .Contents)
+    s.changes.fold_file = file
+    s.changes.fold_line = line
+}
+
+fn State.take_contents(mut s: State, json: str) {
+    let text = (try { std.json.Cursor.new(std.bytes.of_str(json).view_of()).str_or("newContents", "")? }).ok() ?? ""
+    if !text.is_empty() { s.changes.diff.fill_fold(s.changes.fold_file, s.changes.fold_line, text) }
+    else { s.changes.diff.toggle_fold(s.changes.fold_file, s.changes.fold_line) }
+}
+
+fn workspace_json(place: str, branch: str) -> str {
+    if place == "worktree" {
+        let base = if branch.is_empty() { "master" } else { branch.clone() }
+        "{\"type\":\"worktree\",\"baseRef\":${std.json.encode(base)}}"
+    } else {
+        let b = if branch.is_empty() { "" } else { ",\"branch\":${std.json.encode(branch)}" }
+        "{\"type\":\"root\"$b}"
+    }
+}

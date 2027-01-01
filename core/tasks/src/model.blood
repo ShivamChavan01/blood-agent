@@ -1,0 +1,569 @@
+/// Wire types, contract validation, JSON encoding, and chat launch payload builders.
+namespace tasks
+
+pub const MISSED_RUN_ERROR: str = "Missed a scheduled run because the server was not running at that time."
+pub const RESTART_RUN_ERROR: str = "Run was interrupted by a server restart."
+pub const FAILED_RUN_ERROR: str = "The run failed."
+pub const STOPPED_RUN_ERROR: str = "The run was stopped."
+pub const CANCELLED_RUN_ERROR: str = "The run was cancelled."
+
+@derive(Show)
+pub struct TasksError {
+    pub message: str,
+    pub task_id: Option<str>,
+}
+
+pub fn task_err(message: str, task_id: Option<str>) -> TasksError {
+    TasksError { message: message.clone(), task_id: task_id.clone() }
+}
+
+/// Exact `ScheduledTaskError` wire JSON matching `packages/contracts/src/scheduledTask.ts`.
+pub fn TasksError.json(e: TasksError) -> str {
+    error_json(e.message, e.task_id)
+}
+
+pub fn error_json(message: str, task_id: Option<str>) -> str {
+    let tid = match task_id {
+        .Some(id) if id.len() != 0 => ",\"taskId\":${std.json.encode(id)}",
+        _ => "",
+    }
+    "{\"_tag\":\"ScheduledTaskError\",\"message\":${std.json.encode(message)}${tid}}"
+}
+
+/// Answer to one `Tasks.request` call on the owner thread.
+pub enum Answer {
+    /// One JSON reply; the request finishes.
+    Value(str),
+    /// First chunk (JSON array) for a subscription stream that stays open.
+    Open(str),
+    /// Tagged failure JSON (`ScheduledTaskError`).
+    Failed(str),
+}
+
+/// One due or manual task ready for the lead to dispatch to `chat.Chat.command`.
+pub struct Launch {
+    /// Unique run token; pass back to `Tasks.started` or `Tasks.gate_skipped`.
+    pub run_id: str,
+    pub task_id: str,
+    pub project_id: str,
+    /// Bound thread id for `message.dispatch`, or `None` for `orchestration.launchThread`.
+    pub thread_id: Option<str>,
+    /// `"orchestration.launchThread"` or `"orchestration.dispatchCommand"`.
+    pub tag: str,
+    /// Exact JSON payload for `chat.Chat.command(tag, payload, now_ms)`.
+    pub payload: str,
+    /// Idempotency key embedded in `payload` (`"scheduled-task:<fire_key>"`).
+    pub command_id: str,
+    /// Message id embedded in `payload` (`"scheduled-task-message:<fire_key>"`).
+    pub message_id: str,
+    /// Present only on timed runs of tasks with a `gateScript`. Run off the owner thread
+    /// with `run_gate(script, cwd)` before dispatching; on skip/fail call `Tasks.gate_skipped`.
+    pub gate_script: Option<str>,
+}
+
+/// Result of running a task's gate script on a worker thread.
+@derive(Eq, Show)
+pub enum GateResult {
+    Passed,
+    Skipped,
+    Failed(str),
+}
+
+/// Full persisted record for one scheduled task.
+pub struct TaskRecord {
+    pub id: str,
+    pub title: str,
+    pub prompt: str,
+    pub enabled: bool,
+    pub schedule: Schedule,
+    pub project_id: str,
+    pub thread_id: Option<str>,
+    pub thread_mode: str,
+    pub send_mode: str,
+    pub workspace_strategy: str,
+    pub model_selection: str,
+    pub runtime_mode: str,
+    pub interaction_mode: str,
+    pub created_by: str,
+    pub creation_source: str,
+    pub created_from: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub next_run_at: Option<str>,
+    pub next_run_ms: Option<i64>,
+    pub last_run_at: Option<str>,
+    pub last_run_ms: Option<i64>,
+    pub last_run_status: str,
+    pub last_run_error: Option<str>,
+    pub last_run_queued: bool,
+    pub pending_outcome_thread_id: Option<str>,
+    pub pending_outcome_message_id: Option<str>,
+    pub run_count: u64,
+    pub gate_script: Option<str>,
+    pub active_run_id: Option<str>,
+    pub active_trigger: Option<str>,
+    pub active_slot_ms: Option<i64>,
+    pub last_fired_slot_ms: Option<i64>,
+}
+
+/// Parsed and validated `scheduledTasks.upsert` input.
+pub struct UpsertInput {
+    pub id: Option<str>,
+    pub require_existing: bool,
+    pub command_id: Option<str>,
+    pub title: str,
+    pub prompt: str,
+    pub enabled: bool,
+    pub schedule: Schedule,
+    pub project_id: str,
+    pub thread_id: Option<str>,
+    pub unbind_thread: bool,
+    pub thread_mode: Option<str>,
+    pub send_mode: Option<str>,
+    pub workspace_strategy: str,
+    pub model_selection: str,
+    pub runtime_mode: str,
+    pub interaction_mode: str,
+    pub has_gate_script: bool,
+    pub gate_script: Option<str>,
+    pub created_by: Option<str>,
+    pub creation_source: Option<str>,
+    pub created_from: Option<str>,
+}
+
+pub fn effective_send_mode(thread_mode: str, send_mode: str) -> str {
+    if thread_mode == "continue" { send_mode.clone() } else { "queue" }
+}
+
+/// Encode `Schedule` to exact contract JSON.
+pub fn encode_schedule(s: Schedule) -> str {
+    match s {
+        .Interval { every_ms } => "{\"type\":\"interval\",\"everyMs\":${every_ms}}",
+        .FixedTime { time_of_day, weekdays, has_weekdays, .. } => {
+            if has_weekdays {
+                let w = "["
+                for i in 0..weekdays.len() {
+                    if i > 0 { w.push(",") }
+                    w.push("${weekdays[i]}")
+                }
+                w.push("]")
+                "{\"type\":\"fixed_time\",\"timeOfDay\":${std.json.encode(time_of_day)},\"weekdays\":${w}}"
+            } else {
+                "{\"type\":\"fixed_time\",\"timeOfDay\":${std.json.encode(time_of_day)}}"
+            }
+        },
+        .Once { run_at, .. } => "{\"type\":\"once\",\"runAt\":${std.json.encode(run_at)}}",
+    }
+}
+
+/// Encode `TaskRecord` to exact `ScheduledTask` wire JSON matching `packages/contracts/src/scheduledTask.ts`.
+pub fn encode_task(t: TaskRecord) -> str {
+    let out = "{"
+    out.push("\"id\":${std.json.encode(t.id)}")
+    out.push(",\"title\":${std.json.encode(t.title)}")
+    out.push(",\"prompt\":${std.json.encode(t.prompt)}")
+    out.push(",\"enabled\":${if t.enabled { "true" } else { "false" }}")
+    out.push(",\"schedule\":${encode_schedule(t.schedule)}")
+    out.push(",\"projectId\":${std.json.encode(t.project_id)}")
+    out.push(",\"threadId\":${opt_json_str(t.thread_id)}")
+    out.push(",\"threadMode\":${std.json.encode(t.thread_mode)}")
+    out.push(",\"sendMode\":${std.json.encode(t.send_mode)}")
+    out.push(",\"workspaceStrategy\":${t.workspace_strategy}")
+    out.push(",\"modelSelection\":${t.model_selection}")
+    out.push(",\"runtimeMode\":${std.json.encode(t.runtime_mode)}")
+    out.push(",\"interactionMode\":${std.json.encode(t.interaction_mode)}")
+    out.push(",\"createdBy\":${std.json.encode(t.created_by)}")
+    out.push(",\"creationSource\":${std.json.encode(t.creation_source)}")
+    if t.created_from is .Some(cf) {
+        out.push(",\"createdFrom\":${cf}")
+    }
+    out.push(",\"createdAt\":${std.json.encode(t.created_at)}")
+    out.push(",\"updatedAt\":${std.json.encode(t.updated_at)}")
+    out.push(",\"nextRunAt\":${opt_json_str(t.next_run_at)}")
+    out.push(",\"lastRunAt\":${opt_json_str(t.last_run_at)}")
+    out.push(",\"lastRunStatus\":${std.json.encode(t.last_run_status)}")
+    out.push(",\"lastRunError\":${opt_json_str(t.last_run_error)}")
+    if t.last_run_queued {
+        out.push(",\"lastRunQueued\":true")
+    }
+    if t.pending_outcome_message_id.is_some() && t.last_run_status == "succeeded" {
+        out.push(",\"lastRunInProgress\":true")
+    }
+    out.push(",\"runCount\":${t.run_count}")
+    if t.gate_script is .Some(gs) {
+        out.push(",\"gateScript\":${std.json.encode(gs)}")
+    }
+    out.push("}")
+    out
+}
+
+/// Encode `ScheduledTaskListResult` JSON (`{"tasks":[...],"timeZone":"..."}`).
+pub fn encode_list_result(tasks: [TaskRecord], tz_name: str) -> str {
+    let out = "{\"tasks\":["
+    for i in 0..tasks.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_task(tasks[i]))
+    }
+    out.push("],\"timeZone\":${std.json.encode(tz_name)}}")
+    out
+}
+
+priv fn opt_json_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => std.json.encode(s),
+        .None => "null",
+    }
+}
+
+/// Build the exact `Launch` for a task (either `orchestration.launchThread` or `message.dispatch`).
+pub fn build_launch(t: TaskRecord, started_ms: i64, trigger: str, seq: u64) -> Launch {
+    let fire_key = "${t.id}:${started_ms}:${trigger}"
+    let run_id = "scheduled-run:${fire_key}:${seq}"
+    let command_id = "scheduled-task:${fire_key}"
+    let message_id = "scheduled-task-message:${fire_key}"
+    let gate: Option<str> = if trigger == "scheduled" { t.gate_script.clone() } else { .None }
+
+    if t.thread_mode != "new_thread" && t.thread_id is .Some(tid) {
+        let send_mode = effective_send_mode(t.thread_mode, t.send_mode)
+        let p = "{"
+        p.push("\"type\":\"message.dispatch\"")
+        p.push(",\"commandId\":${std.json.encode(command_id)}")
+        p.push(",\"threadId\":${std.json.encode(tid)}")
+        p.push(",\"messageId\":${std.json.encode(message_id)}")
+        p.push(",\"scheduledTaskId\":${std.json.encode(t.id)}")
+        p.push(",\"text\":${std.json.encode(t.prompt)}")
+        p.push(",\"attachments\":[]")
+        if send_mode == "auto" {
+            p.push(",\"deliveryIntent\":\"auto\"")
+        } else {
+            p.push(",\"explicitQueue\":true")
+        }
+        if t.thread_mode == "fresh_session" {
+            p.push(",\"freshContext\":true")
+        }
+        p.push(",\"dispatchMode\":{\"type\":\"queue_after_active\"}")
+        p.push(",\"createdBy\":${std.json.encode(t.created_by)}")
+        p.push(",\"creationSource\":${std.json.encode(t.creation_source)}")
+        p.push("}")
+        Launch {
+            run_id,
+            task_id: t.id.clone(),
+            project_id: t.project_id.clone(),
+            thread_id: .Some(tid.clone()),
+            tag: "orchestration.dispatchCommand",
+            payload: p,
+            command_id,
+            message_id,
+            gate_script: gate,
+        }
+    } else {
+        let p = "{"
+        p.push("\"commandId\":${std.json.encode(command_id)}")
+        p.push(",\"projectId\":${std.json.encode(t.project_id)}")
+        p.push(",\"title\":${std.json.encode(t.title)}")
+        p.push(",\"titleRenamed\":true")
+        p.push(",\"modelSelection\":${t.model_selection}")
+        p.push(",\"runtimeMode\":${std.json.encode(t.runtime_mode)}")
+        p.push(",\"interactionMode\":${std.json.encode(t.interaction_mode)}")
+        p.push(",\"workspaceStrategy\":${t.workspace_strategy}")
+        p.push(",\"initialMessage\":{\"messageId\":${std.json.encode(message_id)},\"scheduledTaskId\":${std.json.encode(t.id)},\"text\":${std.json.encode(t.prompt)},\"attachments\":[]}")
+        p.push(",\"createdBy\":${std.json.encode(t.created_by)}")
+        p.push(",\"creationSource\":${std.json.encode(t.creation_source)}")
+        p.push("}")
+        Launch {
+            run_id,
+            task_id: t.id.clone(),
+            project_id: t.project_id.clone(),
+            thread_id: .None,
+            tag: "orchestration.launchThread",
+            payload: p,
+            command_id,
+            message_id,
+            gate_script: gate,
+        }
+    }
+}
+
+// --- JSON parsing & validation helpers ---
+
+pub fn parse_schedule_json(raw: str, for_upsert: bool, task_id: Option<str>) -> Schedule fails { TasksError } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = c.opt_str("type") catch { _ => fail task_err("Schedule must be a JSON object.", task_id) }
+    let .Some(t) = kind else { fail task_err("Schedule is missing 'type'.", task_id) }
+
+    if t == "webhook" {
+        fail task_err("Webhook scheduled tasks are not supported on this server.", task_id)
+    }
+    if t == "interval" {
+        let every_c = (c.get_field("everyMs") catch { _ => fail task_err("Invalid interval schedule.", task_id) })
+            ?? fail task_err("Interval schedule requires everyMs.", task_id)
+        let raw_num = raw_of(every_c, task_id)?
+        let every_ms = std.num.parse_i64(raw_num.trim()) catch {
+            _ => fail task_err("Interval everyMs must be an integer.", task_id),
+        }
+        if every_ms <= 0 { fail task_err("Interval everyMs must be greater than 0.", task_id) }
+        if for_upsert && every_ms < MIN_INTERVAL_MS {
+            fail task_err("Interval everyMs must be at least ${MIN_INTERVAL_MS}.", task_id)
+        }
+        return .Interval { every_ms }
+    }
+    if t == "fixed_time" {
+        let tod_raw = (c.opt_str("timeOfDay") catch { _ => fail task_err("Invalid fixed_time schedule.", task_id) })
+            ?? fail task_err("Fixed-time schedule requires timeOfDay.", task_id)
+        let tod = tod_raw.trim()
+        let (hour, minute) = parse_time_of_day(tod)?
+        let weekdays: Vec<u8> = []
+        let has_weekdays = false
+        let wf = c.get_field("weekdays") catch { _ => fail task_err("Invalid weekdays field.", task_id) }
+        if wf is .Some(arr) {
+            let arr_raw = raw_of(arr, task_id)?
+            if arr_raw != "null" {
+                has_weekdays = true
+                let ab = std.bytes.of_str(arr_raw)
+                let ac = std.json.Cursor.new(ab.view_of())
+                loop {
+                    let elem = ac.next_elem() catch { _ => fail task_err("weekdays must be an array of integers 0..6.", task_id) }
+                    let .Some(el) = elem else { break }
+                    let er = raw_of(el, task_id)?
+                    let d = std.num.parse_i64(er.trim()) catch {
+                        _ => fail task_err("weekdays entries must be integers 0..6.", task_id),
+                    }
+                    if d < 0 || d > 6 { fail task_err("weekdays entries must be between 0 and 6.", task_id) }
+                    weekdays.push(d.to_u8())
+                }
+            }
+        }
+        return .FixedTime { time_of_day: tod, hour, minute, weekdays, has_weekdays }
+    }
+    if t == "once" {
+        let run_at_raw = (c.opt_str("runAt") catch { _ => fail task_err("Invalid once schedule.", task_id) })
+            ?? fail task_err("One-time schedule requires runAt.", task_id)
+        let run_at_ms = parse_iso_with_offset(run_at_raw) catch {
+            e => fail task_err(e.message, task_id),
+        }
+        return .Once { run_at: iso(run_at_ms), run_at_ms }
+    }
+    fail task_err("Unsupported schedule type: ${t}.", task_id)
+}
+
+pub fn parse_upsert_input(payload: str) -> UpsertInput fails { TasksError } {
+    let bytes = std.bytes.of_str(payload)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let id_opt = opt_trimmed_str(c, "id", .None)?
+    let command_id = opt_trimmed_str(c, "commandId", id_opt)?
+    let require_existing = opt_bool(c, "requireExisting", id_opt)? ?? false
+
+    let title = req_trimmed_str(c, "title", "Task title is required.", id_opt)?
+    let prompt = req_trimmed_str(c, "prompt", "Task prompt is required.", id_opt)?
+    let enabled = req_bool(c, "enabled", "enabled must be a boolean.", id_opt)?
+    let project_id = req_trimmed_str(c, "projectId", "projectId is required.", id_opt)?
+
+    let sched_raw = req_raw_field(c, "schedule", "schedule is required.", id_opt)?
+    let schedule = parse_schedule_json(sched_raw, true, id_opt)?
+
+    let (_, thread_id) = opt_nullable_trimmed_str(c, "threadId", id_opt)?
+    let unbind_thread = opt_bool(c, "unbindThread", id_opt)? ?? false
+
+    let thread_mode = opt_trimmed_str(c, "threadMode", id_opt)?
+    if thread_mode is .Some(tm) {
+        if tm != "new_thread" && tm != "continue" && tm != "fresh_session" {
+            fail task_err("Invalid threadMode: ${tm}.", id_opt)
+        }
+    }
+
+    let send_mode = opt_trimmed_str(c, "sendMode", id_opt)?
+    if send_mode is .Some(sm) {
+        if sm != "queue" && sm != "auto" {
+            fail task_err("Invalid sendMode: ${sm}.", id_opt)
+        }
+    }
+
+    let ws_raw = req_raw_field(c, "workspaceStrategy", "workspaceStrategy is required.", id_opt)?
+    let workspace_strategy = validate_workspace_strategy(ws_raw, id_opt)?
+
+    let ms_raw = req_raw_field(c, "modelSelection", "modelSelection is required.", id_opt)?
+    let model_selection = normalize_model_selection(ms_raw, id_opt)?
+
+    let runtime_mode = req_trimmed_str(c, "runtimeMode", "runtimeMode is required.", id_opt)?
+    if runtime_mode != "approval-required" && runtime_mode != "auto-accept-edits" && runtime_mode != "auto" && runtime_mode != "full-access" {
+        fail task_err("Invalid runtimeMode: ${runtime_mode}.", id_opt)
+    }
+
+    let interaction_mode = req_trimmed_str(c, "interactionMode", "interactionMode is required.", id_opt)?
+    if interaction_mode != "default" && interaction_mode != "plan" {
+        fail task_err("Invalid interactionMode: ${interaction_mode}.", id_opt)
+    }
+
+    let (has_gate_script, gate_script) = opt_nullable_trimmed_str(c, "gateScript", id_opt)?
+
+    let created_by = opt_trimmed_str(c, "createdBy", id_opt)?
+    if created_by is .Some(cb) {
+        if cb != "user" && cb != "agent" && cb != "system" {
+            fail task_err("Invalid createdBy: ${cb}.", id_opt)
+        }
+    }
+
+    let creation_source = opt_trimmed_str(c, "creationSource", id_opt)?
+    if creation_source is .Some(cs) {
+        if cs != "web" && cs != "mobile" && cs != "mcp" && cs != "provider" && cs != "server" {
+            fail task_err("Invalid creationSource: ${cs}.", id_opt)
+        }
+    }
+
+    let created_from: Option<str> = .None
+    if (c.get_field("createdFrom") catch { _ => fail task_err("Invalid createdFrom.", id_opt) }) is .Some(cf) {
+        let raw = raw_of(cf, id_opt)?
+        if raw != "null" {
+            let cfb = std.bytes.of_str(raw)
+            let cfc = std.json.Cursor.new(cfb.view_of())
+            let _ = req_trimmed_str(cfc, "threadId", "createdFrom requires threadId.", id_opt)?
+            created_from = .Some(raw)
+        }
+    }
+
+    UpsertInput {
+        id: id_opt,
+        require_existing,
+        command_id,
+        title,
+        prompt,
+        enabled,
+        schedule,
+        project_id,
+        thread_id,
+        unbind_thread,
+        thread_mode,
+        send_mode,
+        workspace_strategy,
+        model_selection,
+        runtime_mode,
+        interaction_mode,
+        has_gate_script,
+        gate_script,
+        created_by,
+        creation_source,
+        created_from,
+    }
+}
+
+pub fn parse_id_input(payload: str) -> str fails { TasksError } {
+    let bytes = std.bytes.of_str(payload)
+    let c = std.json.Cursor.new(bytes.view_of())
+    req_trimmed_str(c, "id", "Task id is required.", .None)?
+}
+
+pub fn parse_set_enabled_input(payload: str) -> (str, bool) fails { TasksError } {
+    let bytes = std.bytes.of_str(payload)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let id = req_trimmed_str(c, "id", "Task id is required.", .None)?
+    let enabled = req_bool(c, "enabled", "enabled must be a boolean.", .Some(id.clone()))?
+    (id, enabled)
+}
+
+pub fn opt_id_from_payload(payload: str) -> Option<str> {
+    let bytes = std.bytes.of_str(payload)
+    let found = (try std.json.Cursor.new(bytes.view_of()).opt_str("id")).ok().unwrap_or(.None)
+    match found {
+        .Some(s) if s.trim().len() != 0 => .Some(s.trim()),
+        _ => .None,
+    }
+}
+
+priv fn validate_workspace_strategy(raw: str, task_id: Option<str>) -> str fails { TasksError } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = (c.opt_str("type") catch { _ => fail task_err("workspaceStrategy must be a JSON object.", task_id) })
+        ?? fail task_err("workspaceStrategy requires type.", task_id)
+    if kind == "root" { return raw.clone() }
+    if kind == "worktree" {
+        let _ = req_trimmed_str(c, "baseRef", "worktree workspaceStrategy requires baseRef.", task_id)?
+        return raw.clone()
+    }
+    if kind == "existing_worktree" {
+        let _ = req_trimmed_str(c, "worktreePath", "existing_worktree workspaceStrategy requires worktreePath.", task_id)?
+        return raw.clone()
+    }
+    fail task_err("Invalid workspaceStrategy type: ${kind}.", task_id)
+}
+
+/// Normalize ModelSelection (accepts `instanceId` or legacy `provider` field, requires `model`).
+priv fn normalize_model_selection(raw: str, task_id: Option<str>) -> str fails { TasksError } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let instance_id = match opt_trimmed_str(c, "instanceId", task_id)? {
+        .Some(v) => v,
+        .None => match opt_trimmed_str(c, "provider", task_id)? {
+            .Some(v) => v,
+            .None => fail task_err("modelSelection requires instanceId.", task_id),
+        },
+    }
+    let model = req_trimmed_str(c, "model", "modelSelection requires model.", task_id)?
+    let opts_part = ""
+    if (c.get_field("options") catch { _ => fail task_err("Invalid modelSelection options.", task_id) }) is .Some(o) {
+        let o_raw = raw_of(o, task_id)?
+        if o_raw != "null" {
+            opts_part = ",\"options\":${o_raw}"
+        }
+    }
+    "{\"instanceId\":${std.json.encode(instance_id)},\"model\":${std.json.encode(model)}${opts_part}}"
+}
+
+priv fn raw_of(c: std.json.Cursor, task_id: Option<str>) -> str fails { TasksError } {
+    let slice = c.raw() catch { _ => fail task_err("Malformed JSON payload.", task_id) }
+    std.text.from_utf8_slice(slice) catch { _ => fail task_err("Malformed UTF-8 in JSON.", task_id) }
+}
+
+priv fn req_raw_field(c: std.json.Cursor, key: str, msg: str, task_id: Option<str>) -> str fails { TasksError } {
+    let found = c.get_field(key) catch { _ => fail task_err(msg, task_id) }
+    let .Some(f) = found else { fail task_err(msg, task_id) }
+    let raw = raw_of(f, task_id)?
+    if raw == "null" { fail task_err(msg, task_id) }
+    raw
+}
+
+priv fn req_trimmed_str(c: std.json.Cursor, key: str, msg: str, task_id: Option<str>) -> str fails { TasksError } {
+    let found = c.opt_str(key) catch { _ => fail task_err(msg, task_id) }
+    let .Some(s) = found else { fail task_err(msg, task_id) }
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { fail task_err(msg, task_id) }
+    trimmed
+}
+
+priv fn opt_trimmed_str(c: std.json.Cursor, key: str, task_id: Option<str>) -> Option<str> fails { TasksError } {
+    let found = c.get_field(key) catch { _ => fail task_err("Invalid ${key}.", task_id) }
+    let .Some(f) = found else { return .None }
+    let raw = raw_of(f, task_id)?
+    if raw == "null" { return .None }
+    let val = c.opt_str(key) catch { _ => fail task_err("${key} must be a string.", task_id) }
+    let .Some(s) = val else { fail task_err("${key} must be a string.", task_id) }
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { fail task_err("${key} must be non-empty.", task_id) }
+    .Some(trimmed)
+}
+
+priv fn opt_nullable_trimmed_str(c: std.json.Cursor, key: str, task_id: Option<str>) -> (bool, Option<str>) fails { TasksError } {
+    let found = c.get_field(key) catch { _ => fail task_err("Invalid ${key}.", task_id) }
+    let .Some(f) = found else { return (false, .None) }
+    let raw = raw_of(f, task_id)?
+    if raw == "null" { return (true, .None) }
+    let val = c.opt_str(key) catch { _ => fail task_err("${key} must be a string or null.", task_id) }
+    let .Some(s) = val else { fail task_err("${key} must be a string or null.", task_id) }
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { fail task_err("${key} must be non-empty when set.", task_id) }
+    (true, .Some(trimmed))
+}
+
+priv fn req_bool(c: std.json.Cursor, key: str, msg: str, task_id: Option<str>) -> bool fails { TasksError } {
+    let found = c.get_field(key) catch { _ => fail task_err(msg, task_id) }
+    let .Some(f) = found else { fail task_err(msg, task_id) }
+    let raw = raw_of(f, task_id)?
+    if raw == "true" { true } else if raw == "false" { false } else { fail task_err(msg, task_id) }
+}
+
+priv fn opt_bool(c: std.json.Cursor, key: str, task_id: Option<str>) -> Option<bool> fails { TasksError } {
+    let found = c.get_field(key) catch { _ => fail task_err("Invalid ${key}.", task_id) }
+    let .Some(f) = found else { return .None }
+    let raw = raw_of(f, task_id)?
+    if raw == "null" { .None } else if raw == "true" { .Some(true) } else if raw == "false" { .Some(false) } else { fail task_err("${key} must be a boolean.", task_id) }
+}

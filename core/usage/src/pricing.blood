@@ -1,0 +1,62 @@
+namespace usage
+
+// Offline estimates, USD per million tokens. The upstream service normally
+// downloads a much larger LiteLLM table. Never infer prices for future models.
+const PRICING: str = r#"{"status":"cached","source":"Offline estimates (no network refresh)","fetchedAt":null,"knownModels":23}"#
+
+fn rate(model: str) -> (f64, f64, f64) {
+    let name = model.replace("anthropic/", "").replace("openai/", "")
+    let n = name.len()
+    if n > 9 && name.byte(n - 9) == '-' && name.is_char_boundary(n - 8) && (std.num.parse_u64(name[n - 8..n]) ?? 0) > 0 {
+        name = name[0..n - 9].clone()
+    }
+    match name {
+        "claude-opus-4-5" | "claude-opus-4-6" | "claude-opus-4-7" => (5.0, 0.5, 25.0),
+        "claude-opus-4" | "claude-opus-4-1" => (15.0, 1.5, 75.0),
+        "claude-sonnet-4" | "claude-sonnet-4-5" | "claude-sonnet-4-6" | "claude-3-5-sonnet" | "claude-3-7-sonnet" => (3.0, 0.3, 15.0),
+        "claude-haiku-4-5" => (1.0, 0.1, 5.0),
+        "claude-3-5-haiku" => (0.8, 0.08, 4.0),
+        "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex" | "gpt-5.1-codex-max" => (1.25, 0.125, 10.0),
+        "gpt-5.2" | "gpt-5.2-codex" | "gpt-5.3-codex" => (1.75, 0.175, 14.0),
+        "gpt-5-mini" => (0.25, 0.025, 2.0),
+        "gpt-5.4-mini" => (0.75, 0.075, 4.5),
+        "gpt-5.4" => (2.5, 0.25, 15.0),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+@derive(std.Json, Copy)
+struct Categories {
+    input: f64 = 0.0,
+    cacheRead: f64 = 0.0,
+    cacheWrite: f64 = 0.0,
+    output: f64 = 0.0,
+}
+
+@derive(Copy)
+struct Charge {
+    cost: f64,
+    savings: f64,
+    split: Categories,
+    premium: f64,
+}
+
+fn charge(model: str, t: Tokens, reported: f64, fast: bool) -> Charge {
+    let (input, read, output) = rate(model)
+    let claude = model.contains("claude-")
+    let write = if claude { input * 1.25 } else { input }
+    let hour = std.num.min(t.write, t.long_write)
+    let factor = if !fast { 1.0 } else if model == "claude-opus-4-6" { 6.0 } else if model.starts_with("gpt-5") { 2.0 } else { 1.0 }
+    let a = input * t.input.to_f64()
+    let b = read * t.read.to_f64()
+    let c = write * (t.write - hour).to_f64() + 2.0 * input * hour.to_f64()
+    let d = output * t.output.to_f64()
+    let base = a + b + c + d
+    let cost = if reported >= 0.0 { reported } else { base * factor / 1000000.0 }
+    let scale = if base == 0.0 { 0.0 } else { cost / base }
+    Charge {
+        cost, savings: (input - read) * t.read.to_f64() * factor / 1000000.0,
+        split: Categories { input: a * scale, cacheRead: b * scale, cacheWrite: c * scale, output: d * scale },
+        premium: if base > 0.0 { cost - cost / factor } else { 0.0 },
+    }
+}

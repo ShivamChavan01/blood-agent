@@ -1,0 +1,212 @@
+/// Discovery, clone, publish, lookup and stars, GitHub only.
+namespace hosts
+
+pub fn discover(h: Hosts) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let git_ok: bool = program_ok("git")
+    let git_ver: Option<str> = if git_ok { program_version("git") } else { .None }
+    let jj_ok: bool = program_ok("jj")
+    let jj_ver: Option<str> = if jj_ok { program_version("jj") } else { .None }
+    let gh_ok: bool = gh_present(h.gh.view_of())
+    let gh_ver: Option<str> = if gh_ok { gh_version(h.gh.view_of()) } else { .None }
+    let viewer: Option<str> = if gh_ok {
+        try { Option.Some(gh_viewer(h.gh.view_of(), "")?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let auth_status: str = if !gh_ok { "unknown" } else if viewer.is_some() { "authenticated" } else { "unauthenticated" }
+    let j: JsonBuf = JsonBuf.new(1024u64)
+    j.raw("{\"versionControlSystems\":[")
+    write_vcs(mut j, "git", "Git", "git", true, git_ok, git_ver, "Install Git from https://git-scm.com/downloads or with your package manager.")
+    j.byte(',')
+    write_vcs(mut j, "jj", "Jujutsu", "jj", false, jj_ok, jj_ver, "Install Jujutsu with brew or from its site.")
+    j.raw("],\"sourceControlProviders\":[{")
+    j.raw("\"kind\":\"github\",\"label\":\"GitHub\",\"executable\":\"gh\",")
+    j.raw("\"status\":\"${if gh_ok { "available" } else { "missing" }}\",")
+    j.raw("\"version\":${option_json(gh_ver)},")
+    j.raw("\"installHint\":\"Install the GitHub CLI from https://cli.github.com and sign in with gh auth login.\",")
+    j.raw("\"detail\":${option_none()},")
+    j.raw("\"auth\":{\"status\":\"$auth_status\",\"account\":${option_json(viewer.clone())},\"host\":${option_some("github.com")},\"detail\":${if viewer.is_some() { option_none() } else if gh_ok { option_some("Sign in with gh auth login.") } else { option_some("Install the GitHub CLI (gh).") }}}")
+    j.raw("}]}")
+    j.into_str()
+}
+
+priv fn write_vcs(mut j: JsonBuf, kind: str, label: str, exe: str, implemented: bool, ok: bool, version: Option<str>, hint: str) {
+    j.raw("{\"kind\":")
+    j.str_val(kind)
+    j.raw(",\"implemented\":")
+    j.bool_val(implemented)
+    j.raw(",\"label\":")
+    j.str_val(label)
+    j.raw(",\"executable\":")
+    j.str_val(exe)
+    j.raw(",\"status\":")
+    j.str_val(if ok { "available" } else { "missing" })
+    j.raw(",\"version\":")
+    j.raw(option_json(version))
+    j.raw(",\"installHint\":")
+    j.str_val(hint)
+    j.raw(",\"detail\":")
+    j.raw(option_none())
+    j.byte('}')
+}
+
+priv fn program_ok(name: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let out: Result<CmdOutput, HostsError> = try {
+        Result.Ok(run_program(name, [], ["--version"], "", [], 8_000u64, 4_000u64, 5_000_000_000u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match out {
+        .Ok(o) => exited_ok(o),
+        .Err(_) => false,
+    }
+}
+
+priv fn program_version(name: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let out: Result<CmdOutput, HostsError> = try {
+        Result.Ok(run_program(name, [], ["--version"], "", [], 8_000u64, 4_000u64, 5_000_000_000u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match out {
+        .Ok(o) if exited_ok(o) => {
+            let line: str = stdout_text(o).split("\n")[0].trim()
+            if line.is_empty() { .None } else { .Some(line) }
+        },
+        _ => .None,
+    }
+}
+
+pub fn lookup_repository(h: Hosts, payload: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let provider: str = ascii_lower(req_str_field(c, "provider")?)
+    if provider != "github" {
+        fail repository_error("lookupRepository", "Only GitHub repositories can be looked up here.")
+    }
+    let repository: str = req_str_field(c, "repository")?.trim()
+    let cwd: str = opt_str_field(c, "cwd")? ?? ""
+    repo_info_json(h, cwd, repository)?
+}
+
+priv fn repo_info_json(h: Hosts, cwd: str, repository: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let text: str = gh_ok(h.gh.view_of(), cwd, ["repo", "view", repository.clone(), "--json", "nameWithOwner,url,sshUrl"], "", "lookupRepository")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let name: str = cursor_str(cur, "nameWithOwner", repository)
+    let url: str = cursor_str(cur, "url", "https://github.com/$repository")
+    let ssh: str = cursor_str(cur, "sshUrl", "git@github.com:$repository.git")
+    "{\"provider\":\"github\",\"nameWithOwner\":${std.json.encode(name)},\"url\":${std.json.encode(url)},\"sshUrl\":${std.json.encode(ssh)}}"
+}
+
+pub fn clone_repository(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let dest: str = req_str_field(c, "destinationPath")?.trim()
+    if dest.is_empty() {
+        fail repository_error("cloneRepository", "Choose a destination path before cloning.")
+    }
+    let provider: str = ascii_lower(opt_str_field(c, "provider")? ?? "github")
+    if provider != "github" && provider != "unknown" {
+        fail repository_error("cloneRepository", "Only GitHub repositories can be cloned here.")
+    }
+    let protocol: str = ascii_lower(opt_str_field(c, "protocol")? ?? "auto")
+    let repository: str = opt_str_field(c, "repository")? ?? ""
+    let remote_url_in: str = opt_str_field(c, "remoteUrl")? ?? ""
+    let info_json: str = if !repository.trim().is_empty() {
+        repo_info_json(h, "", repository.trim())?
+    } else {
+        ""
+    }
+    let clone_url: str = if !info_json.is_empty() {
+        let bytes: Vec<u8> = std.bytes.of_str(info_json)
+        let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        if protocol == "https" { cursor_str(cur, "url", "") } else { cursor_str(cur, "sshUrl", "") }
+    } else if !remote_url_in.is_empty() {
+        remote_url_in.clone()
+    } else {
+        fail repository_error("cloneRepository", "Name a repository or a remote URL to clone.")
+    }
+    if clone_url.is_empty() {
+        fail repository_error("cloneRepository", "The clone URL could not be resolved.")
+    }
+    let parent: str = try { std.path.parent(dest.clone())? } catch { _ => dest.clone() }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail repository_error("cloneRepository", "Could not create the destination folder.") }
+    let out: CmdOutput = run_git(parent, ["clone", "--", clone_url.clone(), dest.clone()])?
+    if !exited_ok(out) {
+        fail repository_error("cloneRepository", nonempty(stderr_text(out), "The repository could not be cloned."))
+    }
+    let repo_field: str = if info_json.is_empty() { "null" } else { info_json }
+    "{\"cwd\":${std.json.encode(dest)},\"remoteUrl\":${std.json.encode(clone_url)},\"repository\":$repo_field}"
+}
+
+pub fn publish_host(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let provider: str = ascii_lower(req_str_field(c, "provider")?)
+    if provider != "github" {
+        fail repository_error("publishHost", "Only GitHub can be published to here.")
+    }
+    let cwd: str = req_str_field(c, "cwd")?
+    match repo_of_cwd(cwd) {
+        .Some(r) => "{\"host\":${std.json.encode(r.host)}}",
+        .None => {
+            if gh_present(h.gh.view_of()) {
+                "{\"host\":\"github.com\"}"
+            } else {
+                "{\"host\":null}"
+            }
+        },
+    }
+}
+
+pub fn publish_repository(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = req_str_field(c, "cwd")?
+    let provider: str = ascii_lower(req_str_field(c, "provider")?)
+    if provider != "github" {
+        fail repository_error("publishRepository", "Only GitHub repositories can be published here.")
+    }
+    let repository: str = req_str_field(c, "repository")?.trim()
+    let visibility: str = ascii_lower(req_str_field(c, "visibility")?)
+    let remote_name: str = opt_str_field(c, "remoteName")? ?? "origin"
+    let protocol: str = ascii_lower(opt_str_field(c, "protocol")? ?? "auto")
+    let vis_flag: str = if visibility == "public" { "--public" } else { "--private" }
+    let created: str = gh_ok(
+        h.gh.view_of(),
+        cwd,
+        ["repo", "create", repository.clone(), vis_flag, "--source", cwd.clone(), "--remote", remote_name.clone()],
+        "",
+        "publishRepository",
+    )?
+    let _ = created
+    let info: str = repo_info_json(h, cwd, repository)?
+    let bytes: Vec<u8> = std.bytes.of_str(info)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let remote_url: str = if protocol == "https" { cursor_str(cur, "url", "") } else { cursor_str(cur, "sshUrl", "") }
+    let branch: str = current_branch(cwd)
+    let push: CmdOutput = run_git(cwd, ["push", "-u", remote_name.clone(), "HEAD"])?
+    let status: str = if exited_ok(push) { "pushed" } else { "remote_added" }
+    "{\"repository\":$info,\"remoteName\":${std.json.encode(remote_name)},\"remoteUrl\":${std.json.encode(remote_url)},\"branch\":${std.json.encode(branch)},\"status\":\"$status\"}"
+}
+
+pub fn starred(h: Hosts, payload: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let provider: str = ascii_lower(req_str_field(c, "provider")?)
+    if provider != "github" { return "false" }
+    let repository: str = req_str_field(c, "repository")?
+    let out: CmdOutput = run_gh(h.gh.view_of(), "", ["api", "user/starred/$repository"], "")?
+    if exited_ok(out) { "true" } else { "false" }
+}
+
+pub fn star_repo(h: Hosts, payload: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let provider: str = ascii_lower(req_str_field(c, "provider")?)
+    if provider != "github" { return "false" }
+    let repository: str = req_str_field(c, "repository")?
+    let out: CmdOutput = run_gh(h.gh.view_of(), "", ["api", "--method", "PUT", "user/starred/$repository"], "")?
+    if exited_ok(out) { "true" } else { "false" }
+}

@@ -1,0 +1,192 @@
+/// Failures in the shapes the pull request, issue and source control screens decode.
+namespace hosts
+
+@derive(Eq, Show, Copy)
+pub enum FailKind {
+    BadInput,
+    Unavailable,
+    Operation,
+    Repository,
+    SignIn,
+    Tracker,
+    Star,
+}
+
+@derive(Show)
+pub struct HostsError {
+    pub kind: FailKind,
+    pub tag: str,
+    pub operation: str,
+    pub reason: str,
+    pub detail: str,
+    pub provider: str,
+    pub requirement: str,
+    pub repository: str,
+    pub host: str,
+    pub list_result: str,
+    pub retry_at: str,
+}
+
+pub fn make_error(kind: FailKind, detail: str) -> HostsError {
+    HostsError {
+        kind,
+        tag: "",
+        operation: "",
+        reason: "",
+        detail: detail.clone(),
+        provider: "github",
+        requirement: "",
+        repository: "",
+        host: "",
+        list_result: "",
+        retry_at: "",
+    }
+}
+
+pub fn bad_input(detail: str) -> HostsError {
+    make_error(.BadInput, detail)
+}
+
+pub fn unavailable(reason: str, detail: str) -> HostsError {
+    let e: HostsError = make_error(.Unavailable, detail)
+    e.reason = reason.clone()
+    e
+}
+
+pub fn operation(op: str, detail: str) -> HostsError {
+    let e: HostsError = make_error(.Operation, detail)
+    e.operation = op.clone()
+    e
+}
+
+pub fn operation_reason(op: str, detail: str, reason: str) -> HostsError {
+    let e: HostsError = operation(op, detail)
+    e.reason = reason.clone()
+    e
+}
+
+pub fn repository_error(op: str, detail: str) -> HostsError {
+    let e: HostsError = make_error(.Repository, detail)
+    e.operation = op.clone()
+    e
+}
+
+pub fn sign_in_error(detail: str) -> HostsError {
+    let e: HostsError = make_error(.SignIn, detail)
+    e.reason = "unsupported"
+    e.host = "github.com"
+    e
+}
+
+pub fn tracker_error(detail: str) -> HostsError {
+    let e: HostsError = make_error(.Tracker, detail)
+    e.reason = "unknown-tracker"
+    e
+}
+
+pub fn HostsError.with_tag(move e: HostsError, tag: str) -> HostsError {
+    e.tag = tag.clone()
+    e
+}
+
+/// The error object the screen decodes for this request.
+pub fn HostsError.json(e: HostsError) -> str {
+    let tag: str = e.tag.clone()
+    if tag.starts_with("issues.") {
+        return issue_json(e)
+    }
+    if tag.starts_with("issueTrackers.") {
+        return tracker_json(e)
+    }
+    if tag.starts_with("sourceControl.") {
+        return source_json(e)
+    }
+    pull_json(e)
+}
+
+priv fn pull_json(e: HostsError) -> str {
+    if e.kind is .Unavailable || e.reason == "cli-missing" || e.reason == "cli-unauthenticated" || e.reason == "provider-unsupported" || e.reason == "repository-without-project" {
+        let reason: str = if e.reason.is_empty() { "cli-unauthenticated" } else { e.reason.clone() }
+        let j: JsonBuf = JsonBuf.new(256u64)
+        j.raw("{\"_tag\":\"PullRequestUnavailableError\",\"reason\":")
+        j.str_val(reason)
+        j.raw(",\"provider\":\"github\"")
+        if !e.requirement.is_empty() {
+            j.raw(",\"requirement\":")
+            j.str_val(e.requirement)
+        }
+        if !e.repository.is_empty() {
+            j.raw(",\"repository\":")
+            j.str_val(e.repository)
+        }
+        if !e.host.is_empty() {
+            j.raw(",\"host\":")
+            j.str_val(e.host)
+        }
+        if !e.list_result.is_empty() {
+            j.raw(",\"listResult\":")
+            j.raw(e.list_result)
+        }
+        j.byte('}')
+        return j.into_str()
+    }
+    let op: str = if e.operation.is_empty() { e.tag.clone() } else { e.operation.clone() }
+    let detail: str = nonempty(e.detail, "The pull request operation failed.")
+    let j: JsonBuf = JsonBuf.new(192u64)
+    j.raw("{\"_tag\":\"PullRequestOperationError\",\"operation\":")
+    j.str_val(op)
+    j.raw(",\"detail\":")
+    j.str_val(detail)
+    if e.reason == "not-found" {
+        j.raw(",\"reason\":\"not-found\"")
+    }
+    if !e.list_result.is_empty() {
+        j.raw(",\"listResult\":")
+        j.raw(e.list_result)
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn issue_json(e: HostsError) -> str {
+    if e.kind is .Unavailable || e.reason == "tool-missing" || e.reason == "unauthenticated" || e.reason == "tracker-unsupported" {
+        let reason: str = if e.reason == "cli-missing" { "tool-missing" } else if e.reason == "cli-unauthenticated" { "unauthenticated" } else if e.reason.is_empty() { "unauthenticated" } else { e.reason.clone() }
+        return "{\"_tag\":\"IssueUnavailableError\",\"reason\":${std.json.encode(reason)},\"tracker\":\"github\"}"
+    }
+    let op: str = if e.operation.is_empty() { e.tag.clone() } else { e.operation.clone() }
+    let detail: str = nonempty(e.detail, "The issue operation failed.")
+    let j: JsonBuf = JsonBuf.new(192u64)
+    j.raw("{\"_tag\":\"IssueOperationError\",\"operation\":")
+    j.str_val(op)
+    j.raw(",\"detail\":")
+    j.str_val(detail)
+    if e.reason == "not-found" || e.reason == "read-only" || e.reason == "rate-limited" {
+        j.raw(",\"reason\":")
+        j.str_val(e.reason)
+    }
+    if !e.retry_at.is_empty() {
+        j.raw(",\"retryAt\":")
+        j.raw(e.retry_at)
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn tracker_json(e: HostsError) -> str {
+    let tracker: str = if e.provider.is_empty() { "github" } else { e.provider.clone() }
+    let reason: str = if e.reason.is_empty() { "failed" } else { e.reason.clone() }
+    let detail: str = nonempty(e.detail, "This server has no such issue tracker.")
+    "{\"_tag\":\"IssueTrackerConnectionError\",\"tracker\":${std.json.encode(tracker)},\"reason\":${std.json.encode(reason)},\"detail\":${std.json.encode(detail)}}"
+}
+
+priv fn source_json(e: HostsError) -> str {
+    if e.kind is .SignIn || e.tag.starts_with("sourceControl.signIn") {
+        let reason: str = if e.reason.is_empty() { "unsupported" } else { e.reason.clone() }
+        let host: str = nonempty(e.host, "github.com")
+        let detail: str = nonempty(e.detail, "Sign-in is not offered here. Sign in with the gh program.")
+        return "{\"_tag\":\"SourceControlSignInError\",\"provider\":\"github\",\"host\":${std.json.encode(host)},\"reason\":${std.json.encode(reason)},\"detail\":${std.json.encode(detail)}}"
+    }
+    let op: str = if e.operation.is_empty() { e.tag.clone() } else { e.operation.clone() }
+    let detail: str = nonempty(e.detail, "The source control operation failed.")
+    "{\"_tag\":\"SourceControlRepositoryError\",\"provider\":\"github\",\"operation\":${std.json.encode(op)},\"detail\":${std.json.encode(detail)}}"
+}

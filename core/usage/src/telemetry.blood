@@ -1,0 +1,355 @@
+/// Live process samples for the diagnostics page. Numbers come from /proc, and only
+/// while someone is subscribed. History is the samples kept in that window.
+namespace usage
+
+/// How often a live subscriber is given a new snapshot. T3 Code samples every 1 to 5 s;
+/// 3 s sits in the 2 to 5 s band this core uses.
+pub const SAMPLE_MS: u64 = 3_000u64
+
+const PAGE: u64 = 4_096u64
+const KEEP_MS: u64 = 3_600_000u64
+const TOP: u64 = 20u64
+
+struct Proc {
+    pid: u64,
+    ppid: u64,
+    start_ms: u64,
+    ticks: u64,
+    rss: u64,
+    virt: u64,
+    io_read: u64,
+    io_write: u64,
+    status: str,
+    name: str,
+}
+
+@derive(Copy)
+struct Seen {
+    ticks: u64,
+    io_read: u64,
+    io_write: u64,
+    first_ms: u64,
+    peak_rss: u64,
+}
+
+/// One retained sample, compact enough to keep an hour of them.
+pub struct Sample {
+    pub at_ms: u64,
+    pub cpu: f64,
+    pub rss: u64,
+    pub procs: u64,
+    pub io_read: u64,
+    pub io_write: u64,
+    pub rows: Vec<ProcHist>,
+}
+
+pub struct ProcHist {
+    pub pid: u64,
+    pub start_ms: u64,
+    pub ppid: u64,
+    pub depth: u64,
+    pub name: str,
+    pub cpu: f64,
+    pub cpu_ms: u64,
+    pub rss: u64,
+    pub peak: u64,
+    pub io_read: u64,
+    pub io_write: u64,
+}
+
+/// Previous ticks so the next sample can report a current rate.
+pub struct Prev {
+    pub at_ms: u64,
+    pub seen: Map<u64, Seen>,
+}
+
+pub fn Prev.new() -> Prev { Prev { at_ms: 0u64, seen: Map.new() } }
+
+/// Walks the core and every process under it. `prev` is updated for the next call.
+pub fn sample(root: str, server: u64, mut prev: Prev) -> (str, Sample) needs { std.sys.Fs, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    let now_ms: u64 = std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+    let iso: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let boot: u64 = field_number(std.sys.Fs.read_text("$root/stat") ?? "", "btime ") * 1_000u64
+    let wall: u64 = if prev.at_ms == 0u64 || now_ms <= prev.at_ms { 0u64 } else { now_ms - prev.at_ms }
+    let kids: Map<u64, Vec<u64>> = Map.new()
+    let all: Map<u64, Proc> = Map.new()
+    let scanned: u64 = 0u64
+    let missed: u64 = 0u64
+    let entries = std.sys.Fs.list(root) ?? []
+    for i in 0u64..entries.len() {
+        let pid = std.num.parse_u64(entries[i].name) ?? 0u64
+        if pid == 0u64 { continue }
+        scanned += 1u64
+        match read_one(root, pid, boot) {
+            .Some(p) => {
+                let parent = p.ppid
+                let list = kids.remove(parent) ?? []
+                list.push(pid)
+                kids.insert(parent, list)
+                all.insert(pid, p)
+            },
+            .None => missed += 1u64,
+        }
+    }
+    let tree: Vec<(Proc, u64)> = []
+    if all.lookup(server) is .Some(root_p) {
+        tree.push((root_p, 0u64))
+        let i: u64 = 0u64
+        while i < tree.len() {
+            let pid = tree[i].0.pid
+            let depth = tree[i].1
+            let children = kids.lookup(pid) ?? []
+            for c in 0u64..children.len() {
+                if all.lookup(children[c]) is .Some(child) { tree.push((child, depth + 1u64)) }
+            }
+            i += 1u64
+        }
+    }
+    let next: Map<u64, Seen> = Map.new()
+    let rows_json: Vec<str> = []
+    let hist: Vec<ProcHist> = []
+    let cpu_sum: f64 = 0.0
+    let rss_sum: u64 = 0u64
+    let peak_sum: u64 = 0u64
+    let io_r: u64 = 0u64
+    let io_w: u64 = 0u64
+    let cpu_ms_sum: u64 = 0u64
+    let starts: u64 = 0u64
+    for i in 0u64..tree.len() {
+        let p = tree[i].0
+        let depth = tree[i].1
+        let old = prev.seen.lookup(p.pid)
+        let first = if old is .Some(s) && s.first_ms > 0u64 { s.first_ms } else { now_ms }
+        if old is .None { starts += 1u64 }
+        let peak = if old is .Some(s) { std.num.max(s.peak_rss, p.rss) } else { p.rss }
+        let cpu_ms = p.ticks * 10u64
+        let cpu = rate_cpu(p.ticks, old, wall)
+        let (read_ps, write_ps) = rate_io(p.io_read, p.io_write, old, wall)
+        next.insert(p.pid, Seen { ticks: p.ticks, io_read: p.io_read, io_write: p.io_write, first_ms: first, peak_rss: peak })
+        let child_pids: Vec<str> = []
+        let children = kids.lookup(p.pid) ?? []
+        for c in 0u64..children.len() {
+            if in_tree(tree, children[c]) { child_pids.push("${children[c]}") }
+        }
+        let cat = if p.pid == server { "server" } else { "server-child" }
+        let first_iso = iso_of(first)
+        rows_json.push("{\"identity\":{\"pid\":${p.pid},\"startTimeMs\":${p.start_ms}},\"ppid\":${p.ppid},\"childPids\":[${std.text.join(child_pids, ",")}],\"depth\":$depth,\"name\":${std.json.encode(p.name)},\"command\":${std.json.encode(p.name)},\"status\":${std.json.encode(p.status)},\"category\":\"$cat\",\"cpuPercent\":${std.json.encode(cpu)},\"cpuTimeMs\":$cpu_ms,\"residentBytes\":${p.rss},\"peakResidentBytes\":$peak,\"virtualBytes\":${p.virt},\"ioReadBytes\":${p.io_read},\"ioWriteBytes\":${p.io_write},\"ioReadBytesPerSecond\":${std.json.encode(read_ps)},\"ioWriteBytesPerSecond\":${std.json.encode(write_ps)},\"ioSemantics\":\"storage\",\"runTimeMs\":${now_ms - std.num.min(now_ms, p.start_ms)},\"firstSeenAt\":\"$first_iso\",\"lastSeenAt\":\"$iso\"}")
+        hist.push(ProcHist { pid: p.pid, start_ms: p.start_ms, ppid: p.ppid, depth, name: p.name.clone(), cpu, cpu_ms, rss: p.rss, peak, io_read: p.io_read, io_write: p.io_write })
+        cpu_sum += cpu
+        rss_sum += p.rss
+        peak_sum += peak
+        io_r += p.io_read
+        io_w += p.io_write
+        cpu_ms_sum += cpu_ms
+    }
+    let exits: u64 = 0u64
+    for pid in prev.seen.keys() {
+        if next.lookup(pid) is .None { exits += 1u64 }
+    }
+    prev.at_ms = now_ms
+    prev.seen = next
+    let group = "{\"processCount\":${tree.len()},\"currentCpuPercent\":${std.json.encode(cpu_sum)},\"cpuTimeMs\":$cpu_ms_sum,\"currentRssBytes\":$rss_sum,\"peakRssBytes\":$peak_sum,\"ioReadBytes\":$io_r,\"ioWriteBytes\":$io_w,\"ioReadBytesPerSecond\":0,\"ioWriteBytesPerSecond\":0,\"processStarts\":$starts,\"processExits\":$exits}"
+    let empty = "{\"processCount\":0,\"currentCpuPercent\":0,\"cpuTimeMs\":0,\"currentRssBytes\":0,\"peakRssBytes\":0,\"ioReadBytes\":0,\"ioWriteBytes\":0,\"ioReadBytesPerSecond\":0,\"ioWriteBytesPerSecond\":0,\"processStarts\":0,\"processExits\":0}"
+    let took: u64 = (std.sys.Clock.now() - began) / 1_000u64
+    let status = if tree.len() == 0u64 { "unavailable" } else { "healthy" }
+    let last = if tree.len() == 0u64 { r#"{"_tag":"None"}"# } else { "{\"_tag\":\"Some\",\"value\":\"$iso\"}" }
+    let snap = "{\"readAt\":\"$iso\",\"sampleIntervalMs\":$SAMPLE_MS,\"processes\":[${std.text.join(rows_json, ",")}],\"groups\":{\"backend\":$group,\"electron\":$empty,\"monitor\":$empty,\"allT3\":$group},\"power\":{\"source\":\"unknown\",\"idle\":\"unknown\",\"idleSeconds\":null,\"locked\":\"unknown\",\"suspended\":false,\"onBattery\":\"unknown\",\"lowPowerMode\":\"unknown\",\"thermalState\":\"unknown\",\"stale\":true,\"updatedAt\":\"$iso\"},\"speedLimitPercent\":{\"_tag\":\"None\"},\"attribution\":{\"readAt\":\"$iso\",\"entries\":[]},\"health\":{\"native\":{\"status\":\"$status\",\"lastSampleAt\":$last,\"lastError\":{\"_tag\":\"None\"}},\"desktop\":{\"status\":\"unavailable\",\"lastSampleAt\":{\"_tag\":\"None\"},\"lastError\":{\"_tag\":\"None\"}},\"sidecarVersion\":{\"_tag\":\"None\"},\"sidecarPid\":{\"_tag\":\"None\"},\"restartCount\":0,\"collectionDurationMicros\":$took,\"scannedProcessCount\":$scanned,\"retainedProcessCount\":${tree.len()},\"inaccessibleProcessCount\":$missed}}"
+    (snap, Sample { at_ms: now_ms, cpu: cpu_sum, rss: rss_sum, procs: tree.len(), io_read: io_r, io_write: io_w, rows: hist })
+}
+
+fn in_tree(tree: Vec<(Proc, u64)>, pid: u64) -> bool {
+    for i in 0u64..tree.len() { if tree[i].0.pid == pid { return true } }
+    false
+}
+
+fn rate_cpu(ticks: u64, old: Option<Seen>, wall: u64) -> f64 {
+    let .Some(s) = old else { return 0.0 }
+    if wall == 0u64 || ticks < s.ticks { return 0.0 }
+    100.0 * ((ticks - s.ticks) * 10u64).to_f64() / wall.to_f64()
+}
+
+fn rate_io(read: u64, write: u64, old: Option<Seen>, wall: u64) -> (f64, f64) {
+    let .Some(s) = old else { return (0.0, 0.0) }
+    if wall == 0u64 { return (0.0, 0.0) }
+    let r = if read >= s.io_read { read - s.io_read } else { 0u64 }
+    let w = if write >= s.io_write { write - s.io_write } else { 0u64 }
+    (1_000.0 * r.to_f64() / wall.to_f64(), 1_000.0 * w.to_f64() / wall.to_f64())
+}
+
+fn read_one(root: str, pid: u64, boot: u64) -> Option<Proc> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("$root/$pid/stat") ?? return .None
+    let open = stat.find("(") ?? return .None
+    let .Some(close) = std.bytes.rfind_byte(stat, ')') else { return .None }
+    if close <= open || close + 2u64 >= stat.len() { return .None }
+    let fields = stat[close + 2u64..stat.len()].trim().split(" ")
+    if fields.len() < 22u64 { return .None }
+    let ppid = std.num.parse_u64(fields[1]) ?? return .None
+    let ticks = (std.num.parse_u64(fields[11]) ?? 0u64) + (std.num.parse_u64(fields[12]) ?? 0u64)
+    let start = boot + (std.num.parse_u64(fields[19]) ?? 0u64) * 10u64
+    let rss = (std.num.parse_u64(fields[21]) ?? 0u64) * PAGE
+    let virt = virt_of(root, pid)
+    let (io_read, io_write) = io_of(root, pid)
+    let name = stat[open + 1u64..close].trim()
+    .Some(Proc { pid, ppid, start_ms: start, ticks, rss, virt, io_read, io_write, status: fields[0].clone(), name: if name.is_empty() { "pid $pid" } else { name } })
+}
+
+fn virt_of(root: str, pid: u64) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/$pid/statm") ?? return 0u64
+    let parts = text.trim().split(" ")
+    if parts.len() == 0u64 { return 0u64 }
+    (std.num.parse_u64(parts[0]) ?? 0u64) * PAGE
+}
+
+fn io_of(root: str, pid: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/$pid/io") ?? return (0u64, 0u64)
+    (field_number(text, "read_bytes:"), field_number(text, "write_bytes:"))
+}
+
+fn iso_of(ms: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (ms * 1_000_000u64).to_i64() })
+}
+
+/// History of what was sampled. Empty when nobody has been looking.
+pub fn history_of(c: std.json.Cursor, now: str, telemetry: bool, samples: Vec<Sample>, interval: u64) -> str {
+    let window_ms = std.num.max(1_000u64, std.num.min(KEEP_MS, count(c, "windowMs")))
+    let width = std.num.max(1_000u64, std.num.min(window_ms, count(c, "bucketMs")))
+    if samples.len() == 0u64 { return history(c, now, telemetry) }
+    let now_ms: u64 = std.num.max(0i64, millis(now)).to_u64()
+    let from: u64 = if now_ms > window_ms { now_ms - window_ms } else { 0u64 }
+    let kept: Vec<Sample> = []
+    for i in 0u64..samples.len() {
+        if samples[i].at_ms >= from { kept.push(samples[i].clone()) }
+    }
+    if kept.len() == 0u64 { return history(c, now, telemetry) }
+    let buckets: Vec<str> = []
+    let start = kept[0].at_ms
+    let end = kept[kept.len() - 1u64].at_ms
+    let t = start - (start % width)
+    while t <= end {
+        let b0 = t
+        let b1 = t + width
+        let n: u64 = 0u64
+        let cpu_sum: f64 = 0.0
+        let cpu_max: f64 = 0.0
+        let rss_max: u64 = 0u64
+        let io_r: u64 = 0u64
+        let io_w: u64 = 0u64
+        let proc_max: u64 = 0u64
+        let first_io_r: u64 = 0u64
+        let first_io_w: u64 = 0u64
+        let last_io_r: u64 = 0u64
+        let last_io_w: u64 = 0u64
+        for i in 0u64..kept.len() {
+            if kept[i].at_ms < b0 || kept[i].at_ms >= b1 { continue }
+            if n == 0u64 { first_io_r = kept[i].io_read; first_io_w = kept[i].io_write }
+            last_io_r = kept[i].io_read
+            last_io_w = kept[i].io_write
+            n += 1u64
+            cpu_sum += kept[i].cpu
+            if kept[i].cpu > cpu_max { cpu_max = kept[i].cpu }
+            if kept[i].rss > rss_max { rss_max = kept[i].rss }
+            if kept[i].procs > proc_max { proc_max = kept[i].procs }
+        }
+        if n > 0u64 {
+            io_r = if last_io_r >= first_io_r { last_io_r - first_io_r } else { 0u64 }
+            io_w = if last_io_w >= first_io_w { last_io_w - first_io_w } else { 0u64 }
+            let avg = cpu_sum / n.to_f64()
+            if telemetry {
+                buckets.push("{\"startedAt\":\"${iso_of(b0)}\",\"endedAt\":\"${iso_of(b1)}\",\"avgCpuPercent\":${std.json.encode(avg)},\"maxCpuPercent\":${std.json.encode(cpu_max)},\"maxRssBytes\":$rss_max,\"ioReadBytes\":$io_r,\"ioWriteBytes\":$io_w,\"maxProcessCount\":$proc_max}")
+            } else {
+                buckets.push("{\"startedAt\":\"${iso_of(b0)}\",\"endedAt\":\"${iso_of(b1)}\",\"avgCpuPercent\":${std.json.encode(avg)},\"maxCpuPercent\":${std.json.encode(cpu_max)},\"maxRssBytes\":$rss_max,\"maxProcessCount\":$proc_max}")
+            }
+        }
+        t = b1
+    }
+    let tops = top_json(kept, telemetry)
+    let last = kept[kept.len() - 1u64]
+    let last_iso = iso_of(last.at_ms)
+    if telemetry {
+        "{\"readAt\":\"$now\",\"windowMs\":$window_ms,\"bucketMs\":$width,\"sampleIntervalMs\":$interval,\"retainedSampleCount\":${kept.len()},\"buckets\":[${std.text.join(buckets, ",")}],\"topProcesses\":[$tops],\"health\":{\"native\":{\"status\":\"healthy\",\"lastSampleAt\":{\"_tag\":\"Some\",\"value\":\"$last_iso\"},\"lastError\":{\"_tag\":\"None\"}},\"desktop\":{\"status\":\"unavailable\",\"lastSampleAt\":{\"_tag\":\"None\"},\"lastError\":{\"_tag\":\"None\"}},\"sidecarVersion\":{\"_tag\":\"None\"},\"sidecarPid\":{\"_tag\":\"None\"},\"restartCount\":0,\"collectionDurationMicros\":0,\"scannedProcessCount\":${last.procs},\"retainedProcessCount\":${last.procs},\"inaccessibleProcessCount\":0}}"
+    } else {
+        let secs = 0.0
+        if kept.len() > 1u64 {
+            let dt = kept[kept.len() - 1u64].at_ms - kept[0].at_ms
+            secs = (kept[kept.len() - 1u64].cpu + kept[0].cpu) / 200.0 * dt.to_f64() / 1_000.0
+        }
+        "{\"readAt\":\"$now\",\"windowMs\":$window_ms,\"bucketMs\":$width,\"sampleIntervalMs\":$interval,\"retainedSampleCount\":${kept.len()},\"buckets\":[${std.text.join(buckets, ",")}],\"topProcesses\":[$tops],\"totalCpuSecondsApprox\":${std.json.encode(secs)},\"error\":{\"_tag\":\"None\"}}"
+    }
+}
+
+struct Acc {
+    pid: u64,
+    start_ms: u64,
+    ppid: u64,
+    depth: u64,
+    name: str,
+    first: u64,
+    last: u64,
+    cpu: f64,
+    cpu_sum: f64,
+    cpu_max: f64,
+    cpu_ms: u64,
+    rss: u64,
+    peak: u64,
+    io_read: u64,
+    io_write: u64,
+    n: u64,
+}
+
+fn top_json(kept: Vec<Sample>, telemetry: bool) -> str {
+    let acc: Map<u64, Acc> = Map.new()
+    for i in 0u64..kept.len() {
+        for r in 0u64..kept[i].rows.len() {
+            let row = kept[i].rows[r]
+            match acc.remove(row.pid) {
+                .Some(a) => {
+                    a.last = kept[i].at_ms
+                    a.cpu = row.cpu
+                    a.cpu_sum += row.cpu
+                    if row.cpu > a.cpu_max { a.cpu_max = row.cpu }
+                    a.cpu_ms = row.cpu_ms
+                    a.rss = row.rss
+                    if row.peak > a.peak { a.peak = row.peak }
+                    a.io_read = row.io_read
+                    a.io_write = row.io_write
+                    a.n += 1u64
+                    a.depth = row.depth
+                    a.ppid = row.ppid
+                    acc.insert(row.pid, a)
+                },
+                .None => acc.insert(row.pid, Acc { pid: row.pid, start_ms: row.start_ms, ppid: row.ppid, depth: row.depth, name: row.name.clone(), first: kept[i].at_ms, last: kept[i].at_ms, cpu: row.cpu, cpu_sum: row.cpu, cpu_max: row.cpu, cpu_ms: row.cpu_ms, rss: row.rss, peak: row.peak, io_read: row.io_read, io_write: row.io_write, n: 1u64 }),
+            }
+        }
+    }
+    let list: Vec<Acc> = []
+    for pid in acc.keys() {
+        if acc.lookup(pid) is .Some(a) { list.push(a) }
+    }
+    list.sort_by { a, b =>
+        if a.peak > b.peak { Ordering.Less } else if a.peak < b.peak { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<str> = []
+    let n = std.num.min(TOP, list.len())
+    for i in 0u64..n {
+        let a = list[i]
+        let avg = a.cpu_sum / a.n.to_f64()
+        if telemetry {
+            let cat = if a.depth == 0u64 { "server" } else { "server-child" }
+            out.push("{\"identity\":{\"pid\":${a.pid},\"startTimeMs\":${a.start_ms}},\"ppid\":${a.ppid},\"depth\":${a.depth},\"name\":${std.json.encode(a.name)},\"command\":${std.json.encode(a.name)},\"category\":\"$cat\",\"firstSeenAt\":\"${iso_of(a.first)}\",\"lastSeenAt\":\"${iso_of(a.last)}\",\"currentCpuPercent\":${std.json.encode(a.cpu)},\"avgCpuPercent\":${std.json.encode(avg)},\"maxCpuPercent\":${std.json.encode(a.cpu_max)},\"cpuTimeMs\":${a.cpu_ms},\"currentRssBytes\":${a.rss},\"peakRssBytes\":${a.peak},\"ioReadBytes\":${a.io_read},\"ioWriteBytes\":${a.io_write},\"ioSemantics\":\"storage\",\"sampleCount\":${a.n}}")
+        } else {
+            out.push("{\"processKey\":\"${a.pid}:${a.start_ms}\",\"pid\":${a.pid},\"ppid\":${a.ppid},\"command\":${std.json.encode(a.name)},\"name\":${std.json.encode(a.name)},\"depth\":${a.depth},\"isServerRoot\":${a.depth == 0u64},\"firstSeenAt\":\"${iso_of(a.first)}\",\"lastSeenAt\":\"${iso_of(a.last)}\",\"currentCpuPercent\":${std.json.encode(a.cpu)},\"avgCpuPercent\":${std.json.encode(avg)},\"maxCpuPercent\":${std.json.encode(a.cpu_max)},\"cpuSecondsApprox\":${std.json.encode(a.cpu_ms.to_f64() / 1_000.0)},\"currentRssBytes\":${a.rss},\"maxRssBytes\":${a.peak},\"sampleCount\":${a.n}}")
+        }
+    }
+    std.text.join(out, ",")
+}
+
+/// Drop samples older than an hour.
+pub fn trim_samples(samples: Vec<Sample>, now_ms: u64) -> Vec<Sample> {
+    let from = if now_ms > KEEP_MS { now_ms - KEEP_MS } else { 0u64 }
+    let kept: Vec<Sample> = []
+    for i in 0u64..samples.len() {
+        if samples[i].at_ms >= from { kept.push(samples[i].clone()) }
+    }
+    kept
+}

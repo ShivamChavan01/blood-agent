@@ -1,0 +1,45 @@
+/// Non-blocking worker helper for gate scripts. Never call this on the owner thread.
+/// Runs `/bin/sh -c <script>` in `cwd` with a 60-second timeout and discarded output.
+namespace tasks
+
+pub const GATE_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// Run a gate script on a worker thread.
+/// Exit 0 -> `Passed`; any other exit -> `Skipped`; timeout or spawn failure -> `Failed(reason)`.
+pub fn run_gate(script: str, cwd: str) -> GateResult needs { std.sys.Process } {
+    let trimmed = script.trim()
+    if trimmed.len() == 0 { return .Passed }
+    if cwd.trim().len() == 0 {
+        return .Failed("Could not find the project folder for the gate script.")
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, trimmed)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, GATE_TIMEOUT_NS)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Err(err) => {
+            if err.kind is .TimedOut {
+                .Failed("Gate script timed out after 60 seconds.")
+            } else {
+                .Failed("Gate script could not run: ${std.text.show(err.kind)}")
+            }
+        },
+        .Ok(out) => {
+            if out.timed_out {
+                .Failed("Gate script timed out after 60 seconds.")
+            } else if out.status is .Code { code } && code == 0u8 {
+                .Passed
+            } else {
+                .Skipped
+            }
+        },
+    }
+}

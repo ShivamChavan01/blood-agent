@@ -51,14 +51,14 @@ priv fn Config.whole(c: Config, fixed: Fixed, now: str) -> str {
     fixed.config(now, c.settings.json(), c.settings.keybindings_json())
 }
 
-/// Antigravity listed its models, or couldn't. They are kept, so the picker has them after a restart.
-pub fn Config.antigravity_models(c: Config, mut fixed: Fixed, options: str, problem: str, now: str, hub: link.Hub) needs { std.sys.Fs } {
-    if !options.is_empty() { let _ = try std.sys.Fs.write(models_file(c.settings.data_dir), std.bytes.of_str(options)) }
-    fixed.set_antigravity(options, problem)
+/// An agent listed its models, or couldn't. They are kept, so the picker has them after a restart.
+pub fn Config.agent_models(c: Config, mut fixed: Fixed, driver: str, options: str, problem: str, now: str, hub: link.Hub) needs { std.sys.Fs } {
+    if !options.is_empty() { let _ = try std.sys.Fs.write(models_file(c.settings.data_dir, driver), std.bytes.of_str(options)) }
+    fixed.set_models(driver, options, problem)
     c.tell("[{\"version\":1,\"type\":\"providerStatuses\",\"payload\":{\"providers\":${fixed.available(now)}}}]", hub)
 }
 
-fn models_file(data: str) -> str { std.path.join(data, "antigravity-models.json") }
+fn models_file(data: str, driver: str) -> str { std.path.join(data, "$driver-models.json") }
 
 priv fn Config.tell(c: Config, values: str, hub: link.Hub) {
     for f in c.followers { hub.chunk(f.0, f.1, values) }

@@ -1,0 +1,73 @@
+/// Takes over the chats of T3 Code. Its own files are only read.
+namespace coreapp
+
+const TRIES: u64 = 30u64
+
+priv fn bring_chats(from: str, data: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(source) = chats_file(from) else {
+        std.sys.Stdio.eprintln("There are no T3 Code chats in $from. Give its folder, usually ~/.t3.")
+        return 1u8
+    }
+    try {
+        std.sys.Fs.make_dir_all(data)?
+        let got: chat.Imported = take(source, std.path.join(data, "core.db"))?
+        let folder: str = std.path.join(data, "attachments")
+        std.sys.Fs.make_dir_all(folder)?
+        let missing: u64 = 0u64
+        for (file, _) in got.attachments {
+            let to: str = std.path.join(folder, std.path.file_name(file) ?? "")
+            if std.sys.Fs.exists(to)? { continue }
+            // Under another name until it is whole.
+            let part: str = "$to.part"
+            let copied: Option<()> = try {
+                let _ = std.sys.Fs.copy_file(file, part)?
+                std.sys.Fs.rename(part, to)?
+            }
+            if copied.is_none() { missing += 1u64 }
+        }
+        let _ = try std.sys.Stdio.write_out("Brought over ${counted(got.chats, "chat")} with ${counted(got.messages, "message")}, from ${counted(got.projects, "project")}.\n")
+        if got.skipped > 0u64 { let _ = try std.sys.Stdio.write_out("Already here, and left as they are: ${counted(got.skipped, "chat")}.\n") }
+        if missing > 0u64 { let _ = try std.sys.Stdio.write_out("Couldn't copy ${counted(missing, "attached file")}.\n") }
+        0u8
+    } catch {
+        chat.ImportError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}")
+            1u8
+        },
+    }
+}
+
+/// T3 Code may be writing at this moment, so this tries a few times.
+priv fn take(source: str, db: str) -> chat.Imported needs { std.sys.Fs, std.sys.Clock } fails { chat.ImportError } {
+    for _ in 1u64..TRIES {
+        let got: Option<chat.Imported> = try { .Some(chat.import_chats(source, db)?) } catch {
+            e => if e.message.contains("changed during the copy") { .None } else { fail e },
+        }
+        if got is .Some(g) { return g }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    chat.import_chats(source, db)?
+}
+
+priv fn counted(n: u64, what: str) -> str { if n == 1u64 { "1 $what" } else { "$n ${what}s" } }
+
+/// `from` is the file itself, T3 Code's folder, or the folder with the file.
+priv fn chats_file(from: str) -> Option<str> needs { std.sys.Fs } {
+    if from.ends_with(".sqlite") { return if is_file(from) { .Some(from.clone()) } else { .None } }
+    for name in ["userdata/statev2.sqlite", "statev2.sqlite"] {
+        let path: str = std.path.join(from, name)
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(s) => s.kind == .File,
+        .None => false,
+    }
+}

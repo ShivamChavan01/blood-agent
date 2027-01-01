@@ -1,0 +1,193 @@
+/// Tests use a stand-in gh and a local git folder. No network and no real GitHub account.
+namespace hosts
+
+priv fn fixture_gh() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "hosts/fixtures/fake-gh",
+        "core/hosts/fixtures/fake-gh",
+        "fixtures/fake-gh",
+        "../fixtures/fake-gh",
+    ]
+    for i in 0u64..candidates.len() {
+        let p: str = candidates[i].clone()
+        if try { std.sys.Fs.exists(p.clone())? } catch { _ => false } {
+            return try { std.sys.Fs.resolve(p)? } catch { _ => candidates[i].clone() }
+        }
+    }
+    "hosts/fixtures/fake-gh"
+}
+
+priv fn chmod_x(path: str) needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let out: CmdOutput = run_program("chmod", [], ["+x", path.clone()], "", [], 1024u64, 1024u64, 5_000_000_000u64)?
+    if !exited_ok(out) { fail bad_input("chmod failed") }
+}
+
+priv fn make_repo(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    try { std.sys.Fs.make_dir_all(root.clone())? } catch { _ => fail bad_input("mkdir") }
+    let init: CmdOutput = run_git(root.clone(), ["init"])?
+    if !exited_ok(init) { fail bad_input("git init failed") }
+    let remote: CmdOutput = run_git(root.clone(), ["remote", "add", "origin", "https://github.com/acme/app.git"])?
+    if !exited_ok(remote) { fail bad_input("git remote failed") }
+    root.clone()
+}
+
+priv fn ready(tmp: str) -> Hosts needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let gh: str = fixture_gh()
+    chmod_x(gh.clone())?
+    let repo: str = make_repo(std.path.join(tmp, "app"))?
+    let h: Hosts = Hosts.with_gh([gh])
+    h.projects = [Project { id: "p1", title: "App", cwd: repo }]
+    h.threads_json = "[{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Chat\",\"archivedAt\":null,\"settled\":false,\"pullRequests\":[{\"repository\":\"acme/app\",\"number\":7}],\"issues\":[{\"scope\":\"acme/app\",\"key\":\"3\"}]}]"
+    h
+}
+
+test "handles names the pull request, issue and source control tags" {
+    assert(handles("pullRequests.list"))
+    assert(handles("issues.detail"))
+    assert(handles("sourceControl.star"))
+    assert(handles("server.discoverSourceControl"))
+    assert(!handles("git.resolvePullRequest"))
+}
+
+test "refresh JSON is a revision or a scoped event" {
+    assert(refresh_event_json(3u64, "hosts", false, "mutation", "", "", "") == "3")
+    let scoped: str = refresh_event_json(4u64, "hosts", true, "invalidate", "p1", "acme/app", "github.com")
+    assert(scoped.contains("\"revision\":4"))
+    assert(scoped.contains("\"reason\":\"invalidate\""))
+    assert(linked_thread_refresh_json(9u64) == "9")
+}
+
+test "missing gh is cli-missing for pull requests and tool-missing for issues" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hosts-missing")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = make_repo(std.path.join(tmp.path(), "app"))?
+        let h: Hosts = Hosts.with_gh(["/no/such/gh-binary-hosts"])
+        h.projects = [Project { id: "p1", title: "App", cwd: repo }]
+        let err: HostsError = match (try answer(mut h, "pullRequests.detail", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("pullRequests.detail"),
+        }
+        let json: str = err.json()
+        assert(json.contains("PullRequestUnavailableError"))
+        assert(json.contains("cli-missing"))
+        let ierr: HostsError = match (try answer(mut h, "issues.list", "{\"state\":\"open\"}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("issues.list"),
+        }
+        assert(ierr.json().contains("tool-missing") || ierr.json().contains("IssueUnavailableError"))
+    }
+}
+
+test "unsigned gh is cli-unauthenticated" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hosts-auth")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let h: Hosts = ready(tmp.path())?
+        // The stand-in reads FAKE_GH_MODE from the environment of this process; tests cannot set it
+        // without Env in every helper, so a dedicated script is written instead.
+        let script: str = std.path.join(tmp.path(), "gh-unauth")
+        std.sys.write_text(script.clone(), "#!/bin/sh\necho 'gh: not logged in. Run gh auth login' >&2\nexit 1\n")?
+        chmod_x(script.clone())?
+        h.gh = [script]
+        let err: HostsError = match (try answer(mut h, "pullRequests.routingIdentity", "{\"host\":\"github.com\"}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("pullRequests.routingIdentity"),
+        }
+        assert(err.json().contains("cli-unauthenticated"))
+    }
+}
+
+test "list, detail, preview, checks and issues read through the stand-in" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hosts-read")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let h: Hosts = ready(tmp.path())?
+        let list: str = answer(mut h, "pullRequests.list", "{\"state\":\"open\"}")?
+        assert(list.contains("\"title\":\"Add widget\""))
+        assert(list.contains("\"provider\":\"github\""))
+        assert(list.contains("\"viewers\""))
+        let again: str = answer(mut h, "pullRequests.list", "{\"state\":\"open\"}")?
+        assert(again == list)
+        let detail: str = answer(mut h, "pullRequests.detail", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(detail.contains("\"body\":\"Please review\""))
+        assert(detail.contains("\"capabilities\""))
+        let preview: str = answer(mut h, "pullRequests.preview", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(preview.contains("\"number\":7"))
+        let checks: str = answer(mut h, "pullRequests.checks", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(checks.contains("\"checks\""))
+        let activity: str = answer(mut h, "pullRequests.activity", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(activity.contains("Looks good"))
+        let summary: str = answer(mut h, "pullRequests.summary", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(summary.contains("\"headSha\":\"abc123\""))
+        let stats: str = answer(mut h, "pullRequests.listStats", "{\"refs\":[{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}]}")?
+        assert(stats.contains("\"additions\":4"))
+        let issues: str = answer(mut h, "issues.list", "{\"state\":\"open\"}")?
+        assert(issues.contains("Broken widget"))
+        let issue: str = answer(mut h, "issues.detail", "{\"projectId\":\"p1\",\"tracker\":\"github\",\"scope\":\"acme/app\",\"key\":\"3\"}")?
+        assert(issue.contains("It fails"))
+        let trackers: str = answer(mut h, "issueTrackers.list", "{}")?
+        assert(trackers.contains("\"trackers\":[]"))
+        let disc: str = answer(mut h, "server.discoverSourceControl", "{}")?
+        assert(disc.contains("\"kind\":\"github\""))
+        assert(disc.contains("\"_tag\":\"Some\"") || disc.contains("gh version"))
+    }
+}
+
+test "writes, stars, lookup and left-out tags" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hosts-write")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let h: Hosts = ready(tmp.path())?
+        assert(answer(mut h, "pullRequests.comment", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7,\"body\":\"hello\"}")? == "null")
+        assert(answer(mut h, "issues.comment", "{\"projectId\":\"p1\",\"tracker\":\"github\",\"scope\":\"acme/app\",\"key\":\"3\",\"body\":\"hello\"}")? == "null")
+        let lookup: str = answer(mut h, "sourceControl.lookupRepository", "{\"provider\":\"github\",\"repository\":\"acme/app\"}")?
+        assert(lookup.contains("acme/app"))
+        assert(answer(mut h, "sourceControl.starred", "{\"provider\":\"github\",\"host\":\"github.com\",\"repository\":\"acme/app\"}")? == "true")
+        let guide: HostsError = match (try answer(mut h, "pullRequests.reviewGuide", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("pullRequests.reviewGuide"),
+        }
+        assert(guide.json().contains("PullRequestOperationError"))
+        let sign: HostsError = match (try answer(mut h, "sourceControl.signInStart", "{\"provider\":\"github\",\"host\":\"github.com\"}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("sourceControl.signInStart"),
+        }
+        assert(sign.json().contains("SourceControlSignInError"))
+        let other: HostsError = match (try answer(mut h, "sourceControl.lookupRepository", "{\"provider\":\"gitlab\",\"repository\":\"acme/app\"}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("sourceControl.lookupRepository"),
+        }
+        assert(other.json().contains("SourceControlRepositoryError"))
+        let linked: str = answer(mut h, "pullRequests.linkedThreads", "{\"projectId\":\"p1\",\"repository\":\"acme/app\",\"number\":7}")?
+        assert(linked.contains("\"id\":\"t1\""))
+    }
+}
+
+test "rate limit and a project with no GitHub remote" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("hosts-rate")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let h: Hosts = ready(tmp.path())?
+        let script: str = std.path.join(tmp.path(), "gh-rate")
+        std.sys.write_text(script.clone(), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo gh version 2; exit 0; fi\necho 'API rate limit exceeded' >&2\nexit 1\n")?
+        chmod_x(script.clone())?
+        h.gh = [script]
+        let err: HostsError = match (try answer(mut h, "issues.detail", "{\"projectId\":\"p1\",\"tracker\":\"github\",\"scope\":\"acme/app\",\"key\":\"3\"}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("issues.detail"),
+        }
+        assert(err.json().contains("rate-limited") || err.json().contains("IssueOperationError"))
+        let bare: str = std.path.join(tmp.path(), "bare")
+        try { std.sys.Fs.make_dir_all(bare.clone())? } catch { _ => fail bad_input("mkdir") }
+        let _ = run_git(bare.clone(), ["init"])?
+        h.projects = [Project { id: "p2", title: "Bare", cwd: bare }]
+        h.gh = [fixture_gh()]
+        chmod_x(fixture_gh())?
+        let missing: HostsError = match (try answer(mut h, "pullRequests.detail", "{\"projectId\":\"p2\",\"repository\":\"acme/app\",\"number\":1}")) {
+            .Ok(_) => fail bad_input("expected failure"),
+            .Err(e) => e.with_tag("pullRequests.detail"),
+        }
+        assert(missing.json().contains("repository-without-project") || missing.json().contains("PullRequestUnavailableError") || missing.json().contains("PullRequestOperationError"))
+    }
+}

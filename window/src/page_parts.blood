@@ -1,0 +1,137 @@
+/// Rows that more than one full page uses: a heading, a switch, a text field, a choice, a note.
+namespace window
+
+priv fn rgb3(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn json_text(c: std.json.Cursor, key: str) -> str {
+    (try { c.opt_str(key)? }).ok().unwrap_or(.None) ?? ""
+}
+
+fn json_flag(c: std.json.Cursor, key: str, usual: bool) -> bool {
+    (try { c.bool_or(key, usual)? }).ok() ?? usual
+}
+
+fn json_u64(c: std.json.Cursor, key: str, usual: u64) -> u64 {
+    (try { c.u64_or(key, usual)? }).ok() ?? usual
+}
+
+fn json_f64(c: std.json.Cursor, key: str, usual: f64) -> f64 {
+    (try { c.f64_or(key, usual)? }).ok() ?? usual
+}
+
+/// The raw JSON of a field, or "" when it is missing.
+fn json_raw(c: std.json.Cursor, key: str) -> str {
+    (try {
+        if c.get_field(key)? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }
+    }).ok() ?? ""
+}
+
+fn json_has(c: std.json.Cursor, key: str) -> bool {
+    (try { if c.get_field(key)? is .Some(v) { v.kind()? != .Null } else { false } }).ok() ?? false
+}
+
+fn jtext(json: str, key: str) -> str { json_text(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key) }
+fn jflag(json: str, key: str, usual: bool) -> bool { json_flag(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key, usual) }
+fn ju64(json: str, key: str, usual: u64) -> u64 { json_u64(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key, usual) }
+fn jf64(json: str, key: str, usual: f64) -> f64 { json_f64(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key, usual) }
+fn jraw(json: str, key: str) -> str { json_raw(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key) }
+fn jhas(json: str, key: str) -> bool { json_has(std.json.Cursor.new(std.bytes.of_str(json).view_of()), key) }
+
+fn json_inner(json: str, key: str) -> str {
+    if json.is_empty() { return "" }
+    jraw(json, key)
+}
+
+fn field_look(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(rgb3(if empty { 0x85858f } else { 0xfafafa })), caret_ink: .Some(rgb3(0xfafafa)), bg: .Some(rgb3(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(rgb3(0x3a3a43)), pad: ui.Insets.xy(10.0, 6.0) })
+}
+
+fn part_head(title: str, about: str, l: Looks, mut v: ui.View<Msg>) {
+    v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { top: 8.0, bottom: 6.0 } }) { mut v =>
+        v.text("t", title, l.title)
+        if !about.is_empty() { v.text("a", about, l.small) }
+    }
+}
+
+fn part_note(text: str, l: Looks, mut v: ui.View<Msg>) {
+    if text.is_empty() { return }
+    let look = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb3(0xfbbf24)) })
+    v.text("note", text, look)
+}
+
+fn part_why(text: str, mut v: ui.View<Msg>) {
+    if text.is_empty() { return }
+    let look = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb3(0xf87171)) })
+    v.text("why", text, look)
+}
+
+/// A labelled switch. The whole row is the click target.
+fn part_switch(key: str, label: str, about: str, on: bool, move msg: Msg, l: Looks, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { h: .Fixed(if about.is_empty() { 40.0 } else { 52.0 }), align: .Center, gap: 12.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+        v.on_click(msg.clone())
+        v.col("txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("n", label, l.body)
+            if !about.is_empty() { v.text("a", about, l.small) }
+        }
+        v.button_styled("sw", if on { "On" } else { "Off" }, if on { l.button } else { l.chip }, msg)
+    }
+}
+
+fn part_label(label: str, l: Looks, mut v: ui.View<Msg>) {
+    v.text("lb", label, l.small)
+}
+
+/// Looks of a text field. The caller draws the field and catches Enter.
+fn part_field_look(value: view str, mut v: ui.View<Msg>) -> ui.StyleId { field_look(mut v, value.is_empty()) }
+
+fn part_choice(key: str, label: str, on: bool, move msg: Msg, l: Looks, mut v: ui.View<Msg>) {
+    v.button_styled(key, label, if on { l.button } else { l.chip }, move msg)
+}
+
+fn part_nav(key: str, label: str, on: bool, move msg: Msg, l: Looks, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { h: .Fixed(34.0), align: .Center, style: if on { l.row_on } else { l.row } }) { mut v =>
+        v.on_click(move msg)
+        v.text("n", label, if on { l.body } else { l.small })
+    }
+}
+
+/// A bar whose width is a share of `most`. Zero stays a thin mark so the row is still visible.
+fn part_bar(key: str, n: f64, most: f64, wide: f32, mut v: ui.View<Msg>) {
+    let share = if most <= 0.0 { 0.0 } else { n / most }
+    let w = std.num.max(wide * share.to_f32(), if n > 0.0 { 4.0 } else { 0.0 })
+    let track = v.style(ui.Style { bg: .Some(rgb3(0x25252c)), radius: 4.0 })
+    let fill = v.style(ui.Style { bg: .Some(rgb3(0x3b6fd4)), radius: 4.0 })
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(10.0), style: track }) { mut v =>
+        if w > 0.0 { v.rect("f", ui.Box { w: .Fixed(w), h: .Fill, style: fill }) }
+    }
+}
+
+fn part_keys_row(key: str, keys: str, what: str, l: Looks, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("k", keys, .Fixed(180.0), .Fixed(18.0), l.body)
+        v.text("w", what, l.small)
+    }
+}
+
+/// UTC time `ahead_ms` from `wall_ns`, as the core stores a one-shot run.
+fn iso_ahead(wall_ns: i64, ahead_ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns + ahead_ms * 1_000_000i64 })
+}
+
+fn day_ahead(wall_ns: i64, ago: i64) -> str {
+    let iso = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns - ago * 86_400i64 * 1_000_000_000i64 })
+    if iso.len() >= 10 { iso[0..10].clone() } else { iso }
+}
+
+fn show_bytes(n: u64) -> str {
+    if n >= 1_073_741_824 { "${n / 1_073_741_824} GB" }
+    else if n >= 1_048_576 { "${n / 1_048_576} MB" }
+    else if n >= 1024 { "${n / 1024} KB" }
+    else { "$n B" }
+}
+
+fn show_tokens(n: u64) -> str {
+    if n >= 1_000_000 { "${n / 1_000_000}M" }
+    else if n >= 1_000 { "${n / 1_000}k" }
+    else { "$n" }
+}

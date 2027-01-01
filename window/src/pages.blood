@@ -1,0 +1,104 @@
+/// Full pages that take the chat's place: pull requests, issues, scheduled tasks, usage and settings.
+/// Each page keeps its state, its messages and its drawing in a file of its own. This one opens them,
+/// carries their requests and hands them their answers.
+namespace window
+
+@derive(Copy, Eq)
+enum Page { Chat, Work, Tasks, Usage, Settings }
+
+/// Requests of pages have ids from here up, so that their answers never get mixed up with a chat's.
+const PAGE_IDS: u64 = 1_000_000_000
+
+/// An answer that ends a request, one value of a stream, or why the core refused.
+@derive(Copy, Eq)
+enum Came { Answer, Part, Refused }
+
+struct Pages {
+    at: Page = .Chat,
+    /// Who asked for what. A stream stays here until it ends or its page closes.
+    asked: Map<u64, Page> = Map.new(),
+    next: u64 = PAGE_IDS,
+    work: WorkPage = WorkPage {},
+    tasks: TasksPage = TasksPage {},
+    usage: UsagePage = UsagePage {},
+    settings: SettingsPage = SettingsPage {},
+}
+
+/// Asks the core something for a page. The answer comes to that page's `take` with the id this returns.
+fn State.page_ask(mut s: State, page: Page, tag: str, payload: str) -> u64 {
+    let id = s.pages.next
+    s.pages.next += 1
+    s.pages.asked.insert(id, page)
+    s.out.push("{\"_tag\":\"Request\",\"id\":$id,\"tag\":\"$tag\",\"payload\":$payload,\"headers\":[]}")
+    id
+}
+
+/// Ends a stream.
+fn State.page_stop(mut s: State, of: u64) {
+    if s.pages.asked.remove(of) is .Some(_) { s.out.push("{\"_tag\":\"Interrupt\",\"requestId\":$of}") }
+}
+
+/// Opens a page, or goes back to the chat. The old page's streams end and its state is dropped.
+fn State.go_page(mut s: State, page: Page) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pages.at == page && page == .Chat { return }
+    let open: Vec<u64> = []
+    for id in s.pages.asked.keys() { open.push(id) }
+    for id in open { s.page_stop(id) }
+    s.pages = Pages { at: page, next: s.pages.next }
+    s.menu = .None
+    s.term_focus = false
+    s.open_page()
+}
+
+/// Asks for what the page shows, when it opens and after the connection came back.
+fn State.open_page(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    match s.pages.at {
+        .Chat => {}
+        .Work => s.open_work()
+        .Tasks => s.open_tasks()
+        .Usage => s.open_usage()
+        .Settings => s.open_settings()
+    }
+}
+
+fn State.take_page(mut s: State, of: u64, came: Came, value: str) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(held) = s.pages.asked.get_view(of) else { return }
+    let page: Page = held.to_owned()
+    if came != .Part { let _ = s.pages.asked.remove(of) }
+    match page {
+        .Chat => {}
+        .Work => s.take_work(of, came, value)
+        .Tasks => s.take_tasks(of, came, value)
+        .Usage => s.take_usage(of, came, value)
+        .Settings => s.take_settings(of, came, value)
+    }
+}
+
+/// The links at the bottom of the chat list.
+fn draw_page_links(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.row("pages", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), gap: 0.0 }) { mut v =>
+        for p in [Page.Work, Page.Tasks, Page.Usage, Page.Settings] {
+            let name = match p { .Work => "PRs", .Tasks => "Tasks", .Usage => "Usage", _ => "Settings" }
+            v.button_styled(name, name, if s.pages.at == p { l.button } else { l.chip }, .Go(if s.pages.at == p { Page.Chat } else { p }))
+        }
+    }
+}
+
+/// The open page: its name on top and its content, which scrolls, below.
+fn draw_page(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let edge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2a2a31, 1.0)) })
+    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0), gap: 10.0 }) { mut v =>
+        v.text("title", match s.pages.at { .Work => "Pull requests and issues", .Tasks => "Scheduled tasks", .Usage => "Usage", _ => "Settings" }, l.title)
+        v.space()
+        v.button_styled("close", "Close", l.chip, .Go(.Chat))
+    }
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+    if s.note_h() > 0.0 { draw_note(s, l, mut v) }
+    match s.pages.at {
+        .Chat => {}
+        .Work => draw_work(s, l, mut v)
+        .Tasks => draw_tasks(s, l, mut v)
+        .Usage => draw_usage(s, l, mut v)
+        .Settings => draw_settings(s, l, mut v)
+    }
+}

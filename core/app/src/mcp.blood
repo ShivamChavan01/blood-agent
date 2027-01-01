@@ -1,0 +1,610 @@
+/// MCP servers from settings, given to agents, and the servers agents already load themselves.
+/// T3's own sign-in gateway is out of scope: every listed server is `no-sign-in`.
+namespace coreapp
+
+pub struct McpVar {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct McpServer {
+    pub name: str,
+    pub stdio: bool,
+    pub command: str,
+    pub args: Vec<str>,
+    pub env: Vec<McpVar>,
+    pub url: str,
+    pub headers: Vec<McpVar>,
+}
+
+/// Enabled servers for a project: environment list, then the project's own.
+pub fn enabled_mcp(settings: str, project: str) -> Vec<McpServer> {
+    let servers: Vec<McpServer> = parse_mcp_map(inner(settings, "mcpServers"), true)
+    if project.is_empty() { return servers }
+    let own: str = inner(inner(inner(settings, "projectSettingsOverrides"), project), "mcpServers")
+    if own.is_empty() { return servers }
+    apply_overrides(mut servers, own)
+}
+
+priv fn apply_overrides(mut servers: Vec<McpServer>, own: str) -> Vec<McpServer> {
+    let parsed: Option<Vec<(str, str, bool)>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(own)
+        let out: Vec<(str, str, bool)> = []
+        while c.next_field()? is .Some(member) {
+            let name: str = member.key_str()?
+            let raw: str = std.text.from_utf8_lossy(member.value.raw()?)
+            let on: bool = inner(raw, "enabled") != "false"
+            out.push((name, raw, on))
+        }
+        .Some(out)
+    } catch { _ => .None }
+    let .Some(entries) = parsed else { return servers.clone() }
+    for (name, raw, on) in entries {
+        servers.retain { s => s.name != name }
+        if !on { continue }
+        if inner(raw, "transport").is_empty() { continue }
+        if one_server(name, raw) is .Some(s) { servers.push(s) }
+    }
+    servers.clone()
+}
+
+priv fn parse_mcp_map(raw: str, only_on: bool) -> Vec<McpServer> {
+    if raw.is_empty() || raw == "{}" || raw == "null" { return [] }
+    let parsed: Option<Vec<McpServer>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<McpServer> = []
+        while c.next_field()? is .Some(member) {
+            let name: str = member.key_str()?
+            let body: str = std.text.from_utf8_lossy(member.value.raw()?)
+            if only_on && inner(body, "enabled") == "false" { continue }
+            if one_server(name, body) is .Some(s) { out.push(s) }
+        }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+priv fn one_server(name: str, body: str) -> Option<McpServer> {
+    let transport: str = inner(body, "transport")
+    if transport.is_empty() { return .None }
+    let kind: str = text_field(transport, "type")
+    if kind == "stdio" {
+        let command: str = text_field(transport, "command")
+        if command.is_empty() { return .None }
+        .Some(McpServer { name: name.clone(), stdio: true, command, args: str_list(inner(transport, "args")), env: vars_of(inner(transport, "env")), url: "", headers: [] })
+    } else if kind == "http" {
+        let url: str = text_field(transport, "url")
+        if url.is_empty() { return .None }
+        .Some(McpServer { name: name.clone(), stdio: false, command: "", args: [], env: [], url, headers: vars_of(inner(transport, "headers")) })
+    } else {
+        .None
+    }
+}
+
+priv fn str_list(raw: str) -> Vec<str> {
+    if raw.is_empty() || raw == "null" { return [] }
+    let parsed: Option<Vec<str>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(one) { out.push(one.as_str()?) }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+priv fn vars_of(raw: str) -> Vec<McpVar> {
+    if raw.is_empty() || raw == "null" { return [] }
+    let parsed: Option<Vec<McpVar>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<McpVar> = []
+        while c.next_elem()? is .Some(one) {
+            let name: str = one.str_or("name", "")?
+            if name.is_empty() { continue }
+            // A redacted value that was never filled in is left out.
+            if one.bool_or("valueRedacted", false)? && one.str_or("value", "")?.is_empty() { continue }
+            out.push(McpVar { name, value: one.str_or("value", "")? })
+        }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+/// Claude's `--mcp-config` file body.
+pub fn claude_mcp_json(servers: Vec<McpServer>) -> str {
+    let parts: Vec<str> = []
+    for s in servers { parts.push("${std.json.encode(s.name)}:${claude_one(s)}") }
+    "{\"mcpServers\":{${std.text.join(parts, ",")}}}"
+}
+
+priv fn claude_one(s: McpServer) -> str {
+    if s.stdio {
+        "{\"type\":\"stdio\",\"command\":${std.json.encode(s.command)},\"args\":${json_strs(s.args)},\"env\":${json_map(s.env)}}"
+    } else {
+        "{\"type\":\"http\",\"url\":${std.json.encode(s.url)},\"headers\":${json_map(s.headers)}}"
+    }
+}
+
+/// Codex `thread/start` config: one `mcp_servers.<name>` key each, so other servers stay.
+pub fn codex_mcp_config(servers: Vec<McpServer>) -> str {
+    if servers.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for s in servers {
+        if s.stdio {
+            parts.push("${std.json.encode("mcp_servers.${s.name}")}:{\"command\":${std.json.encode(s.command)},\"args\":${json_strs(s.args)},\"env\":${json_map(s.env)}}")
+        } else {
+            parts.push("${std.json.encode("mcp_servers.${s.name}")}:{\"url\":${std.json.encode(s.url)},\"http_headers\":${json_map(s.headers)}}")
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// ACP `mcpServers` array for `session/new` and resume.
+pub fn acp_mcp_json(servers: Vec<McpServer>) -> str {
+    let parts: Vec<str> = []
+    for s in servers {
+        if s.stdio {
+            parts.push("{\"type\":\"stdio\",\"name\":${std.json.encode(s.name)},\"command\":${std.json.encode(s.command)},\"args\":${json_strs(s.args)},\"env\":${acp_vars(s.env)}}")
+        } else {
+            parts.push("{\"type\":\"http\",\"name\":${std.json.encode(s.name)},\"url\":${std.json.encode(s.url)},\"headers\":${acp_vars(s.headers)}}")
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn json_strs(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(std.json.encode(s)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn json_map(vars: Vec<McpVar>) -> str {
+    let parts: Vec<str> = []
+    for v in vars { parts.push("${std.json.encode(v.name)}:${std.json.encode(v.value)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn acp_vars(vars: Vec<McpVar>) -> str {
+    let parts: Vec<str> = []
+    for v in vars { parts.push("{\"name\":${std.json.encode(v.name)},\"value\":${std.json.encode(v.value)}}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// A file with Claude's servers that only this user can read, since tokens can be in it. Its name comes from
+/// what is in it, so a changed list is another file, and Claude is started again with it.
+pub fn mcp_file(dir: str, body: str) -> str needs { std.sys.Fs } {
+    let folder: str = std.path.join(dir, "mcp")
+    let path: str = std.path.join(folder, "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body).view_of()))}.json")
+    if try { std.sys.Fs.exists(path)? } catch { _ => false } { return path }
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let written: bool = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o600u32)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())
+        std.sys.Fs.close(move fd)?
+        wrote.is_ok()
+    } catch { _ => false }
+    if written { return path }
+    let _ = try std.sys.Fs.remove(path)
+    ""
+}
+
+/// Lists of an earlier run, which nobody uses anymore.
+fn clear_mcp_files(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(std.path.join(dir, "mcp"))
+}
+
+/// `mcpGateway.servers`: the configured list. Sign-in through T3 is not done here.
+pub fn gateway_json(settings: str, payload: str) -> str {
+    let project: str = text_field(payload, "projectId")
+    let servers: Vec<McpServer> = if project.is_empty() {
+        parse_mcp_map(inner(settings, "mcpServers"), false)
+    } else {
+        enabled_mcp(settings, project)
+    }
+    let parts: Vec<str> = []
+    for s in servers {
+        let summary: str = if s.stdio { command_line(s) } else { s.url.clone() }
+        let off: str = if inner_enabled(settings, project, s.name) { "" } else { ",\"unavailable\":\"turned-off\"" }
+        let local: str = if s.stdio && off.is_empty() { ",\"unavailable\":\"runs-locally\"" } else { off }
+        parts.push("{\"name\":${std.json.encode(s.name)},\"summary\":${std.json.encode(summary)}$local,\"signIn\":\"no-sign-in\"}")
+    }
+    let named: str = if project.is_empty() { "" } else { ",\"projectId\":${std.json.encode(project)}" }
+    "{\"enabled\":false,\"servers\":[${std.text.join(parts, ",")}]$named}"
+}
+
+priv fn inner_enabled(settings: str, project: str, name: str) -> bool {
+    let map: str = if project.is_empty() { inner(settings, "mcpServers") } else {
+        let own: str = inner(inner(inner(settings, "projectSettingsOverrides"), project), "mcpServers")
+        if own.is_empty() { inner(settings, "mcpServers") } else { own }
+    }
+    inner(inner(map, name), "enabled") != "false"
+}
+
+priv fn command_line(s: McpServer) -> str {
+    if s.args.is_empty() { s.command.clone() } else { "${s.command} ${std.text.join(s.args, " ")}" }
+}
+
+/// Servers the agents load from their own config files. Paths come from the caller so tests
+/// never touch a real home folder.
+pub fn agent_mcp_json(home: str, claude_dir: str, codex_home: str, settings: str) -> str needs { std.sys.Fs } {
+    let servers: Vec<str> = []
+    let claude_file: str = claude_json_path(home, claude_dir, settings)
+    add_claude(mut servers, claude_file, home)
+    let extra: Vec<str> = instance_homes(settings, "claudeAgent", home)
+    for folder in extra {
+        let file: str = std.path.join(folder, ".claude.json")
+        if file != claude_file { add_claude(mut servers, file, home) }
+    }
+    let codex_file: str = std.path.join(if codex_home.is_empty() { std.path.join(home, ".codex") } else { codex_home.clone() }, "config.toml")
+    add_toml(mut servers, "Codex", "codex", codex_file, home)
+    let more: Vec<str> = instance_homes(settings, "codex", home)
+    for folder in more {
+        let file: str = std.path.join(folder, "config.toml")
+        if file != codex_file { add_toml(mut servers, "Codex", "codex", file, home) }
+    }
+    add_json(mut servers, "Grok Build", "cursor", std.path.join(std.path.join(home, ".cursor"), "mcp.json"), home)
+    add_json(mut servers, "GitHub Copilot", "githubCopilot", std.path.join(std.path.join(home, ".copilot"), "mcp-config.json"), home)
+    add_json(mut servers, "Antigravity", "antigravity", std.path.join(std.path.join(std.path.join(home, ".gemini"), "antigravity"), "mcp_config.json"), home)
+    "{\"servers\":[${std.text.join(servers, ",")}]}"
+}
+
+priv fn claude_json_path(home: str, claude_dir: str, settings: str) -> str {
+    let launch: Launch = launch_of(settings, "claudeAgent", Tools { claude: "", codex: "", data: "", env: [("HOME", home.clone())] })
+    if !launch.home.is_empty() { return std.path.join(launch.home, ".claude.json") }
+    if !claude_dir.is_empty() { return std.path.join(claude_dir, ".claude.json") }
+    std.path.join(home, ".claude.json")
+}
+
+priv fn instance_homes(settings: str, driver: str, home: str) -> Vec<str> {
+    let raw: str = inner(settings, "providerInstances")
+    if raw.is_empty() { return [] }
+    let parsed: Option<Vec<str>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<str> = []
+        while c.next_field()? is .Some(member) {
+            let id: str = member.key_str()?
+            let body: str = std.text.from_utf8_lossy(member.value.raw()?)
+            let named: str = text_field(body, "driver")
+            let kind: str = if named.is_empty() { id.clone() } else { named }
+            if kind != driver { continue }
+            let folder: str = expand_home_plain(text_field(inner(body, "config"), "homePath").trim(), home)
+            if !folder.is_empty() { out.push(folder) }
+        }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+priv fn expand_home_plain(path: str, home: str) -> str {
+    if path == "~" { home.clone() }
+    else if path.starts_with("~/") { std.path.join(home, path[2u64..path.len()].clone()) }
+    else { path.clone() }
+}
+
+priv fn add_claude(mut servers: Vec<str>, file: str, home: str) needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(file)).ok() ?? return
+    for one in parse_claude_json(text) { servers.push(found_json(one, "Claude", "claudeAgent", file, home)) }
+}
+
+priv fn add_json(mut servers: Vec<str>, agent: str, driver: str, file: str, home: str) needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(file)).ok() ?? return
+    for one in parse_mcp_json(text) { servers.push(found_json(one, agent, driver, file, home)) }
+}
+
+priv fn add_toml(mut servers: Vec<str>, agent: str, driver: str, file: str, home: str) needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(file)).ok() ?? return
+    for one in parse_codex_toml(text) { servers.push(found_json(one, agent, driver, file, home)) }
+}
+
+struct Found {
+    name: str,
+    transport: str,
+    unsupported: str,
+    values: Vec<str>,
+    dropped: Vec<str>,
+    disabled: bool,
+    project: str,
+}
+
+priv fn found_json(one: Found, agent: str, driver: str, file: str, home: str) -> str {
+    let transport: str = if one.transport.is_empty() { "" } else { ",\"transport\":${one.transport}" }
+    let unsupported: str = if one.unsupported.is_empty() { "" } else { ",\"unsupported\":${std.json.encode(one.unsupported)}" }
+    let project: str = if one.project.is_empty() { "" } else { ",\"project\":${std.json.encode(tilde(one.project, home))}" }
+    let disabled: str = if one.disabled { ",\"disabled\":true" } else { "" }
+    "{\"name\":${std.json.encode(one.name)}$transport$unsupported,\"valuesToEnter\":${json_strs(one.values)},\"dropped\":${json_strs(one.dropped)},\"sources\":[{\"agent\":${std.json.encode(agent)},\"driver\":${std.json.encode(driver)},\"file\":${std.json.encode(tilde(file, home))}$project$disabled}]}"
+}
+
+priv fn tilde(path: str, home: str) -> str {
+    if path == home { "~" }
+    else if path.starts_with("$home/") { "~/${path[(home.len() + 1u64)..path.len()]}" }
+    else { path.clone() }
+}
+
+priv fn parse_mcp_json(text: str) -> Vec<Found> {
+    parse_json_servers(inner(text, "mcpServers"), "")
+}
+
+priv fn parse_claude_json(text: str) -> Vec<Found> {
+    let found: Vec<Found> = parse_json_servers(inner(text, "mcpServers"), "")
+    let projects: str = inner(text, "projects")
+    if projects.is_empty() { return found }
+    let parsed: Option<()> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(projects)
+        while c.next_field()? is .Some(member) {
+            let folder: str = member.key_str()?
+            let body: str = std.text.from_utf8_lossy(member.value.raw()?)
+            let more: Vec<Found> = parse_json_servers(inner(body, "mcpServers"), folder)
+            for one in more { found.push(one.clone()) }
+        }
+        .Some(())
+    } catch { _ => .None }
+    let _ = parsed
+    found
+}
+
+priv fn parse_json_servers(raw: str, project: str) -> Vec<Found> {
+    if raw.is_empty() { return [] }
+    let parsed: Option<Vec<Found>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<Found> = []
+        while c.next_field()? is .Some(member) {
+            let name: str = member.key_str()?
+            let body: str = std.text.from_utf8_lossy(member.value.raw()?)
+            if json_found(name, body, project) is .Some(one) { out.push(one) }
+        }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+priv fn json_found(name: str, body: str, project: str) -> Option<Found> {
+    let disabled: bool = if inner(body, "enabled") == "false" { true } else if inner(body, "enabled") == "true" { false } else { inner(body, "disabled") == "true" }
+    let dropped: Vec<str> = extra_keys(body, ["type", "command", "args", "env", "url", "serverUrl", "httpUrl", "headers", "disabled", "enabled"])
+    let command: str = text_field(body, "command")
+    if !command.is_empty() {
+        let (env, values) = redact_map(inner(body, "env"), false)
+        let transport: str = "{\"type\":\"stdio\",\"command\":${std.json.encode(command)},\"args\":${inner_or(body, "args", "[]")},\"env\":$env}"
+        return .Some(Found { name: name.clone(), transport, unsupported: "", values, dropped, disabled, project: project.clone() })
+    }
+    let url: str = first_text(body, ["url", "serverUrl", "httpUrl"])
+    if url.is_empty() { return .None }
+    if text_field(body, "type") == "sse" {
+        return .Some(Found { name: name.clone(), transport: "", unsupported: "sse", values: [], dropped, disabled, project: project.clone() })
+    }
+    if text_field(body, "type") == "ws" { return .None }
+    let (headers, values) = redact_map(inner(body, "headers"), true)
+    let transport: str = "{\"type\":\"http\",\"url\":${std.json.encode(url)},\"headers\":$headers}"
+    .Some(Found { name: name.clone(), transport, unsupported: "", values, dropped, disabled, project: project.clone() })
+}
+
+priv fn inner_or(json: str, name: str, fallback: str) -> str {
+    let raw: str = inner(json, name)
+    if raw.is_empty() { fallback.clone() } else { raw }
+}
+
+priv fn first_text(json: str, names: [str]) -> str {
+    for i in 0u64..names.len {
+        let v: str = text_field(json, names[i])
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+
+priv fn extra_keys(body: str, keep: [str]) -> Vec<str> {
+    let parsed: Option<Vec<str>> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let out: Vec<str> = []
+        while c.next_field()? is .Some(member) {
+            let key: str = member.key_str()?
+            let known: bool = false
+            for i in 0u64..keep.len { if keep[i] == key { known = true } }
+            if !known { out.push(key) }
+        }
+        .Some(out)
+    } catch { _ => .None }
+    parsed ?? []
+}
+
+/// Written secrets stay behind; a `${NAME}` reference or empty value comes along.
+priv fn redact_map(raw: str, headers: bool) -> (str, Vec<str>) {
+    if raw.is_empty() || raw == "null" { return ("[]", []) }
+    let parsed: Option<(str, Vec<str>)> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let parts: Vec<str> = []
+        let values: Vec<str> = []
+        while c.next_field()? is .Some(member) {
+            let name: str = member.key_str()?
+            let value: str = member.value.as_str() ?? ""
+            if value.is_empty() || is_ref(value) {
+                parts.push("{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)},\"sensitive\":false}")
+            } else {
+                values.push(if headers { "$name header" } else { name.clone() })
+                parts.push("{\"name\":${std.json.encode(name)},\"value\":\"\",\"sensitive\":true}")
+            }
+        }
+        .Some(("[${std.text.join(parts, ",")}]", values))
+    } catch { _ => .None }
+    parsed ?? ("[]", [])
+}
+
+/// How a reference to a variable begins. Written so that it isn't taken for one of Blood's own.
+priv const REFERENCE: str = "\u{24}{"
+
+priv fn is_ref(value: str) -> bool {
+    let t: str = value.trim()
+    (t.starts_with(REFERENCE) || t.starts_with("Bearer $REFERENCE")) && t.ends_with("}")
+}
+
+/// Codex `[mcp_servers.name]` tables, with `env` and headers written inline or as tables of their own.
+priv fn parse_codex_toml(text: str) -> Vec<Found> {
+    let all: Vec<CodexServer> = []
+    let name: str = ""
+    let part: str = ""
+    let held: str = ""
+    for line in text.lines() {
+        let t: str = before_comment(line)
+        if held.is_empty() {
+            if t.is_empty() { continue }
+            if t.starts_with("[") {
+                let path: Vec<str> = toml_path(t)
+                let ours: bool = path.len() >= 2u64 && path[0] == "mcp_servers"
+                name = if ours { path[1].clone() } else { "" }
+                part = if ours && path.len() > 2u64 { path[2].clone() } else { "" }
+                continue
+            }
+        }
+        // A list can go on over more lines.
+        held = if held.is_empty() { t } else { "$held $t" }
+        if is_open(held) { continue }
+        let whole: str = std.mem.replace(mut held, "")
+        if name.is_empty() { continue }
+        let .Some(eq) = (try whole.find("=")).ok() else { continue }
+        let key: str = bare(whole[0u64..eq].trim())
+        let value: str = whole[eq + 1u64..whole.len()].trim()
+        let at: u64 = all.len()
+        for i in 0u64..all.len() { if all[i].name == name { at = i } }
+        if at == all.len() { all.push(CodexServer { name: name.clone() }) }
+        all[at].take(part, key, value)
+    }
+    let out: Vec<Found> = []
+    for s in all {
+        if s.command.is_empty() && s.url.is_empty() { continue }
+        let stdio: bool = !s.command.is_empty()
+        let (vars, values) = pairs_json(if stdio { s.env } else { s.headers }, !stdio)
+        let transport: str = if stdio {
+            "{\"type\":\"stdio\",\"command\":${std.json.encode(s.command)},\"args\":${json_strs(s.args)},\"env\":${vars}}"
+        } else {
+            "{\"type\":\"http\",\"url\":${std.json.encode(s.url)},\"headers\":${vars}}"
+        }
+        out.push(Found { name: s.name.clone(), transport, unsupported: "", values, dropped: s.dropped.clone(), disabled: s.off, project: "" })
+    }
+    out
+}
+
+priv struct CodexServer {
+    name: str,
+    command: str = "",
+    url: str = "",
+    args: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+    headers: Vec<(str, str)> = [],
+    dropped: Vec<str> = [],
+    off: bool = false,
+}
+
+priv fn CodexServer.take(mut s: CodexServer, part: str, key: str, value: str) {
+    match if part.is_empty() { key.clone() } else { part.clone() } {
+        "command" => s.command = bare(value),
+        "url" => s.url = bare(value),
+        "enabled" => s.off = value.starts_with("false"),
+        "args" => s.args = quoted_texts(value),
+        // Names Codex takes from its own environment.
+        "env_vars" => for one in quoted_texts(value) { s.env.push((one.clone(), reference(one))) },
+        "bearer_token_env_var" => s.headers.push(("Authorization", "Bearer ${reference(bare(value))}")),
+        "env" => if part.is_empty() { for pair in inline_table(value) { s.env.push(pair.clone()) } } else { s.env.push((key.clone(), bare(value))) },
+        "http_headers" => if part.is_empty() { for pair in inline_table(value) { s.headers.push(pair.clone()) } } else { s.headers.push((key.clone(), bare(value))) },
+        "env_http_headers" => if part.is_empty() { for (header, from) in inline_table(value) { s.headers.push((header.clone(), reference(from))) } } else { s.headers.push((key.clone(), reference(bare(value)))) },
+        _ => if !s.dropped.contains(if part.is_empty() { key.clone() } else { part.clone() }) { s.dropped.push(if part.is_empty() { key.clone() } else { part.clone() }) },
+    }
+}
+
+priv fn reference(name: str) -> str { "$REFERENCE$name:-}" }
+
+/// The names in a table heading like `[mcp_servers."my server".env]`.
+priv fn toml_path(heading: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 1
+    let quote: u8 = 0
+    for i in 1u64..heading.len() {
+        let b: u8 = heading.byte(i)
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        if b == '"' || b == '\'' { quote = b; continue }
+        if b == '.' || b == ']' { out.push(bare(heading[from..i].trim())); from = i + 1u64 }
+        if b == ']' { break }
+    }
+    out
+}
+
+priv fn before_comment(line: view str) -> str {
+    let quote: u8 = 0
+    for i in 0u64..line.len() {
+        let b: u8 = line.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '#' { return line[0u64..i].trim() }
+    }
+    line.trim()
+}
+
+/// Whether a list or an inline table still has to be closed.
+priv fn is_open(text: str) -> bool {
+    let depth: i64 = 0
+    let quote: u8 = 0
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        if b == '"' || b == '\'' { quote = b }
+        else if b == '[' || b == '{' { depth += 1i64 }
+        else if b == ']' || b == '}' { depth -= 1i64 }
+    }
+    depth > 0i64
+}
+
+/// Every quoted text in a value, in order.
+priv fn quoted_texts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let quote: u8 = 0
+    let kept: bool = false
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if quote == 0 {
+            if b == '"' || b == '\'' { quote = b; cur.clear() }
+        } else if kept { cur.push(b); kept = false }
+        else if b == '\\' && quote == '"' { kept = true }
+        else if b == quote { out.push(std.text.from_utf8_lossy(cur)); quote = 0 }
+        else { cur.push(b) }
+    }
+    out
+}
+
+/// One value without its quotes.
+priv fn bare(text: view str) -> str {
+    let t: str = text.trim()
+    if t.starts_with("\"") || t.starts_with("'") {
+        let found: Vec<str> = quoted_texts(t)
+        return if found.is_empty() { "" } else { found[0].clone() }
+    }
+    t
+}
+
+/// The pairs of `{ NAME = "value", OTHER = "value" }`.
+priv fn inline_table(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 1
+    let quote: u8 = 0
+    for i in 1u64..text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        if b == '"' || b == '\'' { quote = b; continue }
+        if b == ',' || b == '}' {
+            let one: str = text[from..i].trim()
+            if (try one.find("=")).ok() is .Some(eq) { out.push((bare(one[0u64..eq]), bare(one[eq + 1u64..one.len()]))) }
+            from = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn pairs_json(pairs: Vec<(str, str)>, headers: bool) -> (str, Vec<str>) {
+    let parts: Vec<str> = []
+    let values: Vec<str> = []
+    for (name, value) in pairs {
+        if value.is_empty() || is_ref(value) {
+            parts.push("{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)},\"sensitive\":false}")
+        } else {
+            values.push(if headers { "$name header" } else { name.clone() })
+            parts.push("{\"name\":${std.json.encode(name)},\"value\":\"\",\"sensitive\":true}")
+        }
+    }
+    ("[${std.text.join(parts, ",")}]", values)
+}

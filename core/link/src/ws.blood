@@ -102,11 +102,11 @@ priv fn ws_send_event(sink: std.sync.Sink<shape.Event>, move ev: shape.Event) {
     let _ = sink.try_send(move ev)
 }
 
-/// Queues a raw RFC 6455 frame on `c`, enforcing the 16 MiB outbound queue cap.
-/// Returns `false` if the connection exceeded the cap and must be dropped.
+/// Queues a raw RFC 6455 frame on `c`, behind what still waits to be sent.
+/// Returns `false` if that was too much already and the connection must be dropped.
 priv fn ws_conn_queue_frame(mut c: WsConn, move frame: std.bytes.Bytes) -> bool {
     let flen = frame.len()
-    if flen > MAX_OUTBOUND_QUEUE_BYTES || c.tx_queued_bytes > MAX_OUTBOUND_QUEUE_BYTES - flen {
+    if c.tx_queued_bytes > MAX_OUTBOUND_QUEUE_BYTES {
         c.tx.clear()
         c.tx_head = 0u64
         c.tx_queued_bytes = 0u64

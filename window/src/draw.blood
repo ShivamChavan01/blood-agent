@@ -1,0 +1,501 @@
+/// Draws the window. Nothing here measures or decides anything: `State` has done that already.
+namespace window
+
+fn ink_color(ink: Ink) -> ui.Color {
+    match ink {
+        .Body => ui.Color.from_rgb(0xe4e4e7, 1.0)
+        .Bold | .Italic | .Head => ui.Color.from_rgb(0xfafafa, 1.0)
+        .Link => ui.Color.from_rgb(0x6ea8fe, 1.0)
+        .Dim => ui.Color.from_rgb(0xa1a1aa, 1.0)
+        .Note => ui.Color.from_rgb(0x85858f, 1.0)
+        .Chip => ui.Color.from_rgb(0xf0c674, 1.0)
+        .Code => ui.Color.from_rgb(0xd4d4d8, 1.0)
+        .Key => ui.Color.from_rgb(0xc792ea, 1.0)
+        .Text => ui.Color.from_rgb(0xa5d6a7, 1.0)
+        .Number => ui.Color.from_rgb(0xf78c6c, 1.0)
+        .Name => ui.Color.from_rgb(0x82aaff, 1.0)
+        .Kind => ui.Color.from_rgb(0x7fdbca, 1.0)
+        .Add => ui.Color.from_rgb(0x4ade80, 1.0)
+        .Cut => ui.Color.from_rgb(0xf87171, 1.0)
+        .Warn => ui.Color.from_rgb(0xfbbf24, 1.0)
+    }
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv const BACK: u32 = 0x0e0e11
+priv const PANEL: u32 = 0x151519
+priv const RAISED: u32 = 0x1c1c21
+priv const EDGE: u32 = 0x2a2a31
+priv const HOT: u32 = 0x25252c
+priv const BLUE: u32 = 0x3b6fd4
+
+/// The looks used in more than one place, made once a frame.
+struct Looks {
+    title: ui.StyleId, body: ui.StyleId, small: ui.StyleId, chip: ui.StyleId, main_button: ui.StyleId, button: ui.StyleId,
+    card: ui.StyleId, row: ui.StyleId, row_on: ui.StyleId, over: ui.StyleId, panel: ui.StyleId,
+}
+
+priv fn looks(mut v: ui.View<Msg>) -> Looks {
+    let text = ui.Font.sized(13.5, ui.FACE_REGULAR)
+    let strong = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+    Looks {
+        title: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(0xfafafa)) }),
+        body: v.style(ui.Style { font: text, color: .Some(rgb(0xd4d4d8)) }),
+        small: v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(0x85858f)) }),
+        chip: v.style(ui.Style { font: text, color: .Some(rgb(0xb4b4bd)), hover_color: .Some(rgb(0xfafafa)), bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOT)), radius: 8.0, pad: ui.Insets.xy(9.0, 5.0) }),
+        main_button: v.style(ui.Style { font: strong, color: .Some(rgb(0xffffff)), bg: .Some(rgb(BLUE)), hover_bg: .Some(rgb(0x4c80e6)), radius: 9.0, pad: ui.Insets.xy(14.0, 6.0) }),
+        button: v.style(ui.Style { font: strong, color: .Some(rgb(0xe4e4e7)), bg: .Some(rgb(HOT)), hover_bg: .Some(rgb(0x33333c)), radius: 9.0, pad: ui.Insets.xy(14.0, 6.0) }),
+        card: v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 16.0 }),
+        row: v.style(ui.Style { radius: 8.0, hover_bg: .Some(rgb(HOT)), pad: ui.Insets.xy(10.0, 0.0) }),
+        row_on: v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0x2c2c34)), pad: ui.Insets.xy(10.0, 0.0) }),
+        over: v.style(ui.Style { overlay: true }),
+        panel: v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(0x3a3a43)), radius: 12.0, pad: ui.Insets.all(6.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5 }),
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = looks(mut v)
+    let back = v.style(ui.Style { bg: .Some(rgb(BACK)) })
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            draw_side(s, l, mut v)
+            let edge = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+            if s.pages.at != .Chat { v.col("page", ui.Box { h: .Fill }) { mut v => draw_page(s, l, mut v) } }
+            else { v.col("chat", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                draw_head(s, l, mut v)
+                if s.find.in_open { draw_find_bar(s, l, mut v) }
+                draw_feed(s, mut v)
+                if s.note_h() > 0.0 { draw_note(s, l, mut v) }
+                if s.asked() is .Some(i) { draw_ask(s, i, l, mut v) }
+                if s.waits.len() > 0 { draw_waits(s, l, mut v) }
+                draw_place(s, l, mut v)
+                draw_foot(s, l, mut v)
+                draw_term(s, l, mut v)
+            } }
+            if s.pages.at == .Chat { draw_changes(s, l, mut v) }
+        }
+        if s.menu != .None { draw_menu(s, l, mut v) }
+        draw_side_menu(s, l, mut v)
+        draw_rewind_modal(s, l, mut v)
+        if s.find.quick_open { draw_quick_find(s, l, mut v) }
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .Fresh(""))
+        v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods { cmd: true }, .TermToggle)
+        v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods { ctrl: true }, .TermToggle)
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .FindAct(.OpenQuick))
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .FindAct(.OpenInChat))
+        v.key(.Escape, ui.Mods {}, .Menu(.None))
+    }
+}
+
+priv fn draw_side(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, style: side }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(HEAD + 8.0), align: .Center, pad: ui.Insets.xy(12.0, 8.0), gap: 6.0 }) { mut v =>
+            v.button_box("new", "New chat", .Fill, .Fixed(32.0), l.button, .Fresh(""))
+            v.button_box("add", "Add folder", .Fill, .Fixed(32.0), l.button, .Menu(.Folder))
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            let more_look = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(0x6b6b75)), hover_color: .Some(rgb(0xfafafa)), bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOT)), radius: 6.0, pad: ui.Insets.xy(5.0, 2.0) })
+            if s.side_ui.show_archived {
+                draw_archived_list(s, l, mut v)
+            } else {
+                v.col_rev("rows", s.side_rev, ui.Box { pad: ui.Insets.xy(8.0, 4.0), gap: 1.0 }) { mut v =>
+                    for i in 0..s.side.len() {
+                        match s.side[i] {
+                            .Section { name } => v.row_ix(i, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left: 10.0, top: 6.0 } }) { mut v =>
+                                v.text("t", name, l.small)
+                            }
+                            .Folder { id, name, closed } => {
+                                let label = if closed { "> $name" } else { "v $name" }
+                                v.row_ix(i, ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets { left: 6.0, right: 2.0, top: 6.0 }, gap: 2.0 }) { mut v =>
+                                    v.on_click(.SideAct(.ToggleFolder(id.clone())))
+                                    v.text_box("t", label, .Fill, .Fixed(18.0), l.small)
+                                    if id != "__settled__" {
+                                        v.button_styled("add", "+", more_look, .Fresh(id.clone()))
+                                    }
+                                    v.button_styled("more", "...", more_look, .SideAct(.FolderMenu(id.clone())))
+                                }
+                            }
+                            .Chat { id, name, dot, unread, pinned, settled, run } => {
+                                if s.side_ui.renaming == id {
+                                    let field = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(rgb(0xfafafa)), bg: .Some(rgb(0x121216)), radius: 6.0, border_w: 1.0, border: .Some(rgb(BLUE)), pad: ui.Insets.xy(8.0, 4.0) })
+                                    v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+                                        v.field("rename_box", "Title", s.side_ui.rename_text, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field }, { move t => Msg.SideAct(.RenameText(move t)) })
+                                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SideAct(.CommitRename))
+                                        v.on_key(.Escape, ui.Mods {}, .SideAct(.CancelRename))
+                                    }
+                                } else {
+                                    let text_look = if unread {
+                                        v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(rgb(0xfafafa)) })
+                                    } else if settled {
+                                        l.small
+                                    } else {
+                                        l.body
+                                    }
+                                    let prefix = if pinned { "* " } else { "" }
+                                    v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0, style: if id == s.open { l.row_on } else { l.row } }) { mut v =>
+                                        v.on_click(.Open(id.clone()))
+                                        let look = v.style(ui.Style { bg: .Some(if dot == .Body { rgb(0x3a3a43) } else { ink_color(dot) }), radius: 3.5 })
+                                        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: look })
+                                        v.text_box("t", "$prefix$name", .Fill, .Fixed(20.0), text_look)
+                                        if run {
+                                            let mark = v.style(ui.Style { bg: .Some(rgb(0x4ade80)), radius: 2.0 })
+                                            v.rect("run", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: mark })
+                                        }
+                                        v.button_styled("more", "...", more_look, .SideAct(.ChatMenu(id.clone())))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        draw_page_links(s, l, mut v)
+        v.row("foot", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+            let label = if s.side_ui.show_archived { "Active chats" } else { "Archived chats" }
+            v.button_styled("arch", label, l.chip, .SideAct(.ToggleArchived))
+        }
+    }
+}
+
+priv fn draw_head(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let edge = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0), gap: 10.0, style: clip }) { mut v =>
+        let title = if s.current() is .Some(i) { s.chats[i].title.clone() } else { "New chat" }
+        let home = if s.current() is .Some(i) { s.chats[i].project.clone() } else { s.fresh.clone() }
+        for p in s.projects { if p.id == home { v.text("where", p.title, l.small); v.text("in", "/", l.small) } }
+        v.text_box("title", title, .Fill, .Fixed(20.0), l.title)
+        v.space()
+        v.button_styled("term", "Terminal", l.chip, .TermToggle)
+        draw_git_head(s, l, mut v)
+        if s.current() is .Some(i) { if !s.chats[i].busy { v.button_styled("hide", "Archive", l.chip, .Hide(s.chats[i].id.clone())) } }
+    }
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+}
+
+priv fn draw_feed(s: State, mut v: ui.View<Msg>) {
+    let high = s.feed_h()
+    let side = (s.main_w() - s.chat_w) / 2.0
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("see", ui.Box { h: .Fixed(high), style: clip }) { mut v =>
+        let n = s.items.len()
+        let first: u64 = 0
+        while first < n && s.tops[first] + tall_of(s.items[first]) < s.scroll { first += 1 }
+        let end = first
+        while end < n && s.tops[end] < s.scroll + high { end += 1 }
+        let at = ui.ListAt { first, end, anchor: first, top: if first < n { s.tops[first] - s.scroll } else { 0.0 }, sticky: .None, count: n }
+        v.list("rows", ui.Box { h: .Fixed(high) }, at) { mut v => for i in first..end {
+            let item = s.items[i]
+            let top = s.tops[i] - s.scroll
+            // A very long answer is drawn a screen at a time.
+            let (from, to) = if item.laid.h > 3000.0 {
+                let step = ((if top < 0.0 { 0.0 - top } else { 0.0 }) / 600.0).to_u64().to_f32() * 600.0
+                (step - 30.0, step + high + 660.0)
+            } else { (0.0f32 - 1.0, item.laid.h + TAIL) }
+            let rev = item.rev ^ std.hash.fnv1a("${item.id}${from}${s.chat_w}${to}${item.last}${s.find.in_entry == item.id}${s.busy()}${item.expanded}${item.loading_output}")
+            let marked = false
+            for m in s.marks { if m.item == i { marked = true; break } }
+            let copied: Option<u64> = if s.copied is .Some(c) && c.0 == i { .Some(c.1) } else { .None }
+            if copied is .Some(c) { rev = rev ^ (c + 77) * 1_000_003 }
+            let high = (if i + 1 < n { s.tops[i + 1] } else { s.tall }) - s.tops[i]
+            v.col_ix(i, ui.Box { h: .Fixed(high), pad: ui.Insets { left: side } }) { mut v =>
+                if marked || item.attachments.len() > 0 {
+                    v.stack("item", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(tall_of(item)) }) { mut v =>
+                        paint(s, i, from, to, copied, mut v)
+                        draw_item_attachments(s, i, looks(mut v), mut v)
+                    }
+                } else {
+                    v.col_rev("item", rev, ui.Box { w: .Fixed(s.chat_w), h: .Fixed(tall_of(item)) }) { mut v => paint(s, i, from, to, copied, mut v) }
+                }
+            }
+        } }
+        if s.tall > high + 1.0 {
+            let long = std.num.max(high * high / s.tall, 30.0)
+            let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.18)), radius: 3.0 })
+            v.col("bar", ui.Box { pad: ui.Insets { left: s.main_w() - 9.0, top: s.scroll / (s.tall - high) * (high - long) } }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(long), style: thumb })
+            }
+        }
+        v.rect("floor", ui.Box { h: .Fixed(0.0) })
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { clicks, .. } => .Send(.Press { x: e.x, y: e.y, clicks })
+            .Move => if s.picking { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass }
+            .Up | .Cancel => .Send(.Drop)
+            .Wheel { dy, .. } => .Send(.Roll(dy))
+            .Key { key, .. } => .Send(.Key { key, mods: e.mods, chat: true })
+            .Text { text } => .Send(.Typed(text.clone()))
+            _ => .Pass
+        }
+    }
+}
+
+/// Paints one item: its shapes, then the selection, then its words.
+priv fn paint(s: State, i: u64, from: f32, to: f32, copied: Option<u64>, mut v: ui.View<Msg>) {
+    let item = s.items[i]
+    if !s.find.in_entry.is_empty() && item.id == s.find.in_entry {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-8.0, 0.0, s.chat_w + 16.0, item.laid.h), fill: ui.Color.from_rgb(0xfbbf24, 0.035), radius: 8.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-8.0, 0.0, 3.0, item.laid.h), fill: rgb(0xfbbf24), radius: 1.5 })
+    }
+    for p in item.laid.plates {
+        if p.y + p.h < from || p.y > to { continue }
+        let at = ui.Rect.new(p.x, p.y, p.w, p.h)
+        let _ = v.paint_rect(match p.kind {
+            .Code => ui.PaintRect { at, fill: rgb(0x16161b), radius: 10.0, border_w: 1.0, border_color: rgb(EDGE) }
+            .Bubble => ui.PaintRect { at, fill: rgb(0x26262d), radius: 16.0 }
+            .Chip => ui.PaintRect { at, fill: rgb(0x26262d), radius: 5.0 }
+            .Bar => ui.PaintRect { at, fill: rgb(0x3a3a43), radius: 1.5 }
+            .Row => ui.PaintRect { at, fill: rgb(0x52525b) }
+            .Rule => ui.PaintRect { at, fill: rgb(EDGE) }
+        })
+    }
+    for m in s.marks {
+        if m.item == i { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(m.x, m.y, m.w, m.h), fill: ui.Color.from_rgb(0x3b6fd4, 0.45) }) }
+    }
+    for line in item.laid.lines {
+        if line.y + line.h < from || line.y > to { continue }
+        for run in line.runs {
+            let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(run.x, line.y, run.w + 12.0, line.h), color: ink_color(run.ink), font: font_of(run.ink) })
+        }
+    }
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    for k in 0..item.laid.plates.len() {
+        let p = item.laid.plates[k]
+        if p.kind != .Code || p.y + 30.0 < from || p.y > to { continue }
+        let _ = v.paint_text(if copied == .Some(k) { "Copied" } else { "Copy" }, ui.PaintText { at: ui.Rect.new(p.x + p.w - 52.0, p.y + 6.0, 50.0, 20.0), color: ink_color(.Note), font: small })
+    }
+    if item.last {
+        let _ = v.paint_text(if copied == .Some(item.laid.plates.len()) { "Copied" } else { "Copy" }, ui.PaintText { at: ui.Rect.new(0.0, item.laid.h + 5.0, 50.0, 20.0), color: rgb(0x5f5f69), font: small })
+        if s.can_fork_item(i) {
+            let _ = v.paint_text("Fork", ui.PaintText { at: ui.Rect.new(54.0, item.laid.h + 5.0, 40.0, 20.0), color: rgb(0x5f5f69), font: small })
+            let _ = v.paint_text("Side chat", ui.PaintText { at: ui.Rect.new(96.0, item.laid.h + 5.0, 68.0, 20.0), color: rgb(0x5f5f69), font: small })
+        }
+        if s.can_rewind_item(i) {
+            let _ = v.paint_text("Rewind", ui.PaintText { at: ui.Rect.new(170.0, item.laid.h + 5.0, 56.0, 20.0), color: rgb(0x5f5f69), font: small })
+        }
+    }
+}
+
+fn draw_note(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(rgb(0x3a1d1f)), radius: 10.0, pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
+    v.col("note", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(40.0) }) { mut v =>
+        v.row("in", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: look }) { mut v =>
+            v.text_box("t", s.trouble(), .Fill, .Fixed(18.0), l.body)
+            if s.can_retry() { v.button_styled("retry", "Retry", l.chip, .TurnAct(.Retry)) }
+            if !s.note.is_empty() && !s.lost { v.button_styled("ok", "Close", l.chip, .DropNote) }
+        }
+    }
+}
+
+priv fn draw_ask(s: State, i: u64, l: Looks, mut v: ui.View<Msg>) {
+    let .Some(ask) = s.items[i].ask else { return }
+    let high = s.ask_h()
+    v.col("ask", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(high) }) { mut v =>
+        v.col("card", ui.Box { h: .Fixed(high - 8.0), style: l.card, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+            if ask.questions.len() == 0 {
+                let what = match ask.kind { "command" => "Allow this command?", "file-change" => "Allow this change?", "file-read" => "Allow reading this?", _ => "Allow this?" }
+                v.text("t", what, l.title)
+                let box = v.style(ui.Style { bg: .Some(rgb(0x121216)), radius: 8.0, clip_children: true })
+                v.stack("what", ui.Box { h: .Fixed(std.num.min(s.ask.h, 120.0) + 12.0), style: box }) { mut v =>
+                    for line in s.ask.lines { for run in line.runs {
+                        let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(run.x + 12.0, line.y + 6.0, run.w + 12.0, line.h), color: ink_color(.Code), font: font_of(.Code) })
+                    } }
+                }
+                v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("yes", "Allow", l.main_button, .Allow("accept"))
+                    v.button_styled("all", "Allow for this chat", l.button, .Allow("acceptForSession"))
+                    v.button_styled("no", "Don't allow", l.button, .Allow("decline"))
+                }
+            } else {
+                v.scroll("qs", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                    for q in 0..ask.questions.len() {
+                        v.col_ix(q, ui.Box { gap: 4.0 }) { mut v =>
+                            v.text("q", ask.questions[q].text, l.title)
+                            for o in 0..ask.questions[q].options.len() {
+                                let on = q < s.chosen.len() && o < s.chosen[q].len() && s.chosen[q][o]
+                                v.row_ix(o, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if on { l.row_on } else { l.row } }) { mut v =>
+                                    v.on_click(.Pick { q, o })
+                                    let dot = v.style(ui.Style { bg: .Some(if on { rgb(BLUE) } else { ui.Color.clear() }), border_w: 1.5, border: .Some(rgb(if on { BLUE } else { 0x6b6b75 })), radius: 6.0 })
+                                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot })
+                                    v.text("l", ask.questions[q].options[o].label, l.body)
+                                    if ask.questions[q].options[o].about != ask.questions[q].options[o].label { v.text("a", ask.questions[q].options[o].about, l.small) }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("do", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.button_styled("go", "Answer", if s.answered() { l.main_button } else { l.button }, .Reply)
+                    v.text("or", "or type your own answer below", l.small)
+                }
+            }
+        }
+    }
+}
+
+/// The messages that wait for the agent to be free.
+priv fn draw_waits(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 10.0, pad: ui.Insets { left: 12.0, right: 4.0 }, clip_children: true })
+    let edit_look = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0xfafafa)), bg: .Some(rgb(0x121216)), radius: 6.0, border_w: 1.0, border: .Some(rgb(BLUE)), pad: ui.Insets.xy(8.0, 3.0) })
+    let shown = std.num.min(s.waits.len(), 4)
+    v.col("waits", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(s.wait_h()) }) { mut v =>
+        for i in 0..shown {
+            let run = s.waits[i].run.clone()
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 4.0, style: look }) { mut v =>
+                if s.turns.editing_run == run {
+                    v.field("edit_wait", "Message", s.turns.editing_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: edit_look }, { move t => Msg.TurnAct(.EditWaitText(move t)) })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .TurnAct(.CommitEditWait))
+                    v.on_key(.Escape, ui.Mods {}, .TurnAct(.CancelEditWait))
+                    v.button_styled("save", "Save", l.chip, .TurnAct(.CommitEditWait))
+                    v.button_styled("cancel", "Cancel", l.chip, .TurnAct(.CancelEditWait))
+                } else {
+                    v.text("w", "Waiting", l.small)
+                    v.text_box("t", s.waits[i].text, .Fill, .Fixed(18.0), l.body)
+                    if i > 0 { v.button_styled("up", "^", l.chip, .TurnAct(.MoveWait { idx: i, delta: -1 })) }
+                    if i + 1 < s.waits.len() { v.button_styled("dn", "v", l.chip, .TurnAct(.MoveWait { idx: i, delta: 1 })) }
+                    v.button_styled("edit", "Edit", l.chip, .TurnAct(.StartEditWait(run.clone())))
+                    v.button_styled("go", "Send now", l.chip, .SendNow(run.clone()))
+                    v.button_styled("no", "Remove", l.chip, .Unsend(run))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_foot(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let high = s.draft_h()
+    v.col("foot", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(s.foot_h()) }) { mut v =>
+        draw_comp_popup(s, l, mut v)
+        draw_pending_attachments(s, l, mut v)
+        v.col("box", ui.Box { h: .Fixed(high + 70.0), style: l.card }) { mut v =>
+            let clip = v.style(ui.Style { clip_children: true })
+            v.stack("type", ui.Box { h: .Fixed(high + 24.0), style: clip }) { mut v =>
+                let d = s.draft
+                let from = d.from()
+                let to = d.to()
+                let body = font_of(.Body)
+                for k in 0..d.rows.len() {
+                    let y = k.to_f32() * LINE - d.top + 12.0
+                    if y < 12.0 - LINE || y > high + 12.0 { continue }
+                    if k < s.draft_marks.len() && s.draft_marks[k].1 > 0.0 {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(16.0 + s.draft_marks[k].0, y, s.draft_marks[k].1, LINE), fill: ui.Color.from_rgb(0x3b6fd4, 0.45) })
+                    }
+                    let _ = v.paint_text(d.text[d.rows[k].from..d.rows[k].to], ui.PaintText { at: ui.Rect.new(16.0, y, s.chat_w - 16.0, LINE), color: ink_color(.Body), font: body })
+                }
+                if d.text.is_empty() {
+                    let hint = if s.fresh.is_empty() && s.open.is_empty() { "Add a folder to start" } else if s.open.is_empty() { "What should we work on?" } else { "Ask for a follow-up" }
+                    let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect.new(16.0, 12.0, s.chat_w - 32.0, LINE), color: ink_color(.Note), font: body })
+                }
+                let caret = v.style(ui.Style { bg: .Some(rgb(if from == to { 0xfafafa } else { 0x3b6fd4 })) })
+                v.col("caret", ui.Box { h: .Fixed(0.0), pad: ui.Insets { left: 15.5 + s.caret_x, top: d.row().to_f32() * LINE - d.top + 15.0 } }) { mut v =>
+                    v.rect("c", ui.Box { w: .Fixed(1.5), h: .Fixed(18.0), style: caret })
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { clicks, .. } => .Send(.Point { x: e.x - 16.0, y: e.y - 12.0, clicks, extend: e.mods.shift })
+                    .Move => if s.pulling { .Send(.Pull { x: e.x - 16.0, y: e.y - 12.0 }) } else { .Pass }
+                    .Up | .Cancel => .Send(.Drop)
+                    .Wheel { dy, .. } => .Send(.RollDraft(dy))
+                    .Key { key, .. } => if key is .Tab && s.comp_rows().len() == 0 { .Pass } else { .Send(.Key { key, mods: e.mods, chat: false }) }
+                    .Text { text } => .Send(.Typed(text.clone()))
+                    _ => .Pass
+                }
+            }
+            v.row("bar", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 4.0 }, gap: 2.0 }) { mut v =>
+                v.button_styled("model", if s.model() is .Some(m) { s.models[m].name } else if s.choice.model.is_empty() { "Model" } else { s.choice.model }, l.chip, .Menu(.Model))
+                let level = s.level()
+                if !level.is_empty() { v.button_styled("level", level, l.chip, .Menu(.Level)) }
+                v.button_styled("access", access_name(s.mode), l.chip, .Menu(.Access))
+                v.button_styled("attach", "Attach", l.chip, .MediaAct(.OpenPicker))
+                v.space()
+                if s.busy() { v.button_styled("stop", "Stop", l.button, .Stop) }
+                if !s.busy() || !s.draft.text.is_empty() { v.button_styled("send", "Send", if s.draft.text.trim().is_empty() { l.button } else { l.main_button }, .Send) }
+            }
+        }
+    }
+}
+
+fn access_name(mode: str) -> str {
+    for a in ACCESS { if a.0 == mode { return a.1.clone() } }
+    mode.clone()
+}
+
+/// The open menu, over everything else. A click beside it closes it.
+priv fn draw_menu(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.stack("over", ui.Box { h: .Fill, style: l.over }) { mut v =>
+        v.on_click(.Menu(.None))
+        let left = SIDE + 1.0 + (s.main_w() - s.chat_w) / 2.0
+        let bottom = s.h - s.foot_h() - 8.0
+        match s.menu {
+            .Model => {
+                let high = std.num.min(s.models.len().to_f32() * 32.0 + 70.0, bottom - 20.0)
+                v.col("at", ui.Box { pad: ui.Insets { left, top: bottom - high } }) { mut v =>
+                    v.scroll("menu", ui.Box { w: .Fixed(300.0), h: .Fixed(high), style: l.panel }) { mut v =>
+                        for i in 0..s.models.len() {
+                            if i == 0 || s.models[i - 1].driver != s.models[i].driver {
+                                v.row_at("head", i, ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", agent_name(s.models[i].driver), l.small) }
+                            }
+                            if model_hidden(s, s.models[i].driver, s.models[i].slug) { continue }
+                            let on = s.models[i].slug == s.choice.model && s.models[i].driver == s.choice.driver
+                            choice_row(i, s.models[i].name, "", on, .Model(i), l, mut v)
+                        }
+                    }
+                }
+            }
+            .Level => if s.model() is .Some(m) {
+                let n = s.models[m].levels.len()
+                let now = s.level()
+                let high = n.to_f32() * 32.0 + 14.0
+                v.col("at", ui.Box { pad: ui.Insets { left: left + 130.0, top: bottom - high } }) { mut v =>
+                    v.col("menu", ui.Box { w: .Fixed(200.0), h: .Fixed(high), style: l.panel }) { mut v =>
+                        for i in 0..n { choice_row(i, s.models[m].levels[i].name, "", s.models[m].levels[i].name == now, .Level(i), l, mut v) }
+                    }
+                }
+            }
+            .Access => {
+                let high: f32 = 3.0 * 32.0 + 14.0
+                v.col("at", ui.Box { pad: ui.Insets { left: left + 130.0, top: bottom - high } }) { mut v =>
+                    v.col("menu", ui.Box { w: .Fixed(430.0), h: .Fixed(high), style: l.panel }) { mut v =>
+                        for i in 0..ACCESS.len { choice_row(i, ACCESS[i].1, ACCESS[i].2, ACCESS[i].0 == s.mode, .Access(i), l, mut v) }
+                    }
+                }
+            }
+            .Folder => v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 560.0) / 2.0, 10.0), top: 90.0 } }) { mut v =>
+                v.col("menu", ui.Box { w: .Fixed(560.0), h: .Fixed(430.0), style: l.panel, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.on_click(.Path(s.path.clone()))
+                    v.text("t", "Add a folder to work in", l.title)
+                    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(0xfafafa)), bg: .Some(rgb(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(rgb(0x3a3a43)), pad: ui.Insets.xy(12.0, 7.0) })
+                    v.field("path", "Folder", s.path, ui.FieldSpec { h: .Fixed(36.0), style: field }, { move t => Msg.Path(move t) })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AddFolder)
+                    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                        for i in 0..s.entries.len() { choice_row(i, s.entries[i].name, "", false, .Folder(s.entries[i].path.clone()), l, mut v) }
+                    }
+                    v.row("do", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        v.button_styled("no", "Cancel", l.button, .Menu(.None))
+                        v.button_styled("yes", "Use this folder", l.main_button, .AddFolder)
+                    }
+                }
+            }
+            .Files => draw_file_picker(s, l, mut v)
+            .None => {}
+            _ => draw_changes_menu(s, l, mut v)
+        }
+    }
+}
+
+fn agent_name(driver: str) -> str {
+    match driver { "claudeAgent" => "Claude", "codex" => "Codex", "antigravity" => "Antigravity", _ => driver.clone() }
+}
+
+priv fn choice_row(i: u64, name: str, about: str, on: bool, move msg: Msg, l: Looks, mut v: ui.View<Msg>) {
+    let g = v.open_row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if on { l.row_on } else { l.row } })
+    v.on_click(move msg)
+    v.text("n", name, l.body)
+    if !about.is_empty() { v.text("a", about, l.small) }
+    v.end(move g)
+}

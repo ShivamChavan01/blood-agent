@@ -1,0 +1,247 @@
+/// Scheduled tasks: list, add, edit, turn on or off, run now, delete.
+namespace window
+
+enum TasksMsg {
+    Again,
+    Add,
+    Edit(str),
+    Cancel,
+    Save,
+    Text { key: str, value: str },
+    Kind(str),
+    Project(str),
+    Enable { id: str, on: bool },
+    Run(str),
+    Drop(str),
+    Open(str),
+}
+
+struct TaskRow {
+    id: str,
+    title: str,
+    prompt: str,
+    enabled: bool,
+    kind: str,
+    when: str,
+    project: str,
+    status: str,
+    error: str,
+    thread: str,
+    next: str,
+    runs: u64,
+}
+
+struct TasksPage {
+    waiting: bool = false,
+    why: str = "",
+    follow: u64 = 0,
+    rows: Vec<TaskRow> = [],
+    adding: bool = false,
+    edit: str = "",
+    title: str = "",
+    prompt: str = "",
+    kind: str = "once",
+    when: str = "",
+    project: str = "",
+}
+
+fn State.open_tasks(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    s.pages.tasks.waiting = true
+    s.pages.tasks.why = ""
+    s.pages.tasks.follow = s.page_ask(.Tasks, "scheduledTasks.subscribe", "{}")
+}
+
+fn State.take_tasks(mut s: State, of: u64, came: Came, value: str) needs { ui.WindowHost, std.sys.Fs } {
+    if came == .Refused {
+        s.pages.tasks.why = plain_refusal(value)
+        s.pages.tasks.waiting = false
+        return
+    }
+    if of == s.pages.tasks.follow || came == .Part {
+        s.read_tasks(value)
+        s.pages.tasks.waiting = false
+    }
+}
+
+fn State.on_tasks(mut s: State, move msg: TasksMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    match move msg {
+        .Again => s.open_tasks(),
+        .Add => {
+            s.pages.tasks.adding = true
+            s.pages.tasks.edit = ""
+            s.pages.tasks.title = ""
+            s.pages.tasks.prompt = ""
+            s.pages.tasks.kind = "soon"
+            s.pages.tasks.when = ""
+            s.pages.tasks.project = if s.projects.len() > 0 { s.projects[0].id.clone() } else { "" }
+            cmds.focus(ui.key("root").child("main").child("page").child("form").child("title"))
+        }
+        .Edit(id) => {
+            for t in s.pages.tasks.rows {
+                if t.id == id {
+                    s.pages.tasks.adding = true
+                    s.pages.tasks.edit = id.clone()
+                    s.pages.tasks.title = t.title.clone()
+                    s.pages.tasks.prompt = t.prompt.clone()
+                    s.pages.tasks.kind = t.kind.clone()
+                    s.pages.tasks.when = t.when.clone()
+                    s.pages.tasks.project = t.project.clone()
+                }
+            }
+            cmds.focus(ui.key("root").child("main").child("page").child("form").child("title"))
+        }
+        .Cancel => { s.pages.tasks.adding = false }
+        .Save => s.save_task(),
+        .Text { key, value } => {
+            if key == "title" { s.pages.tasks.title = value }
+            else if key == "prompt" { s.pages.tasks.prompt = value }
+            else { s.pages.tasks.when = value }
+        }
+        .Kind(kind) => { s.pages.tasks.kind = kind }
+        .Project(id) => { s.pages.tasks.project = id }
+        .Enable { id, on } => {
+            let _ = s.page_ask(.Tasks, "scheduledTasks.setEnabled", "{\"id\":${std.json.encode(id)},\"enabled\":${if on { "true" } else { "false" }}}")
+        }
+        .Run(id) => { let _ = s.page_ask(.Tasks, "scheduledTasks.runNow", "{\"id\":${std.json.encode(id)}}") }
+        .Drop(id) => { let _ = s.page_ask(.Tasks, "scheduledTasks.delete", "{\"id\":${std.json.encode(id)}}") }
+        .Open(id) => { s.follow(id) }
+    }
+}
+
+fn State.save_task(mut s: State) {
+    let title = s.pages.tasks.title.trim()
+    let prompt = s.pages.tasks.prompt.trim()
+    if title.is_empty() || prompt.is_empty() || s.pages.tasks.project.is_empty() {
+        s.pages.tasks.why = "A task needs a title, a prompt and a project."
+        return
+    }
+    let schedule = task_schedule(s.pages.tasks.kind, s.pages.tasks.when, s.wall)
+    if schedule.is_empty() {
+        s.pages.tasks.why = "The time is not one this can use."
+        return
+    }
+    let head = if s.pages.tasks.edit.is_empty() { "{" } else { "{\"id\":${std.json.encode(s.pages.tasks.edit)}," }
+    let model = if s.choice.model.is_empty() { "{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}" } else { s.selection() }
+    let payload = "$head\"title\":${std.json.encode(title)},\"prompt\":${std.json.encode(prompt)},\"enabled\":true,\"schedule\":$schedule,\"projectId\":${std.json.encode(s.pages.tasks.project)},\"workspaceStrategy\":{\"type\":\"root\"},\"modelSelection\":$model,\"runtimeMode\":${std.json.encode(s.mode)},\"interactionMode\":\"default\"}"
+    let _ = s.page_ask(.Tasks, "scheduledTasks.upsert", payload)
+    s.pages.tasks.adding = false
+    s.pages.tasks.why = ""
+}
+
+fn task_schedule(kind: str, when: str, wall: i64) -> str {
+    if kind == "soon" { return "{\"type\":\"once\",\"runAt\":${std.json.encode(iso_ahead(wall, 2_000))}}" }
+    if kind == "once" {
+        let at = when.trim()
+        if at.is_empty() { return "" }
+        return "{\"type\":\"once\",\"runAt\":${std.json.encode(at)}}"
+    }
+    if kind == "interval" {
+        let n = (try std.num.parse_u64(when.trim())).ok() ?? 0
+        if n < 1 { return "" }
+        return "{\"type\":\"interval\",\"everyMs\":${n * 60_000}}"
+    }
+    let tod = when.trim()
+    if tod.len() < 4 { return "" }
+    "{\"type\":\"fixed_time\",\"timeOfDay\":${std.json.encode(tod)}}"
+}
+
+fn State.read_tasks(mut s: State, value: str) {
+    let list_json = if jhas(value.clone(), "tasks") { jraw(value, "tasks") } else { value }
+    let bytes = std.bytes.of_str(list_json)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let rows: Vec<TaskRow> = []
+    try {
+        while list.next_elem()? is .Some(t) {
+            let sch = json_raw(t, "schedule")
+            let kind = jtext(sch.clone(), "type")
+            let when = if kind == "once" { jtext(sch.clone(), "runAt") }
+                else if kind == "interval" { "${ju64(sch.clone(), "everyMs", 0) / 60_000}" }
+                else { jtext(sch, "timeOfDay") }
+            rows.push(TaskRow {
+                id: json_text(t, "id"), title: json_text(t, "title"), prompt: json_text(t, "prompt"),
+                enabled: json_flag(t, "enabled", true), kind, when, project: json_text(t, "projectId"),
+                status: json_text(t, "lastRunStatus"), error: json_text(t, "lastRunError"),
+                thread: json_text(t, "threadId"), next: json_text(t, "nextRunAt"),
+                runs: json_u64(t, "runCount", 0),
+            })
+        }
+    } catch { _ => {} }
+    s.pages.tasks.rows = rows
+}
+
+fn draw_tasks(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(20.0), gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button_styled("add", "Add a task", l.main_button, .TasksAct(.Add))
+            v.space()
+            if s.pages.tasks.waiting { v.text("w", "Loading.", l.small) }
+        }
+        part_why(s.pages.tasks.why, mut v)
+        if s.pages.tasks.adding { draw_task_form(s, l, mut v) }
+        v.scroll("list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if s.pages.tasks.rows.len() == 0 && !s.pages.tasks.waiting { v.text("none", "No scheduled tasks.", l.small) }
+            let first: u64 = 0
+            let end = s.pages.tasks.rows.len()
+            for i in first..end {
+                let t = s.pages.tasks.rows[i]
+                v.col_ix(i, ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0, 8.0), style: l.card }) { mut v =>
+                    v.row("h", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("n", t.title, l.title)
+                        v.space()
+                        v.button_styled("on", if t.enabled { "On" } else { "Off" }, l.chip, .TasksAct(.Enable { id: t.id.clone(), on: !t.enabled }))
+                        v.button_styled("ed", "Edit", l.chip, .TasksAct(.Edit(t.id.clone())))
+                        v.button_styled("run", "Run now", l.chip, .TasksAct(.Run(t.id.clone())))
+                        v.button_styled("rm", "Delete", l.chip, .TasksAct(.Drop(t.id.clone())))
+                    }
+                    v.text("p", t.prompt, l.small)
+                    v.text("w", task_when(t.kind, t.when, t.next), l.small)
+                    let last = if t.status.is_empty() || t.status == "never" { "Has not run yet." } else { "Last run: ${t.status}${if t.error.is_empty() { "" } else { ". ${t.error}" }}" }
+                    v.text("ls", last, l.body)
+                    if !t.thread.is_empty() {
+                        v.button_styled("chat", "Open the chat", l.chip, .TasksAct(.Open(t.thread.clone())))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_task_form(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(10.0), style: l.card }) { mut v =>
+        let title_look = part_field_look(s.pages.tasks.title, mut v)
+        v.field("title", "Title", s.pages.tasks.title, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: title_look }, { move t => Msg.TasksAct(.Text { key: "title", value: move t }) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .TasksAct(.Save))
+        let prompt_look = part_field_look(s.pages.tasks.prompt, mut v)
+        v.field("prompt", "What to ask", s.pages.tasks.prompt, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: prompt_look }, { move t => Msg.TasksAct(.Text { key: "prompt", value: move t }) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .TasksAct(.Save))
+        v.row("kind", ui.Box { gap: 8.0 }) { mut v =>
+            part_choice("soon", "In two seconds", s.pages.tasks.kind == "soon", .TasksAct(.Kind("soon")), l, mut v)
+            part_choice("once", "Once, at a time", s.pages.tasks.kind == "once", .TasksAct(.Kind("once")), l, mut v)
+            part_choice("int", "Every few minutes", s.pages.tasks.kind == "interval", .TasksAct(.Kind("interval")), l, mut v)
+            part_choice("day", "Each day at", s.pages.tasks.kind == "fixed_time", .TasksAct(.Kind("fixed_time")), l, mut v)
+        }
+        if s.pages.tasks.kind != "soon" {
+            let hint = if s.pages.tasks.kind == "interval" { "Minutes" } else if s.pages.tasks.kind == "fixed_time" { "HH:MM" } else { "2026-01-01T12:00:00Z" }
+            let when_look = part_field_look(s.pages.tasks.when, mut v)
+            v.field("when", hint, s.pages.tasks.when, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: when_look }, { move t => Msg.TasksAct(.Text { key: "when", value: move t }) })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .TasksAct(.Save))
+        }
+        v.row("proj", ui.Box { gap: 6.0 }) { mut v =>
+            for p in s.projects {
+                part_choice(p.id, p.title, s.pages.tasks.project == p.id, .TasksAct(.Project(p.id.clone())), l, mut v)
+            }
+        }
+        v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("ok", "Save", l.main_button, .TasksAct(.Save))
+            v.button_styled("no", "Cancel", l.chip, .TasksAct(.Cancel))
+        }
+    }
+}
+
+fn task_when(kind: str, when: str, next: str) -> str {
+    if kind == "once" { "Once at $when" }
+    else if kind == "interval" { "Every $when minutes" }
+    else if kind == "fixed_time" { "Each day at $when" }
+    else if !next.is_empty() { "Next at $next" }
+    else { kind.clone() }
+}

@@ -1,0 +1,259 @@
+/// GitHub JSON mapped onto the screen's pull request and issue shapes.
+namespace hosts
+
+pub struct Bound {
+    pub project: Project,
+    pub repo: RepoId,
+}
+
+pub fn find_project(h: Hosts, project_id: str) -> Option<Project> {
+    for i in 0u64..h.projects.len() {
+        if h.projects[i].id == project_id {
+            return .Some(Project {
+                id: h.projects[i].id.clone(),
+                title: h.projects[i].title.clone(),
+                cwd: h.projects[i].cwd.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn bind_project(h: Hosts, project_id: str) -> Bound needs { std.sys.Fs } fails { HostsError } {
+    let project: Project = match find_project(h, project_id) {
+        .Some(p) => p,
+        .None => {
+            let e: HostsError = unavailable("repository-without-project", "This project is not in the workspace.")
+            fail e
+        },
+    }
+    let repo: RepoId = match repo_of_cwd(project.cwd.clone()) {
+        .Some(r) => r,
+        .None => {
+            let e: HostsError = unavailable("repository-without-project", "This project has no GitHub remote.")
+            e.repository = project.cwd.clone()
+            fail e
+        },
+    }
+    Bound { project, repo }
+}
+
+pub fn require_github_host(host: Option<str>) -> str fails { HostsError } {
+    match host {
+        .Some(h) => {
+            let low: str = ascii_lower(h.trim())
+            if low.is_empty() || low == "github.com" { "github.com" } else {
+                fail unavailable("provider-unsupported", "Only GitHub is offered here.")
+            }
+        },
+        .None => "github.com",
+    }
+}
+
+pub fn observed_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn map_pr_state(raw: str) -> str {
+    let low: str = ascii_lower(raw)
+    if low == "merged" { "merged" } else if low == "closed" { "closed" } else { "open" }
+}
+
+pub fn map_mergeable(raw: str) -> str {
+    let up: str = raw.trim()
+    if up == "MERGEABLE" || ascii_lower(up) == "mergeable" { "mergeable" } else if up == "CONFLICTING" || ascii_lower(up) == "conflicting" { "conflicting" } else { "unknown" }
+}
+
+pub fn map_review(raw: str) -> Option<str> {
+    let up: str = raw.trim()
+    if up.is_empty() || up == "null" { return .None }
+    if up == "APPROVED" || ascii_lower(up) == "approved" { return .Some("approved") }
+    if up == "CHANGES_REQUESTED" || ascii_lower(up) == "changes-requested" { return .Some("changes-requested") }
+    if up == "REVIEW_REQUIRED" || ascii_lower(up) == "review-required" { return .Some("review-required") }
+    .None
+}
+
+pub fn write_actor(mut j: JsonBuf, c: std.json.Cursor) {
+    if is_null_cursor(c) {
+        j.null_val()
+        return
+    }
+    let login: str = nonempty(cursor_str(c, "login", ""), "ghost")
+    let name: Option<str> = cursor_opt_str(c, "name")
+    let avatar: Option<str> = match cursor_opt_str(c, "avatarUrl") {
+        .Some(s) => .Some(s),
+        .None => cursor_opt_str(c, "avatar_url"),
+    }
+    j.raw("{\"login\":")
+    j.str_val(login)
+    j.raw(",\"name\":")
+    j.opt_str(name)
+    j.raw(",\"avatarUrl\":")
+    j.opt_str(avatar)
+    if cursor_bool(c, "is_bot", false) || cursor_bool(c, "isBot", false) {
+        j.raw(",\"isBot\":true")
+    }
+    j.byte('}')
+}
+
+pub fn write_actor_login(mut j: JsonBuf, login: str) {
+    j.raw("{\"login\":")
+    j.str_val(nonempty(login, "ghost"))
+    j.raw(",\"name\":null,\"avatarUrl\":null}")
+}
+
+pub fn write_label(mut j: JsonBuf, c: std.json.Cursor) {
+    let name: str = nonempty(cursor_str(c, "name", ""), "label")
+    let color: Option<str> = cursor_opt_str(c, "color")
+    j.raw("{\"name\":")
+    j.str_val(name)
+    j.raw(",\"color\":")
+    j.opt_str(color)
+    match cursor_opt_str(c, "description") {
+        .Some(d) => {
+            j.raw(",\"description\":")
+            j.str_val(d)
+        },
+        .None => (),
+    }
+    j.byte('}')
+}
+
+pub fn write_labels_array(mut j: JsonBuf, c: std.json.Cursor) {
+    j.byte('[')
+    let first: bool = true
+    match field_cursor(c, "labels") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        if !first { j.byte(',') }
+                        first = false
+                        write_label(mut j, item)
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.byte(']')
+}
+
+pub fn write_author_field(mut j: JsonBuf, c: std.json.Cursor) {
+    match field_cursor(c, "author") {
+        .Some(a) => write_actor(mut j, a),
+        .None => j.null_val(),
+    }
+}
+
+pub fn checks_from_rollup(c: std.json.Cursor) -> (str, str) {
+    // returns (checks JSON array, checksState or "")
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.byte('[')
+    let first: bool = true
+    let any: bool = false
+    let failing: bool = false
+    let pending: bool = false
+    match field_cursor(c, "statusCheckRollup") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        any = true
+                        let name: str = nonempty(cursor_str(item, "name", cursor_str(item, "context", "check")), "check")
+                        let status_raw: str = ascii_lower(cursor_str(item, "conclusion", cursor_str(item, "state", cursor_str(item, "status", ""))))
+                        let status: str = map_check_status(status_raw)
+                        if status == "failure" || status == "cancelled" || status == "action-required" { failing = true }
+                        if status == "pending" { pending = true }
+                        if !first { j.byte(',') }
+                        first = false
+                        j.raw("{\"name\":")
+                        j.str_val(name)
+                        j.raw(",\"status\":\"$status\",\"description\":")
+                        j.opt_str(cursor_opt_str(item, "description"))
+                        j.raw(",\"url\":")
+                        match cursor_opt_str(item, "detailsUrl") {
+                            .Some(u) => j.str_val(u),
+                            .None => j.opt_str(cursor_opt_str(item, "targetUrl")),
+                        }
+                        j.byte('}')
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.byte(']')
+    let state: str = if !any { "" } else if failing { "failing" } else if pending { "pending" } else { "passing" }
+    (j.into_str(), state)
+}
+
+priv fn map_check_status(raw: str) -> str {
+    if raw == "success" || raw == "pass" { "success" }
+    else if raw == "failure" || raw == "fail" || raw == "error" || raw == "timed_out" { "failure" }
+    else if raw == "skipped" { "skipped" }
+    else if raw == "neutral" { "neutral" }
+    else if raw == "cancelled" || raw == "canceled" { "cancelled" }
+    else if raw == "action_required" || raw == "action-required" { "action-required" }
+    else { "pending" }
+}
+
+pub fn cache_key(tag: str, payload: str) -> str {
+    "$tag $payload"
+}
+
+pub fn cached_or(mut h: Hosts, tag: str, payload: str, allow_stale: bool) -> Option<str> needs { std.sys.Clock } {
+    if !allow_stale { return .None }
+    h.cache.get(cache_key(tag, payload), std.sys.Clock.now())
+}
+
+pub fn remember(mut h: Hosts, tag: str, payload: str, value: str) needs { std.sys.Clock } {
+    h.cache.put(cache_key(tag, payload), value, std.sys.Clock.now())
+}
+
+pub fn bump(mut h: Hosts) {
+    h.revision += 1u64
+    h.cache.clear()
+}
+
+pub fn split_owner_name(repository: str) -> (str, str) fails { HostsError } {
+    let slash: u64 = try { repository.find("/")? } catch { _ => fail bad_input("repository must be owner/name") }
+    if slash == 0u64 || slash + 1u64 >= repository.len() {
+        fail bad_input("repository must be owner/name")
+    }
+    (repository[0u64..slash].clone(), repository[(slash + 1u64)..repository.len()].clone())
+}
+
+pub fn reaction_content_to_gh(content: str) -> str fails { HostsError } {
+    match content {
+        "thumbs-up" => "THUMBS_UP",
+        "thumbs-down" => "THUMBS_DOWN",
+        "laugh" => "LAUGH",
+        "hooray" => "HOORAY",
+        "confused" => "CONFUSED",
+        "heart" => "HEART",
+        "rocket" => "ROCKET",
+        "eyes" => "EYES",
+        _ => fail bad_input("unknown reaction"),
+    }
+}
+
+pub fn gh_reaction_to_content(raw: str) -> Option<str> {
+    match raw {
+        "THUMBS_UP" | "+1" => .Some("thumbs-up"),
+        "THUMBS_DOWN" | "-1" => .Some("thumbs-down"),
+        "LAUGH" => .Some("laugh"),
+        "HOORAY" => .Some("hooray"),
+        "CONFUSED" => .Some("confused"),
+        "HEART" => .Some("heart"),
+        "ROCKET" => .Some("rocket"),
+        "EYES" => .Some("eyes"),
+        _ => .None,
+    }
+}

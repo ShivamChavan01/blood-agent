@@ -1,0 +1,398 @@
+/// Tests of everything that needs no screen: reading, placing, typing, selecting. Letters are 8 wide.
+namespace window
+
+priv fn even() -> Ruler needs { ui.WindowHost } {
+    let r = Ruler {}
+    r.aim(EVEN)
+    r
+}
+
+priv fn rows(text: str, width: f32) -> str needs { ui.WindowHost } {
+    let r = even()
+    let out: Vec<str> = []
+    for row in rows_of(text, width, mut r) { out.push("${text[row.from..row.to]}${if row.ends { "." } else { "" }}") }
+    std.text.join(out, "|")
+}
+
+test "typed text breaks between words, and inside a word only when it must" {
+    provide { ui.WindowHost, std.sys.Host } {
+        assert rows("", 80.0) == "."
+        assert rows("hello world", 80.0) == "hello |world."
+        assert rows("a\n\nb", 80.0) == "a.|.|b."
+        assert rows("a\n", 80.0) == "a.|."
+        // Nothing typed may go missing, whatever the width.
+        for w in [40.0f32, 64.0, 96.0, 200.0] {
+            let text = "one three-and-a-very-long-word  two\n  x é ü 日本 end"
+            let r = even()
+            let at: u64 = 0
+            for row in rows_of(text, w, mut r) {
+                assert row.from == at
+                assert text.is_char_boundary(row.to)
+                at = if row.ends { row.to + 1 } else { row.to }
+            }
+            assert at == text.len() + 1
+        }
+    }
+}
+
+test "the box you type in edits, selects and undoes" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = even()
+        let d = Draft {}
+        d.place(80.0, mut r)
+        for c in ["h", "e", "l", "l", "o"] { d.type(c, mut r) }
+        let _ = d.key(.Space, ui.Mods {}, mut r)
+        d.type("brave new world", mut r)
+        assert d.text == "hello brave new world"
+        assert d.rows.len() == 3
+        let _ = d.key(.Up, ui.Mods {}, mut r)
+        assert d.row() == 1
+        let _ = d.key(.Down, ui.Mods {}, mut r)
+        assert d.caret == d.text.len()
+        // A selection is replaced by what is typed.
+        d.anchor = 0
+        d.type("x", mut r)
+        assert d.text == "x"
+        let undo = ui.KeyIn.Char { ch: 'z' }
+        let _ = d.key(undo, ui.Mods { cmd: true }, mut r)
+        assert d.text == "hello brave new world"
+        let _ = d.key(undo, ui.Mods { cmd: true }, mut r)
+        assert d.text == "hello "
+        let _ = d.key(undo, ui.Mods { cmd: true }, mut r)
+        let _ = d.key(undo, ui.Mods { cmd: true }, mut r)
+        assert d.text == ""
+        let _ = d.key(undo, ui.Mods { cmd: true, shift: true }, mut r)
+        assert d.text == "hello"
+    }
+}
+
+test "a place in a line is always between two letters" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let r = even()
+        let text = "aé日b"
+        for x in 0..80 { assert text.is_char_boundary(r.byte_at(text, .Body, x.to_f32())) }
+        assert r.byte_at(text, .Body, -5.0) == 0
+        assert r.byte_at(text, .Body, 900.0) == text.len()
+        assert r.byte_at("", .Body, 9.0) == 0
+    }
+}
+
+priv const ANSWER: str = "# Title\n\nSome **bold** and `code` and a [link](https://example.com).\n\n- one\n- two\n\n```ts\nconst a = 1;\n\nreturn a;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+
+priv fn item(id: str, who: Who, text: str) -> Item { Item { id: id.clone(), who, text: text.clone(), rev: 1 } }
+
+priv fn opened() -> State needs { ui.WindowHost, std.sys.Fs } {
+    let s = State {}
+    s.ruler.aim(EVEN)
+    s.fit()
+    s.following = 7
+    s.take(News.Whole { of: 7, items: [item("u1", .User, "hi"), item("a1", .Agent, ANSWER), item("u2", .User, "more"), item("a2", .Agent, "first"), item("a3", .Agent, "last")], waits: [], earlier: "" })
+    s
+}
+
+test "an answer is placed without overlaps, and its code copies as it was written" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = opened()
+        let laid = s.items[1].laid
+        let y: f32 = -1.0
+        let code = ""
+        for p in laid.plates {
+            if p.kind != .Code { continue }
+            for l in p.from..p.to { code.push(text_of_line(laid.lines[l])); code.push("\n") }
+        }
+        assert code == "const a = 1;\n\nreturn a;\n"
+        for l in laid.lines {
+            assert l.y >= 0.0
+            assert l.y + l.h <= laid.h
+            y = l.y
+        }
+        assert y > 0.0
+        let linked = false
+        for l in laid.lines { for run in l.runs { if run.link == "https://example.com" { linked = true } } }
+        assert linked
+        for i in 1..s.items.len() { assert s.tops[i] >= s.tops[i - 1] + tall_of(s.items[i - 1]) }
+        // Only the answer that ends a turn has a copy button.
+        assert s.items[1].last && s.items[4].last
+        assert !s.items[3].last && !s.items[0].last
+    }
+}
+
+test "growing an answer keeps the end in view, and reading further up stays put" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = opened()
+        s.h = 300.0
+        s.fit()
+        for _ in 0..20 { s.take(News.More { of: 7, id: "a3", chunk: " and more\n\n" }) }
+        assert s.scroll == s.tall - s.feed_h()
+        s.stuck = false
+        s.scroll = 10.0
+        s.take(News.More { of: 7, id: "a3", chunk: " again" })
+        assert s.scroll == 10.0
+        // News about a chat that isn't open any more changes nothing.
+        let tall = s.tall
+        s.take(News.More { of: 6, id: "a3", chunk: "\n\nx\n\ny" })
+        assert s.tall == tall
+    }
+}
+
+test "selecting takes text across items" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = opened()
+        s.from = .Some(Spot { item: 2, line: 0, byte: 1 })
+        s.till = .Some(Spot { item: 4, line: 0, byte: 2 })
+        assert s.selected() == "ore\n\nfirst\n\nla"
+        // The other way round is the same.
+        s.from = .Some(Spot { item: 4, line: 0, byte: 2 })
+        s.till = .Some(Spot { item: 2, line: 0, byte: 1 })
+        assert s.selected() == "ore\n\nfirst\n\nla"
+    }
+}
+
+test "a waiting message shows above the box and not in the chat" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = opened()
+        let sent = item("u3", .User, "later")
+        sent.message = "m3"
+        s.take(News.Said { of: 7, id: "m3", text: "later" })
+        s.take(News.One { of: 7, item: sent })
+        s.take(News.Turn { of: 7, wait: Wait { run: "r3", message: "m3", text: "" }, waiting: true })
+        assert s.waits.len() == 1
+        assert s.waits[0].text == "later"
+        assert s.items[5].laid.lines.len() == 0
+        s.take(News.Turn { of: 7, wait: Wait { run: "r3", message: "m3", text: "" }, waiting: false })
+        assert s.waits.len() == 0
+        assert s.items[5].laid.lines.len() == 1
+    }
+}
+
+test "what the core sends is read" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let news = std.sync.Channel.unbounded<News>()
+        defer std.sync.Channel.release(move news)
+        let sink = news.sink()
+        let acks: Vec<str> = []
+        read_frames("[{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r2\",\"status\":\"queued\",\"userMessageId\":\"m2\"}],\"messages\":[{\"id\":\"m2\",\"text\":\"next\"}],\"turnItems\":[{\"id\":\"t1\",\"type\":\"user_message\",\"text\":\"hi\"},{\"id\":\"t2\",\"type\":\"command_execution\",\"status\":\"completed\",\"input\":\"ls\"},{\"id\":\"t3\",\"type\":\"approval_request\",\"status\":\"waiting\",\"requestId\":\"q\",\"requestKind\":\"command\",\"prompt\":\"rm x\"},{\"id\":\"t4\",\"type\":\"new_kind\"}]}}]}]", sink, mut acks)
+        read_frames("not json", sink, mut acks)
+        sink.release()
+        assert acks.len() == 1
+        let got: Vec<News> = []
+        let _ = news.drain(mut got)
+        assert got.len() == 3
+        assert got[0] is .Meta { .. }
+        if got[1] is .Whole { of, items, waits, .. } {
+            assert of == 7
+            assert items.len() == 3
+            assert items[1].verb == "Ran"
+            assert items[2].ask.is_some()
+            assert waits[0].text == "next"
+        } else { assert false }
+        assert got[2] is .Lost { .. }
+    }
+}
+
+test "terminal frames from the core are read" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let news = std.sync.Channel.unbounded<News>()
+        defer std.sync.Channel.release(move news)
+        let sink = news.sink()
+        let acks: Vec<str> = []
+        read_frames("[{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[{\"type\":\"snapshot\",\"terminals\":[{\"threadId\":\"c1\",\"terminalId\":\"term-1\",\"cwd\":\"/tmp\",\"worktreePath\":null,\"status\":\"running\",\"pid\":9,\"exitCode\":null,\"exitSignal\":null,\"hasRunningSubprocess\":true,\"label\":\"yes\",\"updatedAt\":\"t\"}]}]}]", sink, mut acks)
+        read_frames("[{\"_tag\":\"Chunk\",\"requestId\":\"11\",\"values\":[{\"type\":\"snapshot\",\"snapshot\":{\"threadId\":\"c1\",\"terminalId\":\"term-1\",\"cwd\":\"/tmp\",\"worktreePath\":null,\"status\":\"running\",\"pid\":9,\"history\":\"hello\",\"exitCode\":null,\"exitSignal\":null,\"label\":\"Terminal 1\",\"updatedAt\":\"t\",\"cols\":80,\"rows\":24}}]}]", sink, mut acks)
+        read_frames("[{\"_tag\":\"Chunk\",\"requestId\":\"11\",\"values\":[{\"type\":\"output\",\"threadId\":\"c1\",\"terminalId\":\"term-1\",\"data\":\" world\"}]}]", sink, mut acks)
+        sink.release()
+        let got: Vec<News> = []
+        let _ = news.drain(mut got)
+        assert got.len() == 3
+        if got[0] is .TermMeta { list } { assert list.len() == 1; assert list[0].running } else { assert false }
+        if got[1] is .TermSnap { history, cols, rows, .. } { assert history == "hello"; assert cols == 80; assert rows == 24 } else { assert false }
+        if got[2] is .TermOut { data, .. } { assert data == " world" } else { assert false }
+    }
+}
+
+test "the emulator shows colours, wide letters and a prompt" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.open = "c1"
+        s.projects = [Project { id: "p", title: "Demo", root: "/tmp" }]
+        s.chats = [Chat { id: "c1", project: "p", title: "One", status: "", busy: false, asks: false, at: "", choice: Choice { driver: "claudeAgent", model: "" }, mode: "", hidden: false, error: "" }]
+        s.show_term()
+        assert s.drawer_open()
+        let .Some(i) = s.active_pane() else { assert false; return }
+        s.panes[i].attach = 11
+        s.take(News.TermSnap { of: 11, thread: "c1", id: "term-1", history: "\u{1b}[31mred\u{1b}[0m 日本\r\n$ ", rows: 24, cols: 80, label: "Terminal 1", running: false })
+        s.take(News.TermOut { of: 11, data: "ok" })
+        s.take(News.TermLive { of: 11, label: "yes", running: true, rows: 0, cols: 0 })
+        assert s.term_running("c1")
+        s.tidy()
+        let marked = false
+        for row in s.side { if row is .Chat { run, .. } && run { marked = true } }
+        assert marked
+        s.hide_term()
+        assert !s.drawer_open()
+        s.show_term()
+        assert s.drawer_open()
+        assert s.terms[0].ids.len() == 1
+    }
+}
+
+test "a shell from before this window gets the size of the drawer, not of a closed one" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.projects = [Project { id: "p", title: "Demo", root: "/tmp" }]
+        s.chats = [Chat { id: "c1", project: "p", title: "One", status: "", busy: false, asks: false, at: "", choice: Choice { driver: "claudeAgent", model: "" }, mode: "", hidden: false, error: "" }]
+        s.follow("c1")
+        s.take(News.TermMeta { list: [TermNote { thread: "c1", id: "term-1", label: "Terminal 1", running: false }] })
+        s.show_term()
+        let .Some(i) = s.active_pane() else { assert false; return }
+        assert s.panes[i].rows > 5
+        let (rows, cols) = s.grid_of()
+        s.take(News.TermSnap { of: s.panes[i].attach, thread: "c1", id: "term-1", history: "one\r\ntwo\r\n$ ", rows: 1, cols: 40, label: "", running: false })
+        assert s.panes[i].rows == rows && s.panes[i].cols == cols
+        let (_, rest) = s.tick_term()
+        assert rest > 1
+    }
+}
+
+test "tabs stay with the chat when you switch away and back" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.projects = [Project { id: "p", title: "Demo", root: "/tmp" }]
+        s.chats = [
+            Chat { id: "c1", project: "p", title: "One", status: "", busy: false, asks: false, at: "2", choice: Choice { driver: "claudeAgent", model: "" }, mode: "", hidden: false, error: "" },
+            Chat { id: "c2", project: "p", title: "Two", status: "", busy: false, asks: false, at: "1", choice: Choice { driver: "claudeAgent", model: "" }, mode: "", hidden: false, error: "" },
+        ]
+        s.follow("c1")
+        s.show_term()
+        s.add_term()
+        assert s.terms[0].ids.len() == 2
+        s.follow("c2")
+        assert !s.drawer_open()
+        s.follow("c1")
+        assert s.drawer_open()
+        assert s.chat_term() is .Some(t) && s.terms[t].ids.len() == 2
+    }
+}
+
+test "typing in the terminal queues a write to the core" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.open = "c1"
+        s.projects = [Project { id: "p", title: "Demo", root: "/tmp" }]
+        s.chats = [Chat { id: "c1", project: "p", title: "One", status: "", busy: false, asks: false, at: "", choice: Choice { driver: "claudeAgent", model: "" }, mode: "", hidden: false, error: "" }]
+        s.show_term()
+        let .Some(i) = s.active_pane() else { assert false; return }
+        s.panes[i].attach = 11
+        s.out = []
+        s.term_text("echo")
+        s.term_key(.Enter, ui.Mods {})
+        let wrote = false
+        for line in s.out { if line.contains("terminal.write") { wrote = true } }
+        assert wrote
+    }
+}
+
+test "a checkpoint item becomes a line of the files that turn changed" {
+    provide { ui.WindowHost } {
+        let news = std.sync.Channel.unbounded<News>()
+        defer std.sync.Channel.release(move news)
+        let sink = news.sink()
+        let acks: Vec<str> = []
+        read_frames("[{\"_tag\":\"Chunk\",\"requestId\":\"7\",\"values\":[{\"kind\":\"snapshot\",\"projection\":{\"turnItems\":[{\"id\":\"c1\",\"type\":\"checkpoint\",\"checkpointId\":\"checkpoint:x:name:2\",\"files\":[{\"path\":\"made.txt\",\"additions\":1,\"deletions\":0}]}]}}]}]", sink, mut acks)
+        sink.release()
+        let got: Vec<News> = []
+        let _ = news.drain(mut got)
+        assert got.len() == 2
+        if got[1] is .Whole { items, .. } {
+            assert items.len() == 1
+            assert items[0].verb == "Changed"
+            assert items[0].text == "made.txt"
+            assert items[0].turn == 2
+        } else { assert false }
+    }
+}
+
+priv const PATCH: str = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,12 +1,12 @@\n one\n two\n three\n four\n five\n six\n seven\n eight\n nine\n ten\n-eleven\n+ELEVEN\n twelve\n"
+
+test "a patch is indexed without copying every line, and long unchanged runs fold" {
+    let d = parse_patch(PATCH)
+    assert d.files.len() == 1
+    assert d.files[0].path == "a.ts"
+    assert d.files[0].adds == 1 && d.files[0].dels == 1
+    assert d.files[0].lang == "ts"
+    let folds: u64 = 0
+    for r in d.rows { if r.kind == .Fold { folds += 1; assert r.n > 0 } }
+    assert folds >= 1
+    // Line text is a slice of the patch, not a second copy of the file.
+    let saw = false
+    for i in 0..d.lines.len() { if d.text(i) == "+ELEVEN" { saw = true } }
+    assert saw
+}
+
+test "only the rows in view are chosen, even for twenty thousand lines" {
+    let patch = "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,0 +1,20000 @@\n"
+    for i in 0..20000 { patch.push("+line $i\n") }
+    let d = parse_patch(patch)
+    assert d.lines.len() >= 20000
+    let high: f32 = 600.0
+    d.scroll = 80_000.0
+    let (first, end) = d.view(high)
+    assert end > first
+    // A screen of 20px rows is a few dozen, never the whole patch.
+    assert end - first < 80
+    assert first > 0
+}
+
+test "opening a fold of skipped lines keeps it open" {
+    let d = parse_patch("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -20,1 +20,1 @@\n-c\n+d\n")
+    let fold: u64 = 0
+    let found = false
+    for r in d.rows { if r.kind == .Fold { fold = r.line; found = true } }
+    assert found
+    d.fill_fold(0, fold, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nc\n")
+    let still: u64 = 0
+    for r in d.rows { if r.kind == .Fold { still += 1 } }
+    assert still == 0
+    assert d.lines.len() > 8
+}
+
+test "an earlier part comes in front and what you read stays where it is" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {}
+        s.ruler.aim(EVEN)
+        s.w = 1000.0
+        s.h = 400.0
+        s.open = "c1"
+        s.fit()
+        s.following = 7
+        let late: Vec<Item> = []
+        for i in 0..40 { late.push(Item { id: "b$i", who: .Agent, text: "line $i", rev: i, place: 100 + i }) }
+        s.take(News.Whole { of: 7, items: move late, waits: [], earlier: "before-100" })
+        assert s.earlier.of != 0
+        let of = s.earlier.of
+        s.stuck = false
+        s.scroll = 200.0
+        let old: Vec<Item> = []
+        for i in 0..30 { old.push(Item { id: "a$i", who: .Agent, text: "line $i", rev: i, place: 10 + i }) }
+        old.push(Item { id: "b0", who: .Agent, text: "line 0", rev: 0, place: 100 })
+        let tall = s.tall
+        s.take(News.Early { of, items: move old, earlier: "" })
+        assert s.items.len() == 70
+        assert s.items[0].id == "a0" && s.items[30].id == "b0"
+        assert s.scroll > 200.0 && s.scroll - 200.0 == s.tall - tall
+        assert s.earlier.of == 0
+        // A change to something before what is loaded isn't put at the end.
+        s.earlier.place = "before-10"
+        s.take(News.One { of: 7, item: Item { id: "z", who: .Agent, text: "old", rev: 1, place: 3 } })
+        assert s.items.len() == 70
+    }
+}
+
+test "the turn of a snapshot is the last number in its name" {
+    assert turn_of_checkpoint("checkpoint:checkpoint-scope:thread:t1:name:root:name:12") == 12
+    assert turn_of_checkpoint("checkpoint:x:name:3") == 3
+    assert turn_of_checkpoint("nothing") == 0
+}

@@ -1,0 +1,211 @@
+/// Offline import. Only open the destination for writing, before Chat.open.
+namespace chat
+
+pub struct Imported {
+    pub projects: u64 = 0,
+    pub chats: u64 = 0,
+    pub messages: u64 = 0,
+    /// Existing chats, including ones that have since continued here.
+    pub skipped: u64 = 0,
+    /// Source file and attachment id. The caller copies these through attach.
+    pub attachments: Vec<(str, str)> = [],
+}
+
+@derive(std.Show)
+pub struct ImportError {
+    pub message: str,
+}
+
+priv fn import_error(message: str) -> ImportError {
+    ImportError { message: message.clone() }
+}
+
+priv fn file_info(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.stat(path)?)
+}
+
+/// A live SQLite reader can write read marks into -shm. Take a private copy instead.
+/// The old app may keep writing. That adds to the WAL, and a WAL cut off anywhere reads as the last whole
+/// write before it. Only when a checkpoint changes the main file meanwhile do the two no longer fit.
+priv fn copy_history(source: str, copy: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError, ImportError } {
+    let main = std.sys.Fs.stat(source)?
+    if main.kind != .File { fail import_error("Expected a regular statev2.sqlite file.") }
+    if target == "$source-wal" || target == "$source-shm" || target == "$source-journal" {
+        fail import_error("Choose a separate file for the destination database.")
+    }
+    if std.sys.Fs.exists("$source-journal")? {
+        fail import_error("The source has a rollback journal. Close the old app cleanly and retry.")
+    }
+    if file_info(target)? is .Some(dest) {
+        if dest.kind != .File || dest.file_id() == main.file_id() || dest.nlink > 1 {
+            fail import_error("Choose a separate file for the destination database.")
+        }
+    }
+    let _ = std.sys.Fs.copy_file(source, copy)?
+    if file_info("$source-wal")?.is_some() { let _ = std.sys.Fs.copy_file("$source-wal", "$copy-wal")? }
+    if main != std.sys.Fs.stat(source)? || std.sys.Fs.exists("$source-journal")? {
+        fail import_error("Chat history changed during the copy. Retry after the old app finishes writing.")
+    }
+}
+
+/// Pass the full path of userdata/statev2.sqlite. A failed thread can be retried safely.
+pub fn import_chats(source: str, db_path: str) -> Imported needs { std.sys.Fs } fails { ImportError } {
+    try {
+        let (pid, seed) = std.sys.Fs.temp_seed(db_path)
+        let dir = "$db_path.import-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)? // Owner only (0700).
+        errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let copy = "$dir/history.sqlite"
+        copy_history(source, copy, db_path)?
+        let files = std.path.join(std.path.parent(source) ?? ".", "attachments")
+        let report = import_copy(copy, db_path, files)?
+        std.sys.Fs.remove_tree(dir)?
+        report
+    } catch {
+        std.sys.IoError { kind, path } => fail import_error("Cannot copy chat history ($kind) at $path."),
+        _ => ?
+    }
+}
+
+priv const PROJECTIONS: str = "orchestration_v2_projection_"
+
+priv struct HistoryTable {
+    name: str,
+    kind: str,
+    order: str = "rowid",
+    owner: str = "thread_id",
+}
+
+priv fn columns_of(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns: Vec<str> = []
+    let info = db.query("PRAGMA table_info($table)")?
+    for row in info.rows { columns.push(row.vals[1].as_str() ?? "") }
+    columns
+}
+
+priv fn require_columns(table: str, columns: Vec<str>, required: Vec<str>) fails { ImportError } {
+    for key in required {
+        if !columns.contains(key) {
+            fail import_error("Unsupported chat database layout. Expected $table.$key in statev2.sqlite. Legacy state.sqlite is unsupported.")
+        }
+    }
+}
+
+/// Sort only row ids. Even one thread's payloads can be hundreds of MB.
+priv fn history_tables(mut db: bsqlite.Database) -> Vec<HistoryTable> needs { std.sys.Fs } fails { bsqlite.Error, ImportError } {
+    let tables: Vec<HistoryTable> = []
+    for table in [
+        HistoryTable { name: "runs", kind: "run", order: "ordinal" },
+        HistoryTable { name: "run_attempts", kind: "attempt" },
+        HistoryTable { name: "nodes", kind: "node" },
+        HistoryTable { name: "provider_threads", kind: "providerThread" },
+        HistoryTable { name: "provider_sessions", kind: "session" },
+        HistoryTable { name: "provider_turns", kind: "providerTurn", order: "ordinal" },
+        HistoryTable { name: "runtime_requests", kind: "request" },
+        HistoryTable { name: "messages", kind: "message", order: "created_at" },
+        HistoryTable { name: "turn_items", kind: "item", order: "ordinal" },
+        HistoryTable { name: "checkpoint_scopes", kind: "scope" },
+        HistoryTable { name: "checkpoints", kind: "checkpoint" },
+        HistoryTable { name: "context_transfers", kind: "contextTransfer", owner: "target_thread_id" },
+    ] {
+        let name = "$PROJECTIONS${table.name}"
+        let columns = columns_of(mut db, name)?
+        if columns.is_empty() && table.kind != "message" && table.kind != "item" { continue }
+        require_columns(name, columns, [table.owner.clone(), "payload_json"])?
+        let spec = table.clone()
+        if !columns.contains(spec.order) {
+            spec.order = "rowid"
+        } else if table.kind == "message" && columns.contains("message_id") {
+            spec.order.push(",message_id")
+        } else if table.kind == "item" && columns.contains("turn_item_id") {
+            spec.order.push(",turn_item_id")
+        } else {
+            spec.order.push(",rowid")
+        }
+        tables.push(move spec)
+    }
+    tables
+}
+
+priv fn import_copy(path: str, target: str, files: str) -> Imported needs { std.sys.Fs } fails { ImportError } {
+    try {
+        let src = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move src)
+        let _ = src.exec("BEGIN")?
+        let threads = "${PROJECTIONS}threads"
+        require_columns(threads, columns_of(mut src, threads)?, ["thread_id", "payload_json"])?
+        let tables = history_tables(mut src)?
+        let projects = columns_of(mut src, "projection_projects")?
+        require_columns("projection_projects", projects, ["project_id", "title", "workspace_root", "created_at", "updated_at"])?
+        let db = bsqlite.Database.open_rw(target)?
+        defer bsqlite.Database.close(move db)
+        create_schema(mut db)?
+        migrate_schema(mut db)?
+        let state = ImportState {
+            files: files.clone(), destination: std.path.join(std.path.parent(target) ?? ".", "attachments"),
+            doc: migrate_search_v3(mut db)?,
+        }
+        import_projects(mut src, mut db, projects, mut state)?
+        for id in column(mut src, "SELECT thread_id FROM $threads", [])? {
+            if !column(mut db, "SELECT id FROM thread WHERE id=?", [text(id)])?.is_empty() {
+                // A previous pass may have committed the chat before file copying began.
+                for attachment in column(mut db, "SELECT attachment FROM attachment_ref WHERE thread=?", [text(id)])? {
+                    report_file(mut state, attachment)
+                }
+                state.report.skipped += 1
+                continue
+            }
+            let rows = column(mut src, "SELECT payload_json FROM $threads WHERE thread_id=?", [text(id)])?
+            let .Some(json) = rows.get_view(0) else { fail import_error("Missing chat $id.") }
+            import_thread(mut src, mut db, tables, mut state, id, json)? catch {
+                std.json.Bad { .. } => fail import_error("Unsupported or malformed projection JSON in chat $id."),
+                _ => ?
+            }
+        }
+        state.report
+    } catch {
+        ImportError { message } => fail import_error(message),
+        e => fail import_error("Cannot import the SQLite chat database. ${bsqlite.error_text(e)}."),
+    }
+}
+
+priv struct ImportState {
+    files: str,
+    destination: str,
+    listed: Set<str> = Set.new(),
+    report: Imported = Imported {},
+    doc: i64,
+}
+
+priv fn import_projects(mut src: bsqlite.Database, mut db: bsqlite.Database, columns: Vec<str>, mut state: ImportState) needs { std.sys.Fs } fails { bsqlite.Error, ImportError } {
+    let select = "SELECT project_id,title,workspace_root,created_at,updated_at"
+    for key in ["archived_at", "pinned_at", "default_model_selection_json", "default_thread_env_mode",
+                "scripts_json", "tracked_folders_json", "auto_pull", "has_custom_title", "favicon_path", "project_icon_json"] {
+        select.push(if columns.contains(key) { ",$key" } else { ",NULL" })
+    }
+    select.push(" FROM projection_projects")
+    if columns.contains("deleted_at") { select.push(" WHERE deleted_at IS NULL") }
+    let projects = src.query(select)?
+    for r in projects.rows {
+        let id = r.vals[0].as_str() ?? ""
+        if id.is_empty() { fail import_error("The source contains a project without an id.") }
+        if !column(mut db, "SELECT id FROM project WHERE id=?", [text(id)])?.is_empty() { continue }
+        let project = ProjectShell {
+            id: id.clone(), title: r.vals[1].as_str() ?? "", workspace_root: r.vals[2].as_str() ?? "",
+            created_at: r.vals[3].as_str() ?? "", updated_at: r.vals[4].as_str() ?? "",
+            archived_at: r.vals[5].as_str(), pinned_at: r.vals[6].as_str(),
+            default_model_selection: r.vals[7].as_str() ?? "null", default_thread_env_mode: r.vals[8].as_str(),
+            scripts: r.vals[9].as_str() ?? "[]", tracked_folders: r.vals[10].as_str() ?? "[]",
+            auto_pull: r.vals[11].as_i64() == .Some(1), has_custom_title: r.vals[12].as_i64() == .Some(1),
+            favicon_path: r.vals[13].as_str(), project_icon: r.vals[14].as_str() ?? "null",
+            repository_identity: .None,
+        }
+        let json = std.json.encode(project)
+        if (try std.json.decode<ProjectShell>(json)).is_err() {
+            fail import_error("Invalid JSON in project $id.")
+        }
+        put_keyed(mut db, "project", id, json)?
+        state.report.projects += 1
+    }
+}

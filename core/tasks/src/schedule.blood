@@ -1,0 +1,486 @@
+/// Schedule definitions, strict ISO-8601 parsing/formatting, next-run calculation,
+/// missed-run rules, timezone rezoning, and clock-step-back slot corrections.
+namespace tasks
+
+pub const MIN_INTERVAL_MS: i64 = 60_000
+pub const MISSED_FIXED_TIME_GRACE_MS: i64 = 10 * 60_000
+const HALF_DAY_MS: i64 = 12 * 60 * 60_000
+const MAX_ZONE_SHIFT_MS: i64 = 26 * 60 * 60_000
+const CLOCK_RETURN_MS: i64 = 60_000
+const YEAR_0000_MS: i64 = -62_167_219_200_000
+const YEAR_10000_MS: i64 = 253_402_300_800_000
+const MAX_JS_DATE_MS: i64 = 8_640_000_000_000_000
+
+@derive(Eq, Show)
+pub enum Schedule {
+    Interval { every_ms: i64 },
+    FixedTime { time_of_day: str, hour: u8, minute: u8, weekdays: Vec<u8>, has_weekdays: bool },
+    Once { run_at: str, run_at_ms: i64 },
+}
+
+pub fn effective_interval_ms(every_ms: i64) -> i64 {
+    if every_ms < MIN_INTERVAL_MS { MIN_INTERVAL_MS } else { every_ms }
+}
+
+/// Format UTC epoch milliseconds as ISO-8601 (`2026-12-28T13:08:40.231Z`).
+/// Years >= 10000 use expanded ISO format (`+010000-...`) matching JS `Date.toISOString`.
+pub fn iso(ms: i64) -> str {
+    let day = floor_div(ms, 86_400_000)
+    let rest = ms - day * 86_400_000
+    let d = std.time.civil_from_days(day)
+    let out = ""
+    let y = d.year.to_i64()
+    if y < 0 {
+        out.push("-")
+        push_padded(mut out, -y, 6)
+    } else if y > 9999 {
+        out.push("+")
+        push_padded(mut out, y, 6)
+    } else {
+        push_padded(mut out, y, 4)
+    }
+    out.push("-")
+    push_padded(mut out, d.month.to_i64(), 2)
+    out.push("-")
+    push_padded(mut out, d.day.to_i64(), 2)
+    out.push("T")
+    push_padded(mut out, rest / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, (rest / 60_000) % 60, 2)
+    out.push(":")
+    push_padded(mut out, (rest / 1000) % 60, 2)
+    out.push(".")
+    push_padded(mut out, rest % 1000, 3)
+    out.push("Z")
+    out
+}
+
+priv fn push_padded(mut out: str, value: i64, width: u64) {
+    let digits = "${value}"
+    for _ in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+/// Parse an ISO-8601 datetime with an explicit offset (`Z` or `[+-]HH:MM`), validating
+/// the civil calendar date and requiring the resulting UTC instant to have a 4-digit year.
+pub fn parse_iso_with_offset(raw: str) -> i64 fails { TasksError } {
+    let s = raw.trim()
+    if s.len() < 17 { fail task_err("Expected an ISO date and time with an offset.", .None) }
+    // YYYY-MM-DDTHH:MM
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    let year = parse_fixed_digits(s, 0, 4)?
+    let month = parse_fixed_digits(s, 5, 2)?
+    let day = parse_fixed_digits(s, 8, 2)?
+    let hour = parse_fixed_digits(s, 11, 2)?
+    let minute = parse_fixed_digits(s, 14, 2)?
+    if month < 1 || month > 12 || hour > 23 || minute > 59 {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    let .Some(m_ref) = std.time.Month.check(month.to_u8()) else {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    let dim = std.time.days_in_month(year.to_i32(), m_ref).to_i64()
+    if day < 1 || day > dim {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    let .Some(d_ref) = std.time.Day.check(day.to_u8()) else {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+
+    let pos: u64 = 16
+    let second: i64 = 0
+    let millis: i64 = 0
+    if pos < s.len() && s.byte(pos) == ':' {
+        pos += 1
+        second = parse_fixed_digits(s, pos, 2)?
+        if second > 59 { fail task_err("Expected an ISO date and time with an offset.", .None) }
+        pos += 2
+        if pos < s.len() && s.byte(pos) == '.' {
+            pos += 1
+            let frac_start = pos
+            let scale: i64 = 100
+            while pos < s.len() {
+                let b = s.byte(pos)
+                if b >= '0' && b <= '9' {
+                    if scale > 0 {
+                        millis += (b - '0').to_i64() * scale
+                        scale /= 10
+                    }
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if pos == frac_start {
+                fail task_err("Expected an ISO date and time with an offset.", .None)
+            }
+        }
+    }
+
+    // Offset: Z or [+-]HH:MM
+    if pos >= s.len() { fail task_err("Expected an ISO date and time with an offset.", .None) }
+    let offset_ms: i64 = 0
+    let lead = s.byte(pos)
+    if lead == 'Z' {
+        pos += 1
+    } else if lead == '+' || lead == '-' {
+        if pos + 6 != s.len() || s.byte(pos + 3) != ':' {
+            fail task_err("Expected an ISO date and time with an offset.", .None)
+        }
+        let oh = parse_fixed_digits(s, pos + 1, 2)?
+        let om = parse_fixed_digits(s, pos + 4, 2)?
+        if oh > 23 || om > 59 {
+            fail task_err("Expected an ISO date and time with an offset.", .None)
+        }
+        let total = (oh * 3600 + om * 60) * 1000
+        offset_ms = if lead == '-' { -total } else { total }
+        pos += 6
+    } else {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    if pos != s.len() { fail task_err("Expected an ISO date and time with an offset.", .None) }
+
+    let d = std.time.date(year.to_i32(), m_ref, d_ref) catch {
+        _ => fail task_err("Expected an ISO date and time with an offset.", .None),
+    }
+    let utc_ms = std.time.days_from_civil(d) * 86_400_000
+        + (hour * 3600 + minute * 60 + second) * 1000
+        + millis
+        - offset_ms
+    if utc_ms < YEAR_0000_MS || utc_ms >= YEAR_10000_MS {
+        fail task_err("Expected an ISO date and time with an offset.", .None)
+    }
+    utc_ms
+}
+
+/// Parse an ISO timestamp stored in SQLite (allows expanded `+YYYYYY-...` years for far-future intervals).
+pub fn parse_stored_iso(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    if (try parse_iso_with_offset(s)).ok() is .Some(ms) { return .Some(ms) }
+    // Handle expanded year format `+010000-01-01T00:00:00.000Z`
+    if s.len() < 26 || (s.byte(0) != '+' && s.byte(0) != '-') { return .None }
+    let neg = s.byte(0) == '-'
+    let y_res = try parse_fixed_digits(s, 1, 6)
+    let .Ok(y_abs) = y_res else { return .None }
+    let rest = s[7..s.len()].clone()
+    if rest.len() < 16 || rest.byte(0) != '-' || rest.byte(3) != '-' || rest.byte(6) != 'T' || rest.byte(9) != ':' {
+        return .None
+    }
+    let m = (try parse_fixed_digits(rest, 1, 2)).ok() ?? return .None
+    let d = (try parse_fixed_digits(rest, 4, 2)).ok() ?? return .None
+    let h = (try parse_fixed_digits(rest, 7, 2)).ok() ?? return .None
+    let mi = (try parse_fixed_digits(rest, 10, 2)).ok() ?? return .None
+    let sec: i64 = if rest.len() >= 15 && rest.byte(12) == ':' {
+        (try parse_fixed_digits(rest, 13, 2)).ok() ?? return .None
+    } else {
+        0
+    }
+    let year = if neg { -y_abs } else { y_abs }
+    let .Some(m_ref) = std.time.Month.check(m.to_u8()) else { return .None }
+    let .Some(d_ref) = std.time.Day.check(d.to_u8()) else { return .None }
+    let dt = (try std.time.date(year.to_i32(), m_ref, d_ref)).ok() ?? return .None
+    .Some(std.time.days_from_civil(dt) * 86_400_000 + (h * 3600 + mi * 60 + sec) * 1000)
+}
+
+priv fn parse_fixed_digits(s: str, start: u64, count: u64) -> i64 fails { TasksError } {
+    if start + count > s.len() { fail task_err("Expected an ISO date and time with an offset.", .None) }
+    let out: i64 = 0
+    for i in 0..count {
+        let b = s.byte(start + i)
+        if b < '0' || b > '9' { fail task_err("Expected an ISO date and time with an offset.", .None) }
+        out = out * 10 + (b - '0').to_i64()
+    }
+    out
+}
+
+/// Parse `HH:MM` or `H:MM` (`0..=23`, `00..=59`).
+pub fn parse_time_of_day(raw: str) -> (u8, u8) fails { TasksError } {
+    let s = raw.trim()
+    let colon = (try s.find(":")).ok() ?? fail task_err("Local time must be formatted as HH:MM.", .None)
+    if colon < 1 || colon > 2 || s.len() != colon + 3 {
+        fail task_err("Local time must be formatted as HH:MM.", .None)
+    }
+    let h = parse_fixed_digits(s, 0, colon)?
+    let m = parse_fixed_digits(s, colon + 1, 2)?
+    if h < 0 || h > 23 || m < 0 || m > 59 {
+        fail task_err("Local time must be formatted as HH:MM.", .None)
+    }
+    (h.to_u8(), m.to_u8())
+}
+
+/// Next scheduled run timestamp (UTC ms) strictly after `from_ms`, or `None`.
+pub fn next_run_ms(schedule: Schedule, zone: Zone, from_ms: i64, interval_due_ms: Option<i64>) -> Option<i64> {
+    match schedule {
+        .Once { run_at_ms, .. } => {
+            if run_at_ms > from_ms { .Some(run_at_ms) } else { .None }
+        },
+        .Interval { every_ms } => {
+            let interval = effective_interval_ms(every_ms)
+            let next = match interval_due_ms {
+                .Some(due) => {
+                    let elapsed = from_ms - due
+                    if elapsed < 0 {
+                        due
+                    } else {
+                        let step = interval - (elapsed % interval)
+                        if from_ms > MAX_JS_DATE_MS - step { return .None }
+                        from_ms + step
+                    }
+                },
+                .None => {
+                    if from_ms > MAX_JS_DATE_MS - interval { return .None }
+                    from_ms + interval
+                },
+            }
+            if next > MAX_JS_DATE_MS { .None } else { .Some(next) }
+        },
+        .FixedTime { hour, minute, weekdays, .. } => {
+            let (local_date, _, _) = zone.local_date(from_ms)
+            let from_w = weekday_of_date(local_date)
+            for step in 0..9 {
+                let offset = step.to_i64() - 1
+                let w = ((from_w + offset + 7) % 7).to_u8()
+                if weekdays.len() > 0 && !weekdays.contains(w) { continue }
+                let cand_date = std.time.add_days(local_date, offset)
+                let local_secs = std.time.days_from_civil(cand_date) * 86_400
+                    + hour.to_i64() * 3600
+                    + minute.to_i64() * 60
+                let cand_utc_ms = zone.resolve_compatible(local_secs) * 1000
+                if cand_utc_ms <= from_ms { continue }
+                return .Some(cand_utc_ms)
+            }
+            .None
+        },
+    }
+}
+
+/// Next run after a run that started at `last_run_ms`.
+/// One-time tasks count from `last_run_ms` so an early manual run does not consume them.
+/// Recurring tasks count from `max(last_run_ms, now_ms)` so a wall clock step-back mid-run
+/// never hands out the same slot twice.
+pub fn next_run_after_run(
+    enabled: bool,
+    schedule: Schedule,
+    zone: Zone,
+    last_run_ms: Option<i64>,
+    now_ms: i64,
+    interval_due_ms: Option<i64>,
+) -> Option<i64> {
+    if !enabled { return .None }
+    let from_ms = match last_run_ms {
+        .None => now_ms,
+        .Some(started) => match schedule {
+            .Once { .. } => started,
+            _ => if started > now_ms { started } else { now_ms },
+        },
+    }
+    let due_opt: Option<i64> = match schedule {
+        .Interval { .. } => interval_due_ms,
+        _ => .None,
+    }
+    next_run_ms(schedule, zone, from_ms, due_opt)
+}
+
+/// True when a fixed-time slot is more than 10 minutes past due.
+pub fn is_missed_fixed_time(schedule: Schedule, due_ms: i64, now_ms: i64) -> bool {
+    match schedule {
+        .FixedTime { .. } => now_ms - due_ms > MISSED_FIXED_TIME_GRACE_MS,
+        _ => false,
+    }
+}
+
+/// The fixed-time slot that `now_ms` is no more than 10 minutes past, if any.
+/// A server back after missing an earlier slot can still be on time for a later one.
+pub fn current_fixed_time_slot(schedule: Schedule, zone: Zone, now_ms: i64) -> Option<i64> {
+    if !(schedule is .FixedTime { .. }) { return .None }
+    let .Some(slot) = next_run_ms(schedule, zone, now_ms - (MISSED_FIXED_TIME_GRACE_MS + 1), .None) else {
+        return .None
+    }
+    if slot <= now_ms { .Some(slot) } else { .None }
+}
+
+/// Where a fixed-time slot saved in another time zone belongs in `zone`: the scheduled time
+/// nearest to it, or `None` when it already fits or should stand.
+pub fn rezoned_fixed_time_slot(schedule: Schedule, zone: Zone, slot_ms: i64, now_ms: i64) -> Option<i64> {
+    if !(schedule is .FixedTime { .. }) { return .None }
+    let .Some(nearest) = next_run_ms(schedule, zone, slot_ms - HALF_DAY_MS, .None) else {
+        return .None
+    }
+    if nearest != slot_ms && nearest > now_ms && nearest - slot_ms <= MAX_ZONE_SHIFT_MS {
+        .Some(nearest)
+    } else {
+        .None
+    }
+}
+
+/// Structural schedule comparison matching T3's `isSameSchedule`.
+pub fn is_same_schedule(a: Schedule, b: Schedule) -> bool {
+    match (a, b) {
+        (.Interval { every_ms: ea }, .Interval { every_ms: eb }) => {
+            effective_interval_ms(ea) == effective_interval_ms(eb)
+        },
+        (.Once { run_at_ms: ra, .. }, .Once { run_at_ms: rb, .. }) => ra == rb,
+        (.FixedTime { hour: ha, minute: ma, weekdays: wa, .. }, .FixedTime { hour: hb, minute: mb, weekdays: wb, .. }) => {
+            ha == hb && ma == mb && weekday_key(wa) == weekday_key(wb)
+        },
+        _ => false,
+    }
+}
+
+priv fn weekday_key(weekdays: Vec<u8>) -> str {
+    let unique: Vec<u8> = []
+    for d in weekdays {
+        if !unique.contains(d) { unique.push(d) }
+    }
+    unique.sort()
+    if unique.len() == 0 || unique.len() == 7 { return "daily" }
+    let out = ""
+    for i in 0..unique.len() {
+        if i > 0 { out.push(",") }
+        out.push("${unique[i]}")
+    }
+    out
+}
+
+priv fn weekday_of_date(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+// --- Clock step-back slot corrections (matching T3's `makeSlotCorrections`) ---
+
+@derive(Copy)
+struct SlotCorrection {
+    slot_ms: i64,
+    original_ms: i64,
+    saved_at_ms: i64,
+}
+
+@derive(Copy)
+pub struct ClockObservation {
+    pub behind: bool,
+    pub returned: bool,
+}
+
+pub struct SlotCorrections {
+    seen_ms: Option<i64>,
+    latest_ms: Option<i64>,
+    corrections: Map<str, SlotCorrection>,
+    returning: Map<str, SlotCorrection>,
+}
+
+pub fn SlotCorrections.new() -> SlotCorrections {
+    SlotCorrections {
+        seen_ms: .None,
+        latest_ms: .None,
+        corrections: Map.new(),
+        returning: Map.new(),
+    }
+}
+
+pub fn SlotCorrections.observe(mut sc: SlotCorrections, now_ms: i64) -> ClockObservation {
+    let jumped = match sc.seen_ms {
+        .Some(prev) => now_ms - prev > CLOCK_RETURN_MS,
+        .None => false,
+    }
+    sc.seen_ms = .Some(now_ms)
+    let latest = match sc.latest_ms {
+        .Some(l) => if now_ms > l { now_ms } else { l },
+        .None => now_ms,
+    }
+    sc.latest_ms = .Some(latest)
+    sc.returning = Map.new()
+
+    let keys: Vec<str> = []
+    for k in sc.corrections.keys_view() {
+        keys.push(k.clone())
+    }
+    for id in keys {
+        let should_drop = match sc.corrections.get_view(id) {
+            .Some(c) => c.saved_at_ms <= now_ms,
+            .None => false,
+        }
+        if should_drop {
+            if sc.corrections.remove(id) is .Some(c) {
+                if jumped { sc.returning.insert(id.clone(), move c) }
+            }
+        }
+    }
+    ClockObservation {
+        behind: now_ms < latest,
+        returned: sc.returning.len() > 0,
+    }
+}
+
+pub fn SlotCorrections.correct(
+    mut sc: SlotCorrections,
+    id: str,
+    schedule: Schedule,
+    zone: Zone,
+    slot_ms: i64,
+    now_ms: i64,
+    saved_at_ms: Option<i64>,
+    last_run_ms: Option<i64>,
+) -> Option<i64> {
+    if sc.returning.get_view(id) is .Some(back) {
+        if back.slot_ms == slot_ms { return .Some(back.original_ms) }
+    }
+    let .Some(corrected_ms) = slot_saved_ahead(schedule, zone, slot_ms, saved_at_ms, now_ms, last_run_ms) else {
+        return .None
+    }
+    let (original_ms, saved_ms) = match sc.corrections.get_view(id) {
+        .Some(earlier) if earlier.slot_ms == slot_ms => (earlier.original_ms, earlier.saved_at_ms),
+        _ => {
+            let s = match saved_at_ms {
+                .Some(t) => t,
+                .None => slot_ms - (corrected_ms - now_ms),
+            }
+            (slot_ms, s)
+        },
+    }
+    sc.corrections.insert(id.clone(), SlotCorrection {
+        slot_ms: corrected_ms,
+        original_ms,
+        saved_at_ms: saved_ms,
+    })
+    .Some(corrected_ms)
+}
+
+priv fn slot_saved_ahead(
+    schedule: Schedule,
+    zone: Zone,
+    slot_ms: i64,
+    saved_at_ms: Option<i64>,
+    now_ms: i64,
+    last_run_ms: Option<i64>,
+) -> Option<i64> {
+    if !(schedule is .Interval { .. }) {
+        let .Some(saved) = saved_at_ms else { return .None }
+        if saved - now_ms <= MISSED_FIXED_TIME_GRACE_MS { return .None }
+    }
+    let .Some(next) = next_run_ms(schedule, zone, now_ms, .None) else { return .None }
+    if schedule is .FixedTime { .. } {
+        if last_run_ms is .Some(lrm) {
+            let since_slot = lrm - next
+            if since_slot >= 0 && since_slot <= MISSED_FIXED_TIME_GRACE_MS {
+                match next_run_ms(schedule, zone, next, .None) {
+                    .Some(later) => next = later,
+                    .None => return .None,
+                }
+            }
+        }
+    }
+    if next < slot_ms { .Some(next) } else { .None }
+}

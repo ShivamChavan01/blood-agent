@@ -1,0 +1,151 @@
+/// What the user's settings mean for the work the core does. Read from the saved JSON when it is
+/// needed, so a change counts from the next piece of work on.
+namespace coreapp
+
+pub struct Prefs {
+    /// The folder for new worktrees.
+    pub worktrees: str,
+    pub title_rules: str,
+    /// Writes names of chats and branches.
+    pub namer: work.Writer,
+    /// Writes commit messages and pull requests.
+    pub committer: work.Writer,
+    /// "static", "semantic" or "custom".
+    pub branch_mode: str,
+    pub branch_prefix: str,
+    pub branch_rules: str,
+}
+
+/// `settings` is the whole JSON. What a project sets for itself comes before it.
+pub fn Prefs.read(settings: str, project: str, tools: Tools) -> Prefs {
+    let own: str = if project.is_empty() { "" } else { inner(inner(settings, "projectSettingsOverrides"), project) }
+    let folder: str = text_field(settings, "worktreesDirectory").trim()
+    let namer: work.Writer = writer(settings, chosen(own, settings, "textGenerationModelSelection"), tools)
+    let other: str = chosen(own, settings, "sourceControlWriterModelSelection")
+    let committer: work.Writer = if other.starts_with("{") { writer(settings, other, tools) } else { namer.clone() }
+    let style: str = chosen(own, settings, "sourceControlWritingStyle")
+    committer.commit_rules = commit_rules(style)
+    committer.pr_rules = pr_rules(style)
+    let mode: str = unquoted(chosen(own, settings, "branchNamingMode"))
+    Prefs {
+        worktrees: worktree_folder(folder, tools), title_rules: text_field(settings, "threadTitleInstructions"), namer, committer,
+        branch_mode: if mode.is_empty() { "static" } else { mode },
+        branch_prefix: unquoted(chosen(own, settings, "branchNamePrefix")),
+        branch_rules: unquoted(chosen(own, settings, "branchNameInstructions")),
+    }
+}
+
+/// The raw JSON of a field, or "" when it is missing.
+fn inner(json: str, name: str) -> str {
+    let raw: Option<str> = try { Option.Some(std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?)) } catch { _ => .None }
+    (raw ?? "").trim()
+}
+
+priv fn chosen(own: str, all: str, name: str) -> str {
+    let mine: str = inner(own, name)
+    if mine.is_empty() { inner(all, name) } else { mine }
+}
+
+priv fn unquoted(raw: str) -> str {
+    let text: Option<str> = try { Option.Some(std.json.Cursor.new(raw).as_str()?) } catch { _ => .None }
+    text ?? ""
+}
+
+/// A folder that isn't a full path, or is the whole disk, is not used.
+priv fn worktree_folder(asked: str, tools: Tools) -> str {
+    let usual: str = std.path.join(tools.data, "worktrees")
+    if asked.is_empty() { return usual }
+    let full: str = if asked == "~" { tools.home() } else if asked.starts_with("~/") { std.path.join(tools.home(), asked[2u64..asked.len()].clone()) } else { asked.clone() }
+    while full.len() > 1u64 && full.ends_with("/") { full = full[0u64..full.len() - 1u64].clone() }
+    if !full.starts_with("/") || full == "/" { usual } else { full }
+}
+
+/// The program for a model chosen in the settings. Only Claude and Codex can write, and one that
+/// isn't there is stood in for by the other.
+priv fn writer(settings: str, selection: str, tools: Tools) -> work.Writer {
+    let instance: str = text_field(selection, "instanceId")
+    let entry: str = inner(inner(settings, "providerInstances"), instance)
+    let named: str = text_field(entry, "driver")
+    let driver: str = if named.is_empty() { instance.clone() } else { named }
+    let codex: bool = if driver == "codex" { !tools.codex.is_empty() } else { tools.claude.is_empty() && !tools.codex.is_empty() }
+    let asked: bool = codex == (driver == "codex") && (codex || driver == "claudeAgent")
+    let launch: Launch = launch_of(settings, instance, tools)
+    let first: str = if asked && launch.enabled { launch.command[0].clone() } else if codex { tools.codex.clone() } else if tools.claude.is_empty() { "claude" } else { tools.claude.clone() }
+    let command: Vec<str> = [first]
+    if asked && launch.enabled {
+        for i in 1u64..launch.command.len() { command.push(launch.command[i].clone()) }
+    }
+    let w: work.Writer = work.Writer.new(command)
+    w.codex = codex
+    w.dir = tools.data.clone()
+    w.model = if asked { text_field(selection, "model") } else if codex { "" } else { "haiku" }
+    w.effort = if !asked { "" } else { option_value(inner(selection, "options"), if codex { "reasoningEffort" } else { "effort" }) }
+    if asked && launch.enabled { w.env = launch.env.clone() }
+    w
+}
+
+/// The value of option `key` in a model selection's list.
+pub fn option_value(options: str, key: str) -> str {
+    let found: Option<str> = try {
+        let list: std.json.Cursor = std.json.Cursor.new(options)
+        let value: str = ""
+        while list.next_elem()? is .Some(option) {
+            let one: std.json.Cursor = option
+            if one.str_or("id", "")? == key { value = one.str_or("value", "")? }
+        }
+        Option.Some(value)
+    } catch { _ => .None }
+    found ?? ""
+}
+
+/// An old version kept this setting as one text.
+priv fn style_rules(style: str) -> str {
+    if style.starts_with("\"") { return unquoted(style) }
+    if text_field(style, "mode") == "custom" { text_field(style, "customInstructions") } else { "" }
+}
+
+priv fn commit_rules(style: str) -> str {
+    if text_field(style, "mode") == "conventional_commits" {
+        return "Use Conventional Commits for the subject. Take the narrowest type that is true, and a scope only when the changes make it obvious. After the colon start with a lower case word."
+    }
+    style_rules(style)
+}
+
+priv fn pr_rules(style: str) -> str {
+    if text_field(style, "mode") == "conventional_commits" {
+        return "Keep the title short. When the commits use Conventional Commits, write the title the same way, and otherwise don't force it."
+    }
+    style_rules(style)
+}
+
+pub fn flag(settings: str, name: str, usual: bool) -> bool {
+    match inner(settings, name) {
+        "true" => true,
+        "false" => false,
+        _ => usual,
+    }
+}
+
+/// How often to fetch from Git hosts, in milliseconds, or 0 for never.
+pub fn fetch_every(settings: str) -> u64 {
+    let activity: str = inner(settings, "backgroundActivity")
+    let profile: str = text_field(activity, "profile")
+    if profile == "custom" {
+        let own: str = inner(inner(activity, "overrides"), "automaticGitFetchInterval")
+        if !own.is_empty() { return number_field(inner(activity, "overrides"), "automaticGitFetchInterval") }
+        profile = text_field(activity, "baseProfile")
+    }
+    match profile {
+        "performance" => 15_000u64,
+        "battery-saver" => 0u64,
+        _ => 30_000u64,
+    }
+}
+
+/// Days without activity after which a chat is settled, or nothing for never.
+pub fn settle_days(settings: str) -> Option<u64> {
+    let raw: str = inner(settings, "sidebarAutoSettleAfterDays")
+    if raw.is_empty() { return .Some(7u64) }
+    if raw == "null" { return .None }
+    .Some(number_field(settings, "sidebarAutoSettleAfterDays"))
+}

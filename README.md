@@ -4,15 +4,33 @@
 This project rebuilds its server in [Blood](https://github.com/anomalyco/blood), so it uses far less memory and
 answers faster.
 
-**Right now this is only the core.** You still see T3 Code's own web screen, and the Blood core runs everything
-behind it. The whole frontend comes next, one part at a time. See the [roadmap](docs/roadmap.md).
+**What you can use today:** T3 Code's own web screen with the Blood core running everything behind it. Our own
+desktop window in Blood is in [`window/`](window). It shows the same chats and has most pages, but it is young and
+there is no easy way to install it yet. See the [roadmap](docs/roadmap.md).
 
-**Written in Blood:** about 44,000 lines, 95% of the code here. The rest is test and setup scripts. GitHub doesn't
+**Written in Blood:** about 70,000 lines, 93% of the code here. The rest is test and setup scripts. GitHub doesn't
 recognise Blood yet, so it can't show it under Languages.
 
 Independent project, not made or endorsed by the T3 Code team.
 
-## How much lighter it is
+## The whole app in Blood
+
+The core with our own window, against T3 Code's server with its web screen in Chrome. Same chats, same machine,
+January 1, 2027.
+
+![Memory with a 120-turn chat open: T3 Code 974 MB, Blood 182 MB. After scrolling and one reply: 1,209 and 188 MB.](docs/img/post/1-memory.png)
+
+![Opening the window on a 120-turn chat: T3 Code 1,721 ms, Blood 221 ms. Switching between two long chats: 257 and 36 ms.](docs/img/post/2-speed.png)
+
+![Processor time. Server, 26 messages: T3 Code 10.0 s, Blood 0.3 s. Screen while scrolling: 6.9 and 10.0 s. Screen during one streamed reply: 1.8 and 6.7 s.](docs/img/post/4-processor.png)
+
+Our window still uses more processor time than T3 Code's screen when you scroll and while a reply comes in. The
+machine has no graphics card, so the processor draws everything. T3's desktop app wasn't measured, and T3 Code has
+more features.
+
+## The core on its own
+
+T3 Code's server against the Blood core, both behind T3 Code's web screen.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/memory-dark.svg">
@@ -44,18 +62,19 @@ All results, and how to run them yourself, are in [core-measurements](docs/core-
 
 ```mermaid
 flowchart LR
-  screen["T3 Code's web screen<br/>(to be rebuilt next)"] <-->|WebSocket| link
+  screen["T3 Code's web screen<br/>or our own window"] <-->|WebSocket| link
   subgraph core["The core, one Blood program"]
     link["link<br/>web server, sign-in"] <--> app["app<br/>one thread owns all chats"]
     app <--> chat["chat<br/>threads, turns, history"]
     app <--> work["work<br/>Git, files, search"]
     app <--> term["term<br/>terminals"]
+    app <--> more["hosts, usage, tasks<br/>GitHub, usage, schedule"]
     app <--> agents["agent, codex, acp<br/>run the agents"]
   end
   chat --> db[("SQLite")]
   agents <--> claude["Claude Code"]
   agents <--> codex["Codex"]
-  agents <--> agy["Antigravity"]
+  agents <--> others["Antigravity, Grok Build,<br/>OpenCode, GitHub Copilot"]
 ```
 
 One thread decides and saves. Anything slow, like Git or reading files, runs on other threads, so a busy agent
@@ -63,20 +82,24 @@ doesn't hold up the rest.
 
 ## What works
 
-- Chats with Claude Code, Codex and Antigravity, with approvals, stop, and many at once
+- Chats with Claude Code, Codex, Antigravity, Grok Build, OpenCode and GitHub Copilot, with approvals, stop, and many at once
 - Changing the agent in the middle of a chat. Each agent keeps its own conversation. When you go back to one, it
   picks up where it was and is told only what it missed
 - Worktrees, diffs, undo and forks
 - Terminals, files, search, pictures and attachments
 - Commit, push and other Git actions
+- Pull requests and issues on GitHub, through the `gh` program you are signed in to
+- Usage pages and scheduled tasks
+- Bringing over your old T3 Code chats: `sh core/start.sh --import` (they are only read)
+- Long chats open fast with their newest part, and the rest loads as you scroll up
+- MCP servers, and which program, folder, arguments and variables each agent uses
 - Settings, and opening the app in another browser on the same computer
 
-Claude Code and Codex were tested with their real programs and a stand-in for the AI service. Antigravity was only
-tested with a stand-in program.
+Claude Code and Codex were tested with their real programs and a stand-in for the AI service. The other
+agents and GitHub were only tested with stand-in programs.
 
-**Not there yet:** importing your old T3 Code chats, scheduled tasks, pull request and issue pages, usage pages,
-Cursor, OpenCode and other agents, projects with several folders, merging forks back, and T3 Code's own tools for
-agents. Some settings are saved but don't do anything yet. The core only accepts connections from your own computer.
+**Not there yet:** several accounts for one agent, projects with several folders, merging forks back, webhooks, workflows, the built-in browser, and
+T3 Code's own tools for agents. Some settings are saved but don't do anything yet. The core only accepts connections from your own computer.
 
 ## Try it
 
@@ -106,6 +129,9 @@ sh tools/smoke.sh try/client          # the whole app, after a build. Needs Node
 ```
 
 The tests use stand-ins for the AI services, so they don't use your plan.
+
+The window only builds inside Blood's own source tree, because Blood keeps its window library to itself for now.
+[`window/tools/build.sh`](window/tools/build.sh) does that on our test machine and needs changes to run elsewhere.
 
 - [Roadmap](docs/roadmap.md): what comes next
 - [Core map](docs/core-map.md): what T3 Code's server does and where its memory goes

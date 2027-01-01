@@ -1,0 +1,107 @@
+/// Live resource snapshots for the diagnostics page. Sampling runs on its own
+/// thread, and only while a screen is subscribed.
+namespace coreapp
+
+pub linear struct Live {
+    pub store: std.sync.Shared<std.sync.Mutex<usage.Store>>,
+    priv thread: Option<std.sys.Thread<()>>,
+}
+
+linear struct SampleArg {
+    store: std.sync.Shared<std.sync.Mutex<usage.Store>>,
+    events: std.sync.Sink<shape.Event>,
+}
+
+pub fn Live.new() -> Live {
+    Live { store: std.sync.Shared.new_mutex(usage.Store.new()), thread: .None }
+}
+
+pub fn Live.share_store(t: Live) -> std.sync.Shared<std.sync.Mutex<usage.Store>> { t.store.share() }
+
+/// A screen starts watching. The first one starts the sampler.
+pub fn Live.follow(mut t: Live, conn: u64, id: u64, hub: link.Hub, move events: std.sync.Sink<shape.Event>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let latest = std.sync.Shared.with_mutex(t.store) { mut s =>
+        s.watching.push((conn, id))
+        s.live = true
+        s.latest.clone()
+    }
+    if t.thread is .None { t.start(events) } else { events.release() }
+    if !latest.is_empty() { hub.chunk(conn, id, "[$latest]") }
+}
+
+pub fn Live.leave(mut t: Live, conn: u64, id: u64) {
+    std.sync.Shared.with_mutex(t.store) { mut s =>
+        s.watching.retain { w => w.0 != conn || w.1 != id }
+        if s.watching.len() == 0u64 {
+            s.live = false
+            s.samples.clear()
+            s.latest = ""
+            s.prev = usage.Prev.new()
+        }
+    }
+}
+
+pub fn Live.leave_all(mut t: Live, conn: u64) {
+    std.sync.Shared.with_mutex(t.store) { mut s =>
+        s.watching.retain { w => w.0 != conn }
+        if s.watching.len() == 0u64 {
+            s.live = false
+            s.samples.clear()
+            s.latest = ""
+            s.prev = usage.Prev.new()
+        }
+    }
+}
+
+priv fn Live.start(mut t: Live, move events: std.sync.Sink<shape.Event>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let arg: SampleArg = SampleArg { store: t.store.share(), events }
+    match std.sys.Thread.spawn(move arg, { move a => sample_thread(move a) }) {
+        .Ok(thread) => match std.mem.replace(mut t.thread, .Some(move thread)) {
+            .Some(old) => { let _ = std.sys.Thread.join(move old) },
+            .None => (),
+        },
+        .Err(e) => {
+            let SampleArg { store, events: ev } = move e.arg
+            std.sync.Shared.release_mutex(move store)
+            ev.release()
+        },
+    }
+}
+
+priv fn sample_thread(move a: SampleArg) needs { std.sys.Fs, std.sys.Clock } {
+    let SampleArg { store, events } = move a
+    loop {
+        let halt = std.sync.Shared.with_mutex(store) { s => s.stop }
+        if halt { break }
+        let live = std.sync.Shared.with_mutex(store) { s => s.live }
+        if !live {
+            std.sys.Clock.sleep(std.time.millis(200))
+            continue
+        }
+        let primed = std.sync.Shared.with_mutex(store) { s => s.prev.at_ms != 0u64 }
+        if !primed {
+            // A first reading so the published snapshot already has a CPU rate.
+            std.sync.Shared.with_mutex(store) { mut s => let _ = s.tick() }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+        let (snap, watching) = std.sync.Shared.with_mutex(store) { mut s => s.tick() }
+        if !snap.is_empty() {
+            for i in 0u64..watching.len() {
+                let _ = events.send(shape.Event.Stream { conn: watching[i].0, id: watching[i].1, values: "[$snap]" })
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(usage.SAMPLE_MS.to_i64()))
+    }
+    std.sync.Shared.release_mutex(move store)
+    events.release()
+}
+
+pub fn Live.close(move t: Live) {
+    std.sync.Shared.with_mutex(t.store) { mut s => s.stop = true }
+    let Live { store, thread } = move t
+    match thread {
+        .Some(held) => { let _ = std.sys.Thread.join(move held) },
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move store)
+}

@@ -1,0 +1,123 @@
+/// window HOST:PORT [CHAT TITLE]     The sign-in cookie comes in WINDOW_COOKIE, where other users can't see it.
+namespace window
+
+/// The requests that stay open while the window is.
+const SHELL: u64 = 0
+const MODELS: u64 = 1
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    provide { WakeSys, ui.WindowHost, std.sys.TlsRoots.Empty, http.LiteralLookup } { start() }
+}
+
+priv fn start() -> u8 needs { std.sys.Host, std.sys.Threads, WakeSys, ui.WindowHost, std.sys.TlsRoots, http.HostLookup } {
+    let args = std.os.args()
+    let cookie = std.sys.Env.var("WINDOW_COOKIE") ?? ""
+    if args.len() == 0 || cookie.is_empty() { std.sys.Stdio.eprintln("Start this with: sh window/start.sh FOLDER"); return 2u8 }
+    let orders: std.sync.Shared<std.sync.Channel<str>> = std.sync.Shared.new(std.sync.Channel.unbounded<str>())
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded<News>()
+    let media_orders: std.sync.Channel<MediaOrder> = std.sync.Channel.unbounded<MediaOrder>()
+    let media_news: std.sync.Channel<MediaNews> = std.sync.Channel.unbounded<MediaNews>()
+    let host = std.sync.Shared.new_atomic(0u64)
+    let line = Link { url: args[0].clone(), cookie: cookie.clone(), news: news.sink(), orders: orders.share(), host: host.share() }
+    let media_sink = media_orders.sink()
+    let media_link = MediaLink { url: args[0].clone(), cookie, orders: media_orders, news: media_news.sink(), host: host.share() }
+    let state = State { salt: salt(), want: if args.len() > 1 { args[1].clone() } else { "" } }
+    let done = orders.share()
+    let media_done = media_sink.share()
+    let mt = std.sys.Thread.spawn(move media_link, { move a => media_thread(move a) })
+    match std.sys.Thread.spawn(move line, { move a => line_thread(move a) }) {
+        .Ok(t) => {
+            let code = run(move state, move news, move orders, move media_news, move media_sink, move host)
+            let _ = done.with { ch => ch.send(BYE.clone()) }
+            std.sync.Shared.release_with(move done) { move ch => std.sync.Channel.release(move ch) }
+            let _ = media_done.send(.Stop)
+            media_done.release()
+            std.sys.Thread.join(move t)
+            match move mt { .Ok(mth) => std.sys.Thread.join(move mth), .Err(me) => MediaLink.release(move me.arg) }
+            code
+        },
+        .Err(e) => {
+            Link.release(move e.arg)
+            let _ = media_done.send(.Stop)
+            media_done.release()
+            media_sink.release()
+            match move mt { .Ok(mth) => std.sys.Thread.join(move mth), .Err(me) => MediaLink.release(move me.arg) }
+            std.sync.Channel.release(move news)
+            std.sync.Channel.release(move media_news)
+            std.sync.Shared.release_with(move orders) { move ch => std.sync.Channel.release(move ch) }
+            std.sync.Shared.release_with(move done) { move ch => std.sync.Channel.release(move ch) }
+            std.sync.Shared.release_atomic(move host)
+            1u8
+        },
+    }
+}
+
+priv fn run(move state: State, move news: std.sync.Channel<News>, move orders: std.sync.Shared<std.sync.Channel<str>>, move media_news: std.sync.Channel<MediaNews>, move media_sink: std.sync.Sink<MediaOrder>, move host: std.sync.Shared<std.sync.Atomic<u64>>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    defer std.sync.Channel.release(move news)
+    defer std.sync.Channel.release(move media_news)
+    defer media_sink.release()
+    defer std.sync.Shared.release_with(move orders) { move ch => std.sync.Channel.release(move ch) }
+    defer std.sync.Shared.release_atomic(move host)
+    let fresh: Vec<News> = []
+    let fresh_media: Vec<MediaNews> = []
+    let ready = false
+    let cur_handle: u64 = 0
+    while r.next(mut state, { s, mut sh => shell(s, mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => s.on(move m, mut c); s.after() }) {
+        if !ready {
+            let handle = r.window_handle(ui.app.MAIN)
+            if handle == 0 { continue }
+            cur_handle = handle
+            host.with { a => a.store(handle, .Release) }
+            state.ruler.aim(handle)
+            state.fit()
+            state.after()
+            ready = true
+            let _ = r.send(mut state, ui.app.MAIN, .Ready) { mut s, move m, mut c => s.on(move m, mut c) }
+            r.invalidate(ui.app.MAIN)
+        }
+        state.now = std.sys.Clock.now()
+        state.wall = std.sys.Clock.wall().ns
+        if state.drawer_open() {
+            let (blinked, rest) = state.tick_term()
+            r.set_idle_wait_ms(rest)
+            if blinked { r.invalidate(ui.app.MAIN) }
+        } else { r.set_idle_wait_ms(1_000) }
+        let changed = false
+        if news.drain(mut fresh) > 0 {
+            let batch = std.mem.replace(mut fresh, [])
+            for n in move batch { state.take(move n) }
+            changed = true
+        }
+        if media_news.drain(mut fresh_media) > 0 {
+            let mbatch = std.mem.replace(mut fresh_media, [])
+            for mn in move mbatch { state.take_media(move mn) }
+            changed = true
+        }
+        if cur_handle != 0 { state.sync_media(cur_handle) }
+        if changed {
+            state.after()
+            if state.ready {
+                state.ready = false
+                let _ = r.send(mut state, ui.app.MAIN, .Ready) { mut s, move m, mut c => s.on(move m, mut c) }
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        for one in std.mem.replace(mut state.out, []) { let _ = orders.with { ch => ch.send(one.clone()) } }
+        for mo in move std.mem.replace(mut state.media.orders, []) { let _ = media_sink.send(move mo) }
+    }
+    if cur_handle != 0 { state.release_all_media(cur_handle) }
+    0u8
+}
+
+priv fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Blood", 1440.0, 870.0)
+    sh.on_change { info => Msg.Size(info) }
+}
+
+/// What makes this run's names for chats and messages different from every other run's.
+priv fn salt() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = (try { std.sys.Random.bytes(12)? }).ok()
+    if raw is .Some(bytes) { "w${std.enc.hex_str(bytes.view_of())}" } else { "w${std.sys.Clock.now()}" }
+}

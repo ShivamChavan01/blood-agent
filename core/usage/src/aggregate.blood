@@ -1,0 +1,127 @@
+namespace usage
+
+@derive(std.Json, Copy)
+struct Totals {
+    uncachedInputTokens: u64 = 0,
+    cachedInputTokens: u64 = 0,
+    cacheCreationTokens: u64 = 0,
+    outputTokens: u64 = 0,
+    reasoningTokens: u64 = 0,
+}
+
+@derive(std.Json)
+struct Bucket {
+    day: str,
+    @std.Json(omit_empty) hourStart: str = "",
+    provider: str,
+    model: str,
+    sourcePath: str,
+    projectPath: str,
+    totals: Totals = Totals {},
+    costUsd: f64 = 0.0,
+    cacheSavingsUsd: f64 = 0.0,
+    pricedCachedInputTokens: u64 = 0,
+    categoryCostUsd: Categories = Categories {},
+    fastCostUsd: f64 = 0.0,
+    speedPremiumUsd: f64 = 0.0,
+    costSource: str = "unpriced",
+    records: u64 = 0,
+    unpricedRecords: u64 = 0,
+    unpricedTokens: u64 = 0,
+    sessions: u64 = 0,
+}
+
+@derive(Copy)
+struct Previous {
+    bucket: u64,
+    tokens: Tokens = Tokens {},
+    reported: f64 = -1.0,
+}
+
+struct Summary {
+    provider: str,
+    root: str,
+    buckets: Vec<Bucket> = [],
+    indexes: Map<str, u64> = Map.new(),
+    seen: Map<str, Previous> = Map.new(),
+    sessions: Set<str> = Set.new(),
+    counted: Set<str> = Set.new(),
+    skipped: u64 = 0,
+    scanned: u64 = 0,
+    malformed: u64 = 0,
+}
+
+// Claude emits a block at stream start and additional blocks as counters
+// advance. Keep the high water mark for each channel, even across files.
+fn accumulate(mut b: Bucket, row: Record, old: Previous, fresh: bool) -> Previous {
+    let t = row.tokens
+    let p = old.tokens
+    t.input = std.num.max(t.input, p.input)
+    t.read = std.num.max(t.read, p.read)
+    t.write = std.num.max(t.write, p.write)
+    t.long_write = std.num.max(t.long_write, p.long_write)
+    t.output = std.num.max(t.output, p.output)
+    t.reasoning = std.num.max(t.reasoning, p.reasoning)
+    let reported = std.num.max(old.reported, row.reported)
+    let before = charge(b.model, p, old.reported, row.fast)
+    let after = charge(b.model, t, reported, row.fast)
+    b.totals.uncachedInputTokens += t.input - p.input
+    b.totals.cachedInputTokens += t.read - p.read
+    b.totals.cacheCreationTokens += t.write - p.write
+    b.totals.outputTokens += t.output - p.output
+    b.totals.reasoningTokens += t.reasoning - p.reasoning
+    if fresh { b.records += 1 }
+    let (price, _, _) = rate(b.model)
+    if price > 0.0 { b.pricedCachedInputTokens += t.read - p.read }
+    if price == 0.0 {
+        if !fresh && old.reported < 0.0 {
+            b.unpricedRecords -= 1
+            b.unpricedTokens -= p.input + p.read + p.write + p.output
+        }
+        if reported < 0.0 {
+            b.unpricedRecords += 1
+            b.unpricedTokens += t.input + t.read + t.write + t.output
+        }
+    }
+    if b.records == b.unpricedRecords { b.costSource = "unpriced" }
+    else if reported >= 0.0 && (b.records == 1 || b.costSource == "providerReported") { b.costSource = "providerReported" }
+    else { b.costSource = "modelPriced" }
+    b.costUsd += after.cost - before.cost
+    b.cacheSavingsUsd += after.savings - before.savings
+    b.categoryCostUsd.input += after.split.input - before.split.input
+    b.categoryCostUsd.cacheRead += after.split.cacheRead - before.split.cacheRead
+    b.categoryCostUsd.cacheWrite += after.split.cacheWrite - before.split.cacheWrite
+    b.categoryCostUsd.output += after.split.output - before.split.output
+    if row.fast { b.fastCostUsd += after.cost - before.cost }
+    b.speedPremiumUsd += after.premium - before.premium
+    Previous { bucket: old.bucket, tokens: t, reported }
+}
+
+fn add(mut s: Summary, w: Window, row: Record, path: str) {
+    if row.at < 0 || row.at > 9223372036854 { s.malformed += 1; return }
+    if w.start >= 0 && (row.at < w.start || row.at >= w.end) { return }
+    let day = local_day(w.zone, row.at)
+    if day < w.first || day > w.last { return }
+    if !w.filter.is_empty() && (!selected(w.filter, true, s.provider, row.model) || selected(w.filter, false, s.provider, row.model)) { return }
+    if s.seen.lookup(row.key) is .Some(old) {
+        let updated = accumulate(mut s.buckets[old.bucket], row, old, false)
+        s.seen.insert(row.key.clone(), updated)
+        return
+    }
+    let hour = if w.hourly {
+        let start = row.at - (row.at - w.start) % 3600000
+        std.time.format_rfc3339(std.time.Timestamp { ns: start * 1000000 })
+    } else { "" }
+    let key = "$day:$hour:${row.model.len()}:${row.model}:${row.project}"
+    let idx = s.indexes.get(key) ?? s.buckets.len()
+    if idx == s.buckets.len() {
+        s.indexes.insert(key, idx)
+        s.buckets.push(Bucket { day, hourStart: hour, provider: s.provider.clone(), model: row.model.clone(),
+            sourcePath: s.root.clone(), projectPath: row.project.clone() })
+    }
+    let session = if row.session.is_empty() { path.clone() } else { row.session.clone() }
+    if s.counted.insert("$idx:$session") { s.buckets[idx].sessions += 1 }
+    let _ = s.sessions.insert(session)
+    let value = accumulate(mut s.buckets[idx], row, Previous { bucket: idx }, true)
+    if !row.key.is_empty() { s.seen.insert(row.key.clone(), value) }
+}

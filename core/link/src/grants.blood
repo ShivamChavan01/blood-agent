@@ -50,12 +50,22 @@ priv fn needs_of(tag: str, payload: str) -> Vec<str> {
         "vcs.refreshStatus" | "vcs.refreshBranch" | "vcs.listRefs" | "git.resolvePullRequest" => return ["orchestration:read"],
         "terminal.observe" | "subscribeTerminalMetadata" => return ["terminal:read"],
         "server.updateSettings" => return ["settings:write", "providers:manage"],
+        "server.runStorageCleanup" => return ["settings:write"],
         "server.upsertKeybinding" | "server.removeKeybinding" => return ["settings:write"],
         "server.probe" | "server.getConfig" | "server.getSettings" | "server.refreshProviders" | "server.discoverSourceControl" => return ["orchestration:read"],
         "server.reportClientActivity" | "server.reportClientError" => return ["orchestration:read"],
         "subscribeAuthAccess" => return ["access:read"],
+        "server.getStorageCleanupReport" | "server.getDatabaseStorage" | "server.getHostResources" | "server.getProviderRuntimeModeLimits" | "server.searchAcpRegistry" | "server.listAcpRegistryProviders" | "server.listAcpRegistrySessions" => return ["orchestration:read"],
+        "server.getUsageSummary" | "server.refreshUsageRates" | "server.getWrappedHistory" | "server.getTraceDiagnostics" | "server.getProcessDiagnostics" | "server.getProcessResourceHistory" | "server.getResourceTelemetryHistory" | "subscribeResourceTelemetry" => return ["diagnostics:read"],
+        "sourceControl.lookupRepository" | "sourceControl.publishHost" | "sourceControl.appAccess" | "sourceControl.starred" | "issueTrackers.list" | "scheduledTasks.subscribe" | "server.getNpmRelease" => return ["orchestration:read"],
+        "issueTrackers.connect" | "issueTrackers.bindProject" | "sourceControl.signInStart" | "sourceControl.signInWait" | "sourceControl.signInCancel" | "server.listTextGeneratorModels" => return ["settings:write"],
+        "pullRequests.generateReviewGuide" => return ["orchestration:operate"],
+        "tools.agentMcpServers" => return ["providers:manage"],
+        "mcpGateway.servers" => return ["orchestration:read"],
         _ => (),
     }
+    if changes_host(tag) { return ["source-control:write"] }
+    if tag.starts_with("pullRequests.") || tag.starts_with("issues.") { return ["orchestration:read"] }
     if tag.starts_with("orchestration.get") || tag.starts_with("orchestration.search") || tag.starts_with("orchestration.subscribe") || tag.starts_with("subscribe") {
         return ["orchestration:read"]
     }
@@ -64,6 +74,17 @@ priv fn needs_of(tag: str, payload: str) -> Vec<str> {
     if tag.starts_with("terminal.") { return ["terminal:operate"] }
     if tag.starts_with("server.") { return ["environment:maintain"] }
     ["orchestration:operate"]
+}
+
+/// Requests that write to a Git host in the user's name.
+priv fn changes_host(tag: str) -> bool {
+    match tag {
+        "pullRequests.runAction" | "pullRequests.update" | "pullRequests.comment" | "pullRequests.updateComment" | "pullRequests.submitReview" |
+        "pullRequests.replyToThread" | "pullRequests.setThreadResolution" | "pullRequests.setReaction" | "pullRequests.setFilesViewed" |
+        "pullRequests.requestReviewers" | "pullRequests.setLabels" | "issues.create" | "issues.comment" | "issues.update" | "issues.setState" |
+        "issues.react" | "sourceControl.cloneRepository" | "sourceControl.publishRepository" | "sourceControl.star" => true,
+        _ => false,
+    }
 }
 
 /// The first permission `grants` lacks for this request, or "".

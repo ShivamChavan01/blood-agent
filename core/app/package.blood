@@ -13,6 +13,9 @@ Package {
         Dep { name: "acp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] },
         Dep { name: "codex", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }
         Dep { name: "agent", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "hosts", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "usage", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "tasks", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "term", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
         Dep { name: "pty", source: .Blood, allow_ffi: true, caps: [] }
         Dep { name: "work", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }

@@ -1,0 +1,501 @@
+/// JSON parsing and formatting helpers for the Pull requests and issues page.
+namespace window
+
+fn read_pr_links(t: std.json.Cursor) -> Vec<PrLink> {
+    let out: Vec<PrLink> = []
+    let _ = try {
+        if t.get_field("pullRequests")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(p) {
+                let num = p.u64_or("number", 0)?
+                if num == 0 { continue }
+                let st = ""
+                let draft = false
+                if p.get_field("snapshot")? is .Some(snap) && snap.kind()? == .Object {
+                    st = text_of(snap, "state")
+                    draft = snap.bool_or("isDraft", false)?
+                }
+                out.push(PrLink {
+                    host: text_of(p, "host"),
+                    repository: text_of(p, "repository"),
+                    number: num,
+                    url: text_of(p, "url"),
+                    state: st,
+                    draft,
+                })
+            }
+        }
+    }
+    out
+}
+
+fn read_issue_links(t: std.json.Cursor) -> Vec<IssueLink> {
+    let out: Vec<IssueLink> = []
+    let _ = try {
+        if t.get_field("issues")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(i) {
+                let key = text_of(i, "key")
+                if key.is_empty() { continue }
+                out.push(IssueLink {
+                    tracker: text_of(i, "tracker"),
+                    host: text_of(i, "host"),
+                    scope: text_of(i, "scope"),
+                    key,
+                    project_id: text_of(i, "projectId"),
+                    url: text_of(i, "url"),
+                    display_key: text_of(i, "displayKey"),
+                    title: text_of(i, "title"),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_work_labels(c: std.json.Cursor) -> Vec<WorkLabel> {
+    let out: Vec<WorkLabel> = []
+    let _ = try {
+        if c.get_field("labels")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(l) {
+                let name = text_of(l, "name")
+                if !name.is_empty() { out.push(WorkLabel { name, color: text_of(l, "color") }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_actor_login(c: std.json.Cursor, key: str) -> str {
+    (try {
+        if c.get_field(key)? is .Some(a) && a.kind()? == .Object { text_of(a, "login") } else { "" }
+    }).ok() ?? ""
+}
+
+fn json_str(json: view str, key: str) -> str {
+    (try { std.json.Cursor.new(std.bytes.of_str(json).view_of()).str_or(key, "")? }).ok() ?? ""
+}
+
+fn parse_pr_list(json: view str) -> (Vec<PrSummary>, i64, str) {
+    let out: Vec<PrSummary> = []
+    let obs: i64 = 0
+    let err = ""
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        if top.get_field("providers")? is .Some(provs) {
+            let pa = provs
+            while pa.next_elem()? is .Some(p) {
+                if !p.bool_or("configured", true)? {
+                    let d = text_of(p, "detail")
+                    if !d.is_empty() { err = d }
+                }
+            }
+        }
+        if top.get_field("errors")? is .Some(errs) {
+            let ea = errs
+            while ea.next_elem()? is .Some(e) {
+                let msg = text_of(e, "message")
+                if !msg.is_empty() && err.is_empty() { err = msg }
+            }
+        }
+        if top.get_field("entries")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(e) {
+                let eo = (try { e.field("observedAt")?.as_i64()? }).ok() ?? 0
+                if eo > obs { obs = eo }
+                out.push(PrSummary {
+                    project_id: text_of(e, "projectId"),
+                    project_title: text_of(e, "projectTitle"),
+                    repository: text_of(e, "repository"),
+                    number: e.u64_or("number", 0)?,
+                    title: text_of(e, "title"),
+                    url: text_of(e, "url"),
+                    author: read_actor_login(e, "author"),
+                    head_branch: text_of(e, "headBranch"),
+                    base_branch: text_of(e, "baseBranch"),
+                    state: text_of(e, "state"),
+                    draft: e.bool_or("isDraft", false)?,
+                    checks_state: text_of(e, "checksState"),
+                    review_decision: text_of(e, "reviewDecision"),
+                    adds: e.u64_or("additions", 0)?,
+                    dels: e.u64_or("deletions", 0)?,
+                    created_at: text_of(e, "createdAt"),
+                    updated_at: text_of(e, "updatedAt"),
+                    labels: read_work_labels(e),
+                })
+            }
+        }
+    }
+    (out, obs, err)
+}
+
+fn apply_pr_stats(mut prs: Vec<PrSummary>, json: view str) {
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        if top.get_field("stats")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(st) {
+                let repo = text_of(st, "repository")
+                let num = st.u64_or("number", 0)?
+                let adds = st.u64_or("additions", 0)?
+                let dels = st.u64_or("deletions", 0)?
+                for p in mut prs {
+                    if p.number == num && lower_ascii(p.repository) == lower_ascii(repo) {
+                        p.adds = adds
+                        p.dels = dels
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_pr_detail(json: view str, mut ruler: Ruler, body_w: f32) -> PrDetail needs { ui.WindowHost } {
+    let d = PrDetail {}
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        d.project_id = text_of(c, "projectId")
+        d.project_title = text_of(c, "projectTitle")
+        d.workspace_root = text_of(c, "workspaceRoot")
+        d.repository = text_of(c, "repository")
+        d.number = c.u64_or("number", 0)?
+        d.title = text_of(c, "title")
+        d.body = text_of(c, "body")
+        d.url = text_of(c, "url")
+        d.author = read_actor_login(c, "author")
+        d.state = text_of(c, "state")
+        d.draft = c.bool_or("isDraft", false)?
+        d.mergeability = text_of(c, "mergeability")
+        d.head_branch = text_of(c, "headBranch")
+        d.base_branch = text_of(c, "baseBranch")
+        d.head_sha = text_of(c, "headSha")
+        d.adds = c.u64_or("additions", 0)?
+        d.dels = c.u64_or("deletions", 0)?
+        d.changed_files = c.u64_or("changedFiles", 0)?
+        d.review_decision = text_of(c, "reviewDecision")
+        d.created_at = text_of(c, "createdAt")
+        d.updated_at = text_of(c, "updatedAt")
+        d.labels = read_work_labels(c)
+        if c.get_field("reviewers")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(r) {
+                let login = text_of(r, "login")
+                if !login.is_empty() { d.reviewers.push(login) }
+            }
+        }
+        if c.get_field("checks")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(ck) {
+                d.checks.push(PrCheck {
+                    name: text_of(ck, "name"),
+                    status: text_of(ck, "status"),
+                    url: text_of(ck, "url"),
+                })
+            }
+        }
+        if c.get_field("capabilities")? is .Some(caps) && caps.kind()? == .Object {
+            if caps.get_field("mergeMethods")? is .Some(mm) {
+                let arr = mm
+                while arr.next_elem()? is .Some(m) {
+                    let v = (try m.as_str()).ok() ?? ""
+                    if !v.is_empty() { d.merge_methods.push(v) }
+                }
+            }
+        }
+        if d.merge_methods.len() == 0 {
+            if c.get_field("mergeCapabilities")? is .Some(mc) && mc.kind()? == .Object {
+                if mc.bool_or("merge", false)? { d.merge_methods.push("merge") }
+                if mc.bool_or("squash", false)? { d.merge_methods.push("squash") }
+                if mc.bool_or("rebase", false)? { d.merge_methods.push("rebase") }
+            }
+        }
+    }
+    if !d.body.is_empty() { d.body_laid = lay_reply(d.body, std.num.max(body_w - 28.0, 200.0), mut ruler); d.body_w = body_w }
+    d
+}
+
+fn parse_pr_activity(json: view str, mut ruler: Ruler, body_w: f32) -> Vec<TimelineItem> needs { ui.WindowHost } {
+    let out: Vec<TimelineItem> = []
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        if top.get_field("comments")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(cm) {
+                let kind = text_of(cm, "kind")
+                let body = text_of(cm, "body")
+                let rstate = text_of(cm, "reviewState")
+                if body.trim().is_empty() && rstate.is_empty() { continue }
+                let laid = if body.is_empty() { Laid {} } else { lay_reply(body, body_w - 28.0, mut ruler) }
+                out.push(TimelineItem {
+                    kind: if kind == "review" { "review" } else { "comment" },
+                    id: text_of(cm, "id"),
+                    author: read_actor_login(cm, "author"),
+                    body,
+                    created_at: text_of(cm, "createdAt"),
+                    review_state: rstate,
+                    laid,
+                })
+            }
+        }
+        if top.get_field("reviewThreads")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(th) {
+                let replies: Vec<IssueComment> = []
+                let first_at = ""
+                if th.get_field("comments")? is .Some(clist) {
+                    let ca = clist
+                    while ca.next_elem()? is .Some(rc) {
+                        let cat = text_of(rc, "createdAt")
+                        if first_at.is_empty() { first_at = cat.clone() }
+                        let body = text_of(rc, "body")
+                        replies.push(IssueComment {
+                            id: text_of(rc, "id"),
+                            author: read_actor_login(rc, "author"),
+                            body: body.clone(),
+                            created_at: cat,
+                            laid: if body.is_empty() { Laid {} } else { lay_reply(body, body_w - 44.0, mut ruler) },
+                        })
+                    }
+                }
+                out.push(TimelineItem {
+                    kind: "thread",
+                    id: text_of(th, "id"),
+                    author: if replies.len() > 0 { replies[0].author.clone() } else { "" },
+                    body: "",
+                    created_at: first_at,
+                    path: text_of(th, "path"),
+                    line: th.u64_or("line", 0)?,
+                    resolved: th.bool_or("isResolved", false)?,
+                    outdated: th.bool_or("isOutdated", false)?,
+                    replies,
+                })
+            }
+        }
+    }
+    // Sort chronologically so comments, reviews and review threads appear in order.
+    let order: Vec<u64> = []
+    for i in 0..out.len() { order.push(i) }
+    order.sort_by { a, b => std.text.cmp(out[a].created_at, out[b].created_at) }
+    let sorted: Vec<TimelineItem> = []
+    for i in order { sorted.push(out[i].clone()) }
+    sorted
+}
+
+fn parse_pr_diff(json: view str) -> str {
+    (try { std.json.Cursor.new(std.bytes.of_str(json).view_of()).str_or("diff", "")? }).ok() ?? ""
+}
+
+fn parse_linked_chats(json: view str) -> Vec<LinkedChat> {
+    let out: Vec<LinkedChat> = []
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        if std.json.Cursor.new(bytes.view_of()).get_field("threads")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(t) {
+                out.push(LinkedChat {
+                    id: text_of(t, "id"),
+                    project_id: text_of(t, "projectId"),
+                    title: text_of(t, "title"),
+                    archived: holds(t, "archivedAt"),
+                    settled: t.bool_or("settled", false)?,
+                })
+            }
+        }
+    }
+    out
+}
+
+fn parse_issue_list(json: view str) -> (Vec<IssueSummary>, str) {
+    let out: Vec<IssueSummary> = []
+    let err = ""
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        if top.get_field("errors")? is .Some(errs) {
+            let ea = errs
+            while ea.next_elem()? is .Some(e) {
+                let msg = text_of(e, "message")
+                if !msg.is_empty() && err.is_empty() { err = msg }
+            }
+        }
+        if top.get_field("entries")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(e) {
+                let state_cat = "open"
+                let state_name = "Open"
+                if e.get_field("state")? is .Some(st) && st.kind()? == .Object {
+                    state_cat = text_of(st, "category")
+                    state_name = text_of(st, "name")
+                }
+                let assignees: Vec<str> = []
+                if e.get_field("assignees")? is .Some(alist) {
+                    let aa = alist
+                    while aa.next_elem()? is .Some(a) {
+                        let login = text_of(a, "login")
+                        if !login.is_empty() { assignees.push(login) }
+                    }
+                }
+                out.push(IssueSummary {
+                    project_id: text_of(e, "projectId"),
+                    project_title: text_of(e, "projectTitle"),
+                    scope: text_of(e, "scope"),
+                    key: text_of(e, "key"),
+                    display_key: text_of(e, "displayKey"),
+                    title: text_of(e, "title"),
+                    url: text_of(e, "url"),
+                    author: read_actor_login(e, "author"),
+                    state_cat,
+                    state_name,
+                    created_at: text_of(e, "createdAt"),
+                    updated_at: text_of(e, "updatedAt"),
+                    comment_count: e.u64_or("commentCount", 0)?,
+                    assignees,
+                    labels: read_work_labels(e),
+                })
+            }
+        }
+    }
+    (out, err)
+}
+
+fn parse_issue_detail(json: view str, mut ruler: Ruler, body_w: f32) -> IssueDetail needs { ui.WindowHost } {
+    let d = IssueDetail {}
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        d.project_id = text_of(c, "projectId")
+        d.project_title = text_of(c, "projectTitle")
+        d.scope = text_of(c, "scope")
+        d.key = text_of(c, "key")
+        d.display_key = text_of(c, "displayKey")
+        d.title = text_of(c, "title")
+        d.body = text_of(c, "body")
+        d.url = text_of(c, "url")
+        d.author = read_actor_login(c, "author")
+        if c.get_field("state")? is .Some(st) && st.kind()? == .Object {
+            d.state_cat = text_of(st, "category")
+            d.state_name = text_of(st, "name")
+        }
+        d.created_at = text_of(c, "createdAt")
+        d.updated_at = text_of(c, "updatedAt")
+        d.labels = read_work_labels(c)
+        if c.get_field("assignees")? is .Some(alist) {
+            let aa = alist
+            while aa.next_elem()? is .Some(a) {
+                let login = text_of(a, "login")
+                if !login.is_empty() { d.assignees.push(login) }
+            }
+        }
+        if c.get_field("comments")? is .Some(clist) {
+            let ca = clist
+            while ca.next_elem()? is .Some(cm) {
+                let body = text_of(cm, "body")
+                d.comments.push(IssueComment {
+                    id: text_of(cm, "id"),
+                    author: read_actor_login(cm, "author"),
+                    body: body.clone(),
+                    created_at: text_of(cm, "createdAt"),
+                    laid: if body.is_empty() { Laid {} } else { lay_reply(body, body_w - 28.0, mut ruler) },
+                })
+            }
+        }
+    }
+    if !d.body.is_empty() { d.body_laid = lay_reply(d.body, std.num.max(body_w - 28.0, 200.0), mut ruler); d.body_w = body_w }
+    d
+}
+
+fn parse_prepare_pr(json: view str) -> (str, str) {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    (text_of(c, "branch"), text_of(c, "worktreePath"))
+}
+
+/// Cleans a core refusal into plain words for the user.
+fn plain_work_error(why: view str) -> str {
+    let t = why.trim()
+    if t.is_empty() { return "The request was refused." }
+    if t.contains("not logged in") || t.contains("gh auth login") { return "Sign in with gh auth login first." }
+    if t.contains("rate limit") { return "GitHub rate-limited this request. Try again later." }
+    t
+}
+
+/// Formats an ISO date as a short age using `observed_ms`, or YYYY-MM-DD when unknown.
+fn age_of(iso: view str, observed_ms: i64) -> str {
+    if iso.len() < 10 { return iso.to_owned() }
+    let date: str = iso[0..10]
+    if observed_ms <= 0 { return date }
+    let y = parse_digits(iso, 0, 4)
+    let mo = parse_digits(iso, 5, 7)
+    let d = parse_digits(iso, 8, 10)
+    if y < 1970 || mo == 0 || d == 0 { return date }
+    let days = days_from_civil(y, mo, d)
+    let now_days = observed_ms / 86_400_000i64
+    let diff = now_days - days
+    if diff <= 0 {
+        if iso.len() >= 16 {
+            let h = parse_digits(iso, 11, 13)
+            let mi = parse_digits(iso, 14, 16)
+            let day_sec = (observed_ms % 86_400_000i64) / 1000i64
+            let ev_sec = h * 3600i64 + mi * 60i64
+            let dh = (day_sec - ev_sec) / 3600i64
+            if dh > 0 { return "${dh}h" }
+            let dm = (day_sec - ev_sec) / 60i64
+            if dm > 0 { return "${dm}m" }
+        }
+        return "today"
+    }
+    if diff == 1 { return "1d" }
+    if diff < 30 { return "${diff}d" }
+    if diff < 365 { return "${diff / 30}mo" }
+    "${diff / 365}y"
+}
+
+priv fn parse_digits(s: view str, from: u64, to: u64) -> i64 {
+    if to > s.len() { return 0 }
+    let b: [u8] = s
+    let n: i64 = 0
+    for i in from..to {
+        if b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_i64() } else { return 0 }
+    }
+    n
+}
+
+// Howard Hinnant's civil-to-days conversion (proleptic Gregorian).
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn parse_hex_rgb(hex: view str) -> Option<u32> {
+    let b: [u8] = hex
+    let start: u64 = if b.len > 0 && b[0] == '#' { 1 } else { 0 }
+    if b.len - start != 6 { return .None }
+    let val: u32 = 0
+    for i in start..b.len {
+        let ch = b[i]
+        let d: u32 = if ch >= '0' && ch <= '9' { (ch - '0').to_u32() }
+        else if ch >= 'a' && ch <= 'f' { (ch - 'a' + 10).to_u32() }
+        else if ch >= 'A' && ch <= 'F' { (ch - 'A' + 10).to_u32() }
+        else { return .None }
+        val = val * 16 + d
+    }
+    .Some(val)
+}
+
+fn label_color(hex: view str) -> ui.Color {
+    if parse_hex_rgb(hex) is .Some(val) { ui.Color.from_rgb(val, 0.28) } else { ui.Color.from_rgb(0x2c2c34, 1.0) }
+}
+
+fn label_fg(hex: view str) -> ui.Color {
+    if parse_hex_rgb(hex) is .Some(val) { ui.Color.from_rgb(val, 1.0) } else { ui.Color.from_rgb(0xd4d4d8, 1.0) }
+}

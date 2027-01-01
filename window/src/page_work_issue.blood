@@ -1,0 +1,139 @@
+/// Issue detail view and new issue form.
+namespace window
+
+fn draw_issue_detail(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let iss = w.issue
+    let edge = v.style(ui.Style { bg: .Some(wrgb(0x2a2a31)) })
+    let body_w = work_body_w(s)
+    let card = v.style(ui.Style { bg: .Some(wrgb(0x16161c)), border_w: 1.0, border: .Some(wrgb(0x2a2a31)), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let field_look = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(wrgb(0xfafafa)), caret_ink: .Some(wrgb(0xfafafa)),
+        bg: .Some(wrgb(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(wrgb(0x3a3a43)), pad: ui.Insets.xy(10.0, 6.0),
+    })
+    v.col("issue", ui.Box { h: .Fill }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 8.0 }) { mut v =>
+            v.button_styled("back", "Back", l.chip, .WorkAct(.BackToList))
+            draw_state_badge(if iss.state_cat.is_empty() { "open" } else { iss.state_cat }, false, mut v)
+            v.text("num", iss.display_key.clone(), l.small)
+            if w.editing_title {
+                v.field("title_in", "Issue title", w.edit_title_text, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look }, { move t => Msg.WorkAct(.EditTitleText(move t)) })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.SaveTitle))
+                v.button_styled("save_t", "Save", l.main_button, .WorkAct(.SaveTitle))
+                v.button_styled("cancel_t", "Cancel", l.chip, .WorkAct(.CancelEditTitle))
+            } else {
+                v.text_box("title", if iss.title.is_empty() { "Loading..." } else { iss.title.clone() }, .Fill, .Fixed(20.0), l.title)
+                if !iss.key.is_empty() { v.button_styled("edit_t", "Edit title", l.chip, .WorkAct(.StartEditTitle)) }
+            }
+            if !iss.url.is_empty() { v.button_styled("open", "Open", l.chip, .WorkAct(.OpenUrl(iss.url.clone()))) }
+            v.button_styled("chat", "Start a chat", l.button, .WorkAct(.StartIssueChat))
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+        // Issue actions bar
+        if !iss.key.is_empty() {
+            let bar = v.style(ui.Style { bg: .Some(wrgb(0x131318)) })
+            v.row("actions", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 8.0, style: bar }) { mut v =>
+                if !iss.author.is_empty() { v.text("auth", "Opened by ${iss.author}", l.small) }
+                if iss.assignees.len() > 0 { v.text("asgn", "Assigned: ${std.text.join(iss.assignees, ", ")}", l.small) }
+                for k in 0..iss.labels.len() { draw_label_pill(iss.labels[k], k, mut v) }
+                v.space()
+                if iss.state_cat == "closed" {
+                    v.button_styled("reopen", "Reopen issue", l.main_button, .WorkAct(.AskConfirm(.ReopenIssue)))
+                } else {
+                    v.button_styled("close", "Close issue", l.button, .WorkAct(.AskConfirm(.CloseIssue)))
+                }
+            }
+            v.rect("aline", ui.Box { h: .Fixed(1.0), style: edge })
+        }
+        if !w.action_busy.is_empty() || !w.action_err.is_empty() || !w.action_ok.is_empty() || !(w.confirm is .None) {
+            v.col("status", ui.Box { pad: ui.Insets.xy(16.0, 6.0), gap: 6.0 }) { mut v =>
+                draw_work_feedback(s, l, mut v)
+                draw_work_confirm(w.confirm, 0, iss.display_key, l, mut v)
+            }
+        }
+        v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 14.0), gap: 16.0 }) { mut v =>
+            v.col("desc", ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+                v.text("h", "Description", l.small)
+                if iss.body_laid.h > 0.0 {
+                    draw_laid_block("md", iss.body_laid, body_w - 28.0, mut v)
+                } else {
+                    v.text("empty", if w.loading_detail { "Loading..." } else { "No description." }, l.small)
+                }
+            }
+            draw_linked_chats(w.linked, l, mut v)
+            v.col("comments", ui.Box { w: .Fixed(body_w), gap: 10.0 }) { mut v =>
+                v.text("h", "Comments (${iss.comments.len()})", l.small)
+                if iss.comments.len() == 0 {
+                    v.text("empty", "No comments yet.", l.small)
+                }
+                for k in 0..iss.comments.len() {
+                    let cm = iss.comments[k]
+                    v.col_ix(k, ui.Box { w: .Fixed(body_w), style: card, gap: 6.0 }) { mut v =>
+                        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("who", if cm.author.is_empty() { "someone" } else { cm.author.clone() }, l.title)
+                            v.space()
+                            v.text("at", age_of(cm.created_at, w.observed_ms), l.small)
+                        }
+                        if cm.laid.h > 0.0 {
+                            draw_laid_block("cmd", cm.laid, body_w - 28.0, mut v)
+                        } else {
+                            v.text("b", cm.body.clone(), l.body)
+                        }
+                    }
+                }
+            }
+            v.col("new_comment", ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+                v.text("h", "Add a comment", l.small)
+                v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("cm_in", "Write a comment", w.comment_draft, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_look }, { move t => Msg.WorkAct(.CommentText(move t)) })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.SendComment))
+                    v.button_styled("send_cm", "Comment", l.main_button, .WorkAct(.SendComment))
+                }
+            }
+        }
+    }
+}
+
+fn draw_new_issue(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let field_look = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(wrgb(0xfafafa)), caret_ink: .Some(wrgb(0xfafafa)),
+        bg: .Some(wrgb(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(wrgb(0x3a3a43)), pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let width = std.num.clamp(work_main_w(s) - 48.0, 320.0, 680.0)
+    v.scroll("new_issue_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("new_issue", ui.Box { w: .Fixed(width), gap: 12.0 }) { mut v =>
+            v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.button_styled("back", "Back", l.chip, .WorkAct(.BackToList))
+                v.text("h", "New issue", l.title)
+            }
+            if !w.action_busy.is_empty() || !w.action_err.is_empty() {
+                draw_work_feedback(s, l, mut v)
+            }
+            if s.projects.len() > 1 {
+                v.col("proj", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("l", "Project", l.small)
+                    v.row("picks", ui.Box { gap: 6.0 }) { mut v =>
+                        for p in 0..s.projects.len() {
+                            let pid = s.projects[p].id.clone()
+                            v.button_styled("p_$p", s.projects[p].title.clone(), if w.new_project == pid { l.button } else { l.chip }, .WorkAct(.NewIssueProject(pid)))
+                        }
+                    }
+                }
+            }
+            v.text("tl", "Title", l.small)
+            v.field("title_in", "Short summary of the issue", w.new_title, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_look }, { move t => Msg.WorkAct(.NewIssueTitle(move t)) })
+            v.text("bl", "Description", l.small)
+            v.field("body_in", "What happened, or what should change?", w.new_body, ui.FieldSpec { w: .Fill, h: .Fixed(72.0), style: field_look }, { move t => Msg.WorkAct(.NewIssueBody(move t)) })
+            v.text("ll", "Labels (comma separated)", l.small)
+            v.field("labels_in", "bug, ui", w.new_labels, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_look }, { move t => Msg.WorkAct(.NewIssueLabels(move t)) })
+            v.text("al", "Assignees (comma separated)", l.small)
+            v.field("assign_in", "alice, bob", w.new_assignees, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_look }, { move t => Msg.WorkAct(.NewIssueAssignees(move t)) })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.SubmitNewIssue))
+            v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("create", "Create issue", l.main_button, .WorkAct(.SubmitNewIssue))
+                v.button_styled("cancel", "Cancel", l.button, .WorkAct(.BackToList))
+            }
+        }
+    }
+}

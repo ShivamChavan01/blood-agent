@@ -12,12 +12,14 @@ priv enum Inbox {
     Stop { thread: str },
     Forget { thread: str },
     List { cwd: str },
+    Launch { command: Vec<str>, env: Vec<str> },
     Close,
     From { id: u64, msg: Msg },
 }
 
 priv linear struct Launch {
     id: u64,
+    profile: Profile,
     words: Vec<str>,
     tx: std.sync.Sink<Inbox>,
 }
@@ -41,9 +43,9 @@ priv fn tell(tx: std.sync.Sink<Inbox>, id: u64, move msg: Msg) {
 }
 
 priv fn read_process(move launch: Launch) needs { std.sys.Process } {
-    let Launch { id, words, tx } = move launch
+    let Launch { id, profile, words, tx } = move launch
     try {
-        run_process(id, words, tx)?
+        run_process(id, profile, words, tx)?
     } catch {
         std.sys.IoError { kind, path } => {
             tell(tx, id, .Closed { message: "Couldn't run $path: $kind" })
@@ -52,7 +54,7 @@ priv fn read_process(move launch: Launch) needs { std.sys.Process } {
     std.sync.Sink.release(move tx)
 }
 
-priv fn run_process(id: u64, words: Vec<str>, tx: std.sync.Sink<Inbox>) needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn run_process(id: u64, profile: Profile, words: Vec<str>, tx: std.sync.Sink<Inbox>) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(words[0])
     for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
     let options = std.sys.SpawnOptions.piped()
@@ -62,7 +64,7 @@ priv fn run_process(id: u64, words: Vec<str>, tx: std.sync.Sink<Inbox>) needs { 
     let errors = std.bytes.Bytes.new()
     let message = ""
     try {
-        relay(id, mut child, mut errors, tx)?
+        relay(id, profile, mut child, mut errors, tx)?
         while child.read_stderr_within(mut errors, EXIT_WAIT_NS)? > 0 { keep_tail(mut errors) }
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -84,7 +86,7 @@ priv fn run_process(id: u64, words: Vec<str>, tx: std.sync.Sink<Inbox>) needs { 
     tell(tx, id, .Closed { message })
 }
 
-priv fn relay(id: u64, mut child: std.sys.IoChild, mut errors: std.bytes.Bytes, tx: std.sync.Sink<Inbox>) fails { std.sys.IoError } {
+priv fn relay(id: u64, profile: Profile, mut child: std.sys.IoChild, mut errors: std.bytes.Bytes, tx: std.sync.Sink<Inbox>) fails { std.sys.IoError } {
     let lines = LineBuffer.new(LINE_LIMIT)
     loop {
         lines.compact()
@@ -93,7 +95,7 @@ priv fn relay(id: u64, mut child: std.sys.IoChild, mut errors: std.bytes.Bytes, 
         while lines.next_line() is .Some(span) {
             let out: Vec<Msg> = []
             // One broken line must not lose the rest of the reply.
-            let _ = parsed(lines.line(span), mut out)
+            let _ = parsed(profile, lines.line(span), mut out)
             for msg in move out { tell(tx, id, msg) }
         }
         while take_errors(mut child, mut errors)? { keep_tail(mut errors) }
@@ -111,9 +113,9 @@ priv fn take_errors(mut child: std.sys.IoChild, mut errors: std.bytes.Bytes) -> 
     }
 }
 
-priv fn parsed(line: [u8], mut out: Vec<Msg>) -> bool {
+priv fn parsed(profile: Profile, line: [u8], mut out: Vec<Msg>) -> bool {
     try {
-        parse_line(line, mut out)?
+        parse_line_for(profile, line, mut out)?
         true
     } catch {
         std.json.Bad { .. } => false,

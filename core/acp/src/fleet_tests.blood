@@ -10,14 +10,20 @@ priv fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     fail std.sys.io(std.sys.IoKind.NotFound, "fake-acp.mjs")
 }
 
-priv fn config(name: str) -> (Config, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn config_for(profile: Profile, name: str) -> (Config, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let home = "/tmp/acp-test-${std.sys.Process.pid()}-$name-${std.sys.Clock.now()}"
     std.sys.Fs.make_dir_all(home)?
-    let c = Config.new()
+    let spec = agent_spec(profile)
+    let c = Config.for_profile(profile)
     c.command = ["node", fixture()?]
     c.args = []
-    c.env = ["FAKE_ACP_HOME=$home"]
+    let agent_name = if spec.driver == "githubCopilot" { "copilot" } else { spec.driver.clone() }
+    c.env = ["FAKE_ACP_HOME=$home", "FAKE_ACP_AGENT=$agent_name"]
     (c.clone(), home.clone())
+}
+
+priv fn config(name: str) -> (Config, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    config_for(.Antigravity, name)?
 }
 
 priv fn short(item: str) -> str {
@@ -59,9 +65,10 @@ priv fn next(events: std.sync.Channel<shape.Event>) -> Option<Seen> {
             .Ok(event) => match event {
                 .Agent { thread, event: e, .. } => return .Some(Seen { thread: thread.clone(), line: line_of(e) }),
                 .Models { driver, options, problem } => {
-                    assert driver == "antigravity"
                     if !problem.is_empty() { return .Some(Seen { thread: "", line: "models problem $problem" }) }
-                    assert options.contains("\"model\"")
+                    if driver == "antigravity" || driver == "cursor" || driver == "opencode" || driver == "githubCopilot" {
+                        assert options.contains("\"model\"")
+                    }
                 },
                 _ => return .None,
             },
@@ -426,5 +433,224 @@ test "models are listed without a message, and a signed-out agent says so" {
         let got = until(later, "models problem")
         assert std.text.join(got, "|") == "models problem $ANTIGRAVITY_SIGN_IN_MSG"
         Fleet.close(move out)
+    }
+}
+
+priv fn session_id_of(text: str) -> str {
+    try {
+        let at = text.find("started ")? + "started ".len()
+        let tail = text[at..text.len()].clone()
+        tail.split("\n")[0].trim()
+    } catch {
+        std.NotFound => "",
+    }
+}
+
+test "cursor agent: start, options, approval, full-access form question, stop, resume, lost session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config_for(.Cursor, "cursor")?
+        cfg.idle_ms = 80
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+
+        let s = spec("c1", ".", "approval-required")
+        s.model = "composer-2.5"
+        s.effort = "high"
+        s.options = r#"[{"id":"context_window","value":"1m"},{"id":"fast_mode","value":true}]"#
+        fleet.say(s, "args")
+        let t1 = turn(events)
+        let sid = session_id_of(t1)
+        assert !sid.is_empty()
+        assert t1.contains(r#""agent":"cursor""#)
+        assert t1.contains(r#""mode":"agent""#)
+        assert t1.contains(r#""model":"composer-2.5""#)
+        assert t1.contains(r#""effort":"high""#)
+        assert t1.contains(r#""contextWindow":"1m""#)
+        assert t1.contains(r#""fastMode":true"#)
+
+        fleet.say(spec("c1", ".", "approval-required"), "approve")
+        let a = until(events, "asked")
+        assert a[a.len() - 1].contains("Bash")
+        fleet.answer("c1", request_of(a[a.len() - 1]), true, "")
+        assert turn(events).contains("outcome=selected:once")
+
+        // In full-access, tool permissions auto-approve but questions still reach the person.
+        fleet.say(spec("c1", ".", "full-access"), "approve")
+        assert turn(events).contains("outcome=selected:once")
+        fleet.say(spec("c1", ".", "full-access"), "form")
+        let q = until(events, "asked")
+        let q_line = q[q.len() - 1].clone()
+        assert q_line.contains("AskUserQuestion")
+        fleet.answer("c1", request_of(q_line), true, r#"{"Colour?":"green","Sure?":"true"}"#)
+        let q_out = turn(events)
+        assert q_out.contains(r#""action":"accept""#)
+        assert q_out.contains(r#""color":"green""#)
+        assert q_out.contains(r#""confirm":true"#)
+
+        fleet.say(spec("c1", ".", "approval-required"), "stop")
+        let _ = until(events, "text")
+        fleet.stop("c1")
+        assert turn(events).contains("finished interrupted")
+
+        pause(250)
+        fleet.say(spec("c1", ".", "approval-required"), "args")
+        assert turn(events).contains(r#""how":"resume""#)
+
+        let lost_spec = spec("c-lost", ".", "approval-required")
+        lost_spec.resume = "sess-does-not-exist"
+        fleet.say(lost_spec, "hello")
+        assert turn(events).contains(shape.LOST)
+        Fleet.close(move fleet)
+    }
+}
+
+test "opencode agent: mode via configOptions, approval, full-access form question, stop, resume, -32603 lost session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config_for(.OpenCode, "opencode")?
+        cfg.idle_ms = 80
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+
+        let s = spec("o1", ".", "plan")
+        s.model = "opencode/deepseek-v4.1-flash-free"
+        fleet.say(s, "args")
+        let t1 = turn(events)
+        assert t1.contains(r#""agent":"opencode""#)
+        assert t1.contains(r#""mode":"plan""#)
+        assert t1.contains(r#""modeVia":"set_config_option""#)
+        assert t1.contains(r#""model":"opencode/deepseek-v4.1-flash-free""#)
+
+        fleet.say(spec("o1", ".", "approval-required"), "approve")
+        let a = until(events, "asked")
+        assert a[a.len() - 1].contains("Bash")
+        fleet.answer("o1", request_of(a[a.len() - 1]), true, "")
+        assert turn(events).contains("outcome=selected:once")
+
+        fleet.say(spec("o1", ".", "full-access"), "approve")
+        assert turn(events).contains("outcome=selected:once")
+        fleet.say(spec("o1", ".", "full-access"), "form")
+        let q = until(events, "asked")
+        fleet.answer("o1", request_of(q[q.len() - 1]), true, r#"{"Colour?":"red"}"#)
+        assert turn(events).contains(r#""color":"red""#)
+
+        fleet.say(spec("o1", ".", "approval-required"), "stop")
+        let _ = until(events, "text")
+        fleet.stop("o1")
+        assert turn(events).contains("finished interrupted")
+
+        pause(250)
+        fleet.say(spec("o1", ".", "approval-required"), "args")
+        assert turn(events).contains(r#""how":"resume""#)
+
+        // Real OpenCode 1.19.6 returns -32603 with data.service == "session" on missing resume.
+        let lost_spec = spec("o-lost", ".", "approval-required")
+        lost_spec.resume = "ses-missing-123"
+        fleet.say(lost_spec, "hello")
+        assert turn(events).contains(shape.LOST)
+        Fleet.close(move fleet)
+    }
+}
+
+test "copilot agent: explicit model/effort sync (#5363), assistant.idle settle (#5293), approval, form, stop, resume, lost session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config_for(.Copilot, "copilot")?
+        cfg.idle_ms = 80
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+
+        // Matches session/new default `claude-sonnet-5.5` and `medium`: must still write both once.
+        let s = spec("p1", ".", "approval-required")
+        s.model = "claude-sonnet-5.5"
+        fleet.say(s, "args")
+        let t1 = turn(events)
+        assert t1.contains(r#""agent":"copilot""#)
+        assert t1.contains(r#""model=claude-sonnet-5.5""#)
+        assert t1.contains(r#""reasoning_effort=medium""#)
+
+        // Stale idle and subagent idle ignored; root idle finishes turn while prompt stays open.
+        fleet.say(spec("p1", ".", "approval-required"), "asyncidle")
+        let idle_out = turn(events)
+        assert idle_out.contains("copilot-ok")
+        assert idle_out.contains("finished completed")
+
+        fleet.say(spec("p1", ".", "approval-required"), "approve")
+        let a = until(events, "asked")
+        fleet.answer("p1", request_of(a[a.len() - 1]), true, "")
+        assert turn(events).contains("outcome=selected:once")
+
+        fleet.say(spec("p1", ".", "full-access"), "form")
+        let q = until(events, "asked")
+        fleet.answer("p1", request_of(q[q.len() - 1]), true, r#"{"Colour?":"green"}"#)
+        assert turn(events).contains(r#""color":"green""#)
+
+        fleet.say(spec("p1", ".", "approval-required"), "stop")
+        let _ = until(events, "text")
+        fleet.stop("p1")
+        assert turn(events).contains("finished interrupted")
+
+        pause(250)
+        fleet.say(spec("p1", ".", "approval-required"), "args")
+        assert turn(events).contains(r#""how":"resume""#)
+
+        let lost_spec = spec("p-lost", ".", "approval-required")
+        lost_spec.resume = "sess-missing-copilot"
+        fleet.say(lost_spec, "hello")
+        assert turn(events).contains(shape.LOST)
+        Fleet.close(move fleet)
+    }
+}
+
+test "MultiFleet runs multiple drivers concurrently and switches drivers in one chat" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (c_agy, _h1) = config_for(.Antigravity, "mf-agy")?
+        let (c_cur, _h2) = config_for(.Cursor, "mf-cur")?
+        let (c_oc, _h3) = config_for(.OpenCode, "mf-oc")?
+        let (c_cp, _h4) = config_for(.Copilot, "mf-cp")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let mf = MultiFleet.new([c_agy, c_cur, c_oc, c_cp], events.sink())
+
+        mf.say("antigravity", spec("shared", ".", "approval-required"), "hello")
+        assert turn(events).contains("agent=antigravity")
+
+        // Same thread switches to OpenCode, then Cursor, while Copilot runs concurrently.
+        mf.say("opencode", spec("shared", ".", "approval-required"), "hello")
+        assert turn(events).contains("agent=opencode")
+
+        mf.say("cursor", spec("shared", ".", "approval-required"), "slow C")
+        mf.say("githubCopilot", spec("other", ".", "approval-required"), "slow P")
+        let done_c = false
+        let done_p = false
+        while !done_c || !done_p {
+            let .Some(seen) = next(events) else { assert false; break }
+            if seen.line.starts_with("finished completed") {
+                if seen.thread == "shared" { done_c = true }
+                if seen.thread == "other" { done_p = true }
+            }
+        }
+        MultiFleet.close(move mf)
+    }
+}
+
+test "another program is used for the next message, with the words that make it speak ACP" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (cfg, _home) = config("launch")?
+        let events = std.sync.Channel.unbounded<shape.Event>()
+        defer std.sync.Channel.release(move events)
+        let fleet = open(cfg, events)?
+        fleet.say(spec("t1", ".", "approval-required"), "args")
+        let first = turn(events)
+        let env: Vec<str> = cfg.env.clone()
+        env.push("MORE=1")
+        fleet.set_launch(cfg.command, env)
+        pause(200)
+        fleet.say(spec("t1", ".", "approval-required"), "args")
+        let second = turn(events)
+        assert digits_after(second, "\"pid\":") != digits_after(first, "\"pid\":")
+        assert second.contains(r#""how":"resume""#)
+        Fleet.close(move fleet)
     }
 }

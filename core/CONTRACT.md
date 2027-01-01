@@ -19,6 +19,10 @@ other threads and sends an event back. Never block the owner.
 | `work` | Git and files |
 | `codex` | Runs Codex, with the same calls as `agent` (stage 2) |
 | `term` | Terminals (stage 2) |
+| `acp` | Runs Antigravity, Grok Build, OpenCode and GitHub Copilot, which speak one language |
+| `hosts` | Pull requests, issues and repositories on GitHub, through `gh` |
+| `usage` | What the agents used, and how this computer and the core are doing |
+| `tasks` | Scheduled tasks: when one is due, and what came of it |
 | `app` | Joins them. The lead writes this |
 
 Packages don't depend on each other, only on `shape`. Edit only your own package.

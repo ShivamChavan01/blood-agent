@@ -1,0 +1,375 @@
+/// Worktree cleanup. A folder is removed only when it sits in the core's own
+/// worktrees directory, no chat that isn't archived still uses it, and Git shows
+/// neither uncommitted nor unpushed work.
+namespace work
+
+const DAY_MS: i64 = 86_400_000
+/// A worktree can exist before its chat names it, and a chat may just have been put away.
+const GRACE_MS: i64 = 3_600_000
+const REPORT_LIMIT: u64 = 200u64
+
+struct Rules {
+    after_days: Option<u64>,
+    settled_days: Option<u64>,
+    on_merge: bool,
+    on_delete: bool,
+    unchanged: bool,
+}
+
+struct Occupant {
+    path: str,
+    id: str,
+    title: str,
+    archived: bool,
+    deleted: bool,
+    settled: bool,
+    settled_at: str,
+    updated_at: str,
+}
+
+/// Last report, or a fresh look that does not delete.
+pub fn cleanup_report(root: str, occupancy: str, settings: str, trigger: str, now_ms: i64, remove: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started = iso_ms(now_ms)
+    let rules = read_rules(settings)
+    let people = read_occupants(occupancy)
+    let entries: Vec<str> = []
+    let removed: u64 = 0u64
+    let kept: u64 = 0u64
+    let failed: u64 = 0u64
+    let freed: u64 = 0u64
+    let omitted: u64 = 0u64
+    let folders = list_dirs(root)
+    for i in 0u64..folders.len() {
+        let path = folders[i]
+        let (outcome, reason, bytes) = consider(root, path, people, rules, now_ms, remove)
+        if outcome == "removed" { removed += 1u64; freed += bytes }
+        else if outcome == "failed" { failed += 1u64 }
+        else { kept += 1u64 }
+        if entries.len() < REPORT_LIMIT {
+            entries.push(entry_json(path, people, outcome, reason, bytes))
+        } else {
+            omitted += 1u64
+        }
+    }
+    let finished = iso_ms(std.sys.Clock.wall().ns / 1_000_000i64)
+    "{\"trigger\":${std.json.encode(trigger)},\"startedAt\":\"$started\",\"finishedAt\":\"$finished\",\"entries\":[${std.text.join(entries, ",")}],\"counts\":{\"removed\":$removed,\"kept\":$kept,\"failed\":$failed},\"omittedCount\":$omitted,\"bytesFreed\":$freed}"
+}
+
+fn consider(root: str, path: str, people: Vec<Occupant>, rules: Rules, now_ms: i64, remove: bool) -> (str, str, u64) needs { std.sys.Fs, std.sys.Process } {
+    let why = must_keep(root, path, people, now_ms)
+    if !why.is_empty() { return ("kept", why, 0u64) }
+    let due = due_reason(path, people, rules, now_ms)
+    if due.is_empty() { return ("kept", "no rules apply", 0u64) }
+    if !remove { return ("kept", due, folder_bytes(path)) }
+    match drop_worktree(path) {
+        .Ok(bytes) => ("removed", due, bytes),
+        .Err(why) => ("failed", why, 0u64),
+    }
+}
+
+/// Why this folder must stay, from the occupancy JSON the chats provide.
+pub fn keep_reason(root: str, path: str, occupancy: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Process } {
+    must_keep(root, path, read_occupants(occupancy), now_ms)
+}
+
+/// Why this folder must stay, or "" when the safety checks pass. Anything that can't be checked stays.
+fn must_keep(root: str, path: str, people: Vec<Occupant>, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Process } {
+    if is_link(path) { return "worktree is a symbolic link" }
+    let real_root = resolve_or(root)
+    let real = resolve_or(path)
+    if real == real_root || !inside(real_root, real) { return "outside the core's worktree folder" }
+    if !is_worktree(path) { return "isn't a Git worktree" }
+    if people_for(people, path) == 0u64 { return "No thread uses this worktree" }
+    for i in 0u64..people.len() {
+        if people[i].deleted || people[i].archived { continue }
+        if same_path(people[i].path, path) || inside(real, resolve_or(people[i].path)) { return "a chat that isn't archived still uses it" }
+    }
+    let used = std.num.max(last_used(path, people), folder_mtime(path))
+    if used == 0i64 || now_ms - used < GRACE_MS { return "used less than an hour ago" }
+    if dirty(path) { return "has uncommitted changes" }
+    if unpushed(path) { return "has unpushed work" }
+    if holds_repo(path) { return "contains a nested Git repository" }
+    ""
+}
+
+fn due_reason(path: str, people: Vec<Occupant>, rules: Rules, now_ms: i64) -> str needs { std.sys.Process } {
+    // Every chat that names it is archived or deleted here: must_keep has checked.
+    let archived = false
+    let settled_at = 0i64
+    for i in 0u64..people.len() {
+        if !same_path(people[i].path, path) || people[i].deleted { continue }
+        archived = true
+        if people[i].settled { settled_at = std.num.max(settled_at, parse_ms(people[i].settled_at)) }
+    }
+    if !archived { return if rules.on_delete { "thread was deleted" } else { "" } }
+    let idle = now_ms - last_used(path, people)
+    if rules.after_days is .Some(days) && last_used(path, people) > 0i64 && idle >= days.to_i64() * DAY_MS { return "inactive for $days days" }
+    if rules.settled_days is .Some(days) && settled_at > 0i64 && now_ms - settled_at >= days.to_i64() * DAY_MS { return "settled for $days days" }
+    if (rules.on_merge || rules.unchanged) && on_default(path) { return "work is on the default branch" }
+    ""
+}
+
+/// When a chat last changed in this folder.
+fn last_used(path: str, people: Vec<Occupant>) -> i64 {
+    let last = 0i64
+    for i in 0u64..people.len() {
+        if same_path(people[i].path, path) { last = std.num.max(last, parse_ms(people[i].updated_at)) }
+    }
+    last
+}
+
+/// Nothing in this worktree is missing from the default branch.
+fn on_default(path: str) -> bool needs { std.sys.Process } {
+    let base = default_branch(path)
+    for name in ["origin/$base", base] {
+        let out = try run_git_raw(path, "", true, [], ["merge-base", "--is-ancestor", "HEAD", name.clone()], 4_096u64)
+        if out is .Ok(o) && o.status is .Code(0) { return true }
+    }
+    false
+}
+
+fn people_for(people: Vec<Occupant>, path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..people.len() { if same_path(people[i].path, path) { n += 1u64 } }
+    n
+}
+
+fn dirty(path: str) -> bool needs { std.sys.Process } {
+    let out = try run_git_raw(path, "", true, [], ["status", "--porcelain"], 65_536u64)
+    match out {
+        .Ok(o) => !(o.status is .Code(0)) || o.stdout.len() > 0u64,
+        .Err(_) => true,
+    }
+}
+
+fn unpushed(path: str) -> bool needs { std.sys.Process } {
+    let remotes = try run_git_raw(path, "", true, [], ["remote"], 4_096u64)
+    let has_remote = match remotes {
+        .Ok(o) if o.status is .Code(0) => o.stdout.len() > 0u64,
+        _ => return true,
+    }
+    if has_remote {
+        let out = try run_git_raw(path, "", true, [], ["rev-list", "--count", "HEAD", "--not", "--remotes"], 4_096u64)
+        match out {
+            .Ok(o) => !(o.status is .Code(0)) || (std.num.parse_u64(std.sys.decode_utf8_lossy(o.stdout).trim()) ?? 1u64) > 0u64,
+            .Err(_) => true,
+        }
+    } else {
+        let head = try run_git_raw(path, "", true, [], ["rev-parse", "--abbrev-ref", "HEAD"], 4_096u64)
+        let branch = match head {
+            .Ok(o) => std.sys.decode_utf8_lossy(o.stdout).trim(),
+            .Err(_) => return true,
+        }
+        let base = default_branch(path)
+        if base.is_empty() || branch == base { return false }
+        let out = try run_git_raw(path, "", true, [], ["rev-list", "--count", "$base..HEAD"], 4_096u64)
+        match out {
+            .Ok(o) => !(o.status is .Code(0)) || (std.num.parse_u64(std.sys.decode_utf8_lossy(o.stdout).trim()) ?? 1u64) > 0u64,
+            .Err(_) => true,
+        }
+    }
+}
+
+fn default_branch(path: str) -> str needs { std.sys.Process } {
+    let out = try run_git_raw(path, "", true, [], ["rev-parse", "--abbrev-ref", "origin/HEAD"], 4_096u64)
+    match out {
+        .Ok(o) if o.status is .Code(0) => {
+            let name = std.sys.decode_utf8_lossy(o.stdout).trim()
+            if name.starts_with("origin/") { name[7u64..name.len()].clone() } else { name }
+        },
+        _ => {
+            let main = try run_git_raw(path, "", true, [], ["show-ref", "--verify", "--quiet", "refs/heads/main"], 256u64)
+            if main is .Ok(o) && o.status is .Code(0) { "main" } else { "master" }
+        },
+    }
+}
+
+fn drop_worktree(path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    let bytes = folder_bytes(path)
+    let repo_opt = try find_repo(path)
+    let .Ok(.Some(repo)) = repo_opt else { return .Err("not a git worktree") }
+    let out = try run_git_raw(repo.root, "", false, [], ["worktree", "remove", "--", path.clone()], 65_536u64)
+    match out {
+        .Ok(o) if o.status is .Code(0) => .Ok(bytes),
+        .Ok(o) => .Err(std.sys.decode_utf8_lossy(o.stderr).trim()),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// Worktrees sit at ROOT/NAME or ROOT/REPOSITORY/NAME.
+fn list_dirs(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    find_trees(root, 0u64, mut out)
+    out
+}
+
+fn find_trees(folder: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? return
+    for i in 0u64..entries.len() {
+        if !(entries[i].kind is std.sys.FileKind.Dir) { continue }
+        let child = std.path.join(folder, entries[i].name)
+        if std.sys.Fs.exists(std.path.join(child, ".git")) ?? true { out.push(child) }
+        else if depth < 1u64 { find_trees(child, depth + 1u64, mut out) }
+    }
+}
+
+/// A linked worktree has a `.git` file. A checkout of its own has a folder there, and is never removed.
+fn is_worktree(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(std.path.join(path, ".git"))
+    st is .Ok(info) && info.kind is std.sys.FileKind.File
+}
+
+/// Git doesn't report ignored repositories inside a worktree, and would delete them with it.
+fn holds_repo(path: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) ?? return true
+    for i in 0u64..entries.len() {
+        if !(entries[i].kind is std.sys.FileKind.Dir) { continue }
+        let child = std.path.join(path, entries[i].name)
+        if std.sys.Fs.exists(std.path.join(child, ".git")) ?? true { return true }
+        if holds_repo(child) { return true }
+    }
+    false
+}
+
+fn folder_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    walk_bytes(path, mut n)
+    n
+}
+
+fn walk_bytes(path: str, mut n: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) ?? return
+    for i in 0u64..entries.len() {
+        let child = std.path.join(path, entries[i].name)
+        if entries[i].kind is std.sys.FileKind.Dir { walk_bytes(child, mut n) }
+        else {
+            let st = try std.sys.Fs.lstat(child)
+            if st is .Ok(info) { n += info.len }
+        }
+    }
+}
+
+fn folder_mtime(path: str) -> i64 needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(info) { info.modified.ns / 1_000_000i64 } else { 0i64 }
+}
+
+fn resolve_or(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+fn inside(root: str, path: str) -> bool {
+    path == root || path.starts_with("$root/")
+}
+
+fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    st is .Ok(info) && info.kind is std.sys.FileKind.Symlink
+}
+
+fn same_path(a: str, b: str) -> bool { trim_slash(a) == trim_slash(b) }
+
+fn trim_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    path[0u64..end].clone()
+}
+
+fn read_rules(settings: str) -> Rules {
+    let raw = field_raw(settings, "storageCleanup")
+    let src = if raw.starts_with("{") { raw } else { settings.clone() }
+    Rules {
+        after_days: opt_days(src, "worktreeAfterDays"),
+        settled_days: opt_days(src, "worktreeSettledAfterDays"),
+        on_merge: field_raw(src, "worktreeOnMerge") == "true",
+        on_delete: field_raw(src, "worktreeOnDelete") == "true",
+        unchanged: field_raw(src, "worktreeUnchanged") == "true",
+    }
+}
+
+fn opt_days(json: str, name: str) -> Option<u64> {
+    let raw = field_raw(json, name)
+    if raw.is_empty() || raw == "null" { return .None }
+    .Some(std.num.parse_u64(raw) ?? 0u64)
+}
+
+fn read_occupants(json: str) -> Vec<Occupant> {
+    let out: Vec<Occupant> = []
+    let bytes = std.bytes.of_str(json)
+    let parsed: Option<Vec<Occupant>> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let rows: Vec<Occupant> = []
+        while c.next_elem()? is .Some(one) {
+            let text = std.text.from_utf8_slice(one.raw()?)?
+            let archived = field_raw(text, "archivedAt")
+            rows.push(Occupant {
+                path: field_str(text, "path"),
+                id: field_str(text, "id"),
+                title: field_str(text, "title"),
+                archived: !archived.is_empty() && archived != "null",
+                deleted: field_raw(text, "deleted") == "true",
+                settled: field_raw(text, "settled") == "true",
+                settled_at: field_str(text, "settledAt"),
+                updated_at: field_str(text, "updatedAt"),
+            })
+        }
+        rows
+    }
+    parsed ?? out
+}
+
+fn field_str(json: str, name: str) -> str {
+    let raw = field_raw(json, name)
+    if raw.starts_with("\"") {
+        let text: Option<str> = try { .Some(std.json.Cursor.new(raw).as_str()?) } catch { _ => .None }
+        return text ?? ""
+    }
+    if raw == "null" { "" } else { raw }
+}
+
+fn entry_json(path: str, people: Vec<Occupant>, outcome: str, reason: str, bytes: u64) -> str {
+    let id = "null"
+    let title = "null"
+    for i in 0u64..people.len() {
+        if same_path(people[i].path, path) {
+            id = std.json.encode(people[i].id)
+            title = std.json.encode(people[i].title)
+            break
+        }
+    }
+    "{\"kind\":\"worktree\",\"outcome\":${std.json.encode(outcome)},\"reason\":${std.json.encode(reason)},\"path\":${std.json.encode(path)},\"projectPath\":null,\"threadId\":$id,\"threadTitle\":$title,\"bytes\":$bytes,\"files\":null}"
+}
+
+fn field_raw(json: str, name: str) -> str {
+    let raw: Option<str> = try { .Some(std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?)) } catch { _ => .None }
+    (raw ?? "").trim()
+}
+
+fn parse_ms(at: str) -> i64 {
+    if at.is_empty() { return 0i64 }
+    try { std.time.parse_rfc3339(at)?.ns / 1_000_000i64 } catch { _ => 0i64 }
+}
+
+fn iso_ms(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+/// Pull the default branch only when the checkout is clean, on that branch, and behind.
+pub fn auto_pull(cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let look = try look(cwd)
+    let .Ok(body) = look else { return "not-a-repository" }
+    if !body.contains("\"isRepo\":true") { return "not-a-repository" }
+    if !body.contains("\"isDefaultRef\":true") { return "not-on-default-branch" }
+    if body.contains("\"hasWorkingTreeChanges\":true") { return "working-tree-changes" }
+    if body.contains("\"hasUpstream\":false") { return "no-upstream" }
+    if !ahead_zero(body) { return "local-commits" }
+    if behind_zero(body) { return "up-to-date" }
+    let pulled = try pull("{\"cwd\":${std.json.encode(cwd)}}")
+    match pulled {
+        .Ok(_) => "pulled",
+        .Err(e) => e.message,
+    }
+}
+
+fn ahead_zero(body: str) -> bool { body.contains("\"aheadCount\":0") }
+fn behind_zero(body: str) -> bool { body.contains("\"behindCount\":0") }

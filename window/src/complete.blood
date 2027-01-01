@@ -1,0 +1,273 @@
+/// Message box helpers: `@` file completion, `/` agent slash commands, and Up/Down history.
+namespace window
+
+struct SlashCmd {
+    driver: str,
+    name: str,
+    desc: str,
+    hint: str = "",
+}
+
+struct FileHit {
+    path: str,
+    kind: str,
+}
+
+enum CompMsg {
+    Pick(u64),
+    Move(i64),
+    Close,
+    Accept,
+}
+
+struct CompState {
+    commands: Vec<SlashCmd> = [],
+    /// Currently active trigger: 0 = none, '@' or '/'.
+    kind: u8 = 0,
+    start: u64 = 0,
+    query: str = "",
+    files: Vec<FileHit> = [],
+    file_req: u64 = 0,
+    sel: u64 = 0,
+    dismissed_at: u64 = 999_999,
+    history: Vec<str> = [],
+    /// Index into `history` while recalling past messages, or None when typing fresh.
+    hist_idx: Option<u64> = .None,
+}
+
+struct CompRow {
+    label: str,
+    detail: str,
+    insert: str,
+}
+
+/// Finds an `@file` or `/command` token immediately before `caret`.
+fn find_trigger(text: view str, caret: u64) -> Option<(u8, u64, str)> {
+    let n = std.num.min(caret, text.len())
+    if n == 0 { return .None }
+    let b: [u8] = text
+    let i = n
+    while i > 0 {
+        let c = b[i - 1]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { break }
+        i -= 1
+    }
+    if i >= n { return .None }
+    let sigil = b[i]
+    if sigil == '/' && i == 0 {
+        return .Some(('/', i, text[i + 1..n].clone()))
+    }
+    if sigil == '@' {
+        return .Some(('@', i, text[i + 1..n].clone()))
+    }
+    .None
+}
+
+fn CompState.clear_popup(mut c: CompState) {
+    c.kind = 0
+    c.query = ""
+    c.sel = 0
+    c.files = []
+    c.file_req = 0
+}
+
+fn CompState.remember(mut c: CompState, text: view str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    if c.history.len() > 0 && c.history[c.history.len() - 1] == t {
+        c.hist_idx = .None
+        return
+    }
+    if c.history.len() >= 50 { let _ = try c.history.remove(0) }
+    c.history.push(t)
+    c.hist_idx = .None
+}
+
+fn State.comp_rows(s: State) -> Vec<CompRow> {
+    let out: Vec<CompRow> = []
+    if s.comp.kind == '/' {
+        let q = lower_ascii(s.comp.query)
+        for cmd in s.comp.commands {
+            if cmd.driver != s.choice.driver { continue }
+            if !q.is_empty() && !lower_ascii(cmd.name).contains(q) && !lower_ascii(cmd.desc).contains(q) { continue }
+            out.push(CompRow {
+                label: "/${cmd.name}",
+                detail: if cmd.hint.is_empty() { cmd.desc.clone() } else { cmd.hint.clone() },
+                insert: "/${cmd.name} ",
+            })
+            if out.len() >= 20 { break }
+        }
+    } else if s.comp.kind == '@' {
+        for f in s.comp.files {
+            let label = if f.kind == "directory" { "${f.path}/" } else { f.path.clone() }
+            out.push(CompRow {
+                label: label.clone(),
+                detail: if f.kind == "directory" { "folder" } else { "" },
+                insert: "@$label ",
+            })
+            if out.len() >= 20 { break }
+        }
+    }
+    out
+}
+
+fn State.comp_h(s: State) -> f32 {
+    let n = s.comp_rows().len()
+    if n == 0 { 0.0 } else { std.num.min(n, 6).to_f32() * 32.0 + 12.0 }
+}
+
+fn State.active_cwd(s: State) -> str {
+    let pid = s.home()
+    if pid.is_empty() { return "" }
+    if s.project_by_id(pid) is .Some(i) { return s.projects[i].root.clone() }
+    ""
+}
+
+fn State.update_completion(mut s: State) {
+    let found = find_trigger(s.draft.text, s.draft.caret)
+    let .Some((sigil, start, query)) = found else {
+        s.comp.clear_popup()
+        s.comp.dismissed_at = 999_999
+        return
+    }
+    if s.comp.dismissed_at == start {
+        s.comp.kind = 0
+        return
+    }
+    let changed = s.comp.kind != sigil || s.comp.query != query || s.comp.start != start
+    s.comp.kind = sigil
+    s.comp.start = start
+    s.comp.query = query.clone()
+    if changed { s.comp.sel = 0 }
+    if sigil == '@' && changed {
+        let cwd = s.active_cwd()
+        if !cwd.is_empty() {
+            let payload = "{\"cwd\":${std.json.encode(cwd)},\"query\":${std.json.encode(query)},\"limit\":20}"
+            let of = s.order("projects.searchEntries", payload)
+            s.comp.file_req = of
+            s.jobs.insert(of, .Entries)
+        }
+    }
+}
+
+fn State.take_file_entries(mut s: State, of: u64, value: str) {
+    if of != s.comp.file_req { return }
+    let out: Vec<FileHit> = []
+    let bytes = std.bytes.of_str(value)
+    let _ = try {
+        let entries = std.json.Cursor.new(bytes.view_of()).field("entries")?
+        while entries.next_elem()? is .Some(e) {
+            let path = e.str_or("path", "")?
+            if path.is_empty() { continue }
+            out.push(FileHit { path, kind: e.str_or("kind", "file")? })
+        }
+    }
+    s.comp.files = out
+    if s.comp.sel >= s.comp.files.len() { s.comp.sel = 0 }
+}
+
+fn State.comp_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs { ui.WindowHost } {
+    if mods.cmd || mods.ctrl || mods.opt { return false }
+    let rows = s.comp_rows()
+    if rows.len() > 0 {
+        if key is .Up { s.on_comp(.Move(-1)); return true }
+        if key is .Down { s.on_comp(.Move(1)); return true }
+        if key is .Enter || key is .Tab { s.on_comp(.Accept); return true }
+        if key is .Escape { s.on_comp(.Close); return true }
+    }
+    // Recall sent messages with Up/Down when the box is empty or already browsing history.
+    if key is .Up && s.comp.history.len() > 0 && (s.draft.text.is_empty() || s.comp.hist_idx.is_some()) {
+        let next = match s.comp.hist_idx {
+            .None => s.comp.history.len() - 1,
+            .Some(i) => if i == 0 { 0 } else { i - 1 },
+        }
+        s.comp.hist_idx = .Some(next)
+        let recalled = s.comp.history[next].clone()
+        s.draft.set(recalled, mut s.ruler)
+        s.grown()
+        return true
+    }
+    if key is .Down && s.comp.hist_idx is .Some(i) {
+        if i + 1 < s.comp.history.len() {
+            s.comp.hist_idx = .Some(i + 1)
+            let recalled = s.comp.history[i + 1].clone()
+            s.draft.set(recalled, mut s.ruler)
+        } else {
+            s.comp.hist_idx = .None
+            s.draft.set("", mut s.ruler)
+        }
+        s.grown()
+        return true
+    }
+    false
+}
+
+fn State.on_comp(mut s: State, move msg: CompMsg) needs { ui.WindowHost } {
+    match move msg {
+        .Close => {
+            s.comp.dismissed_at = s.comp.start
+            s.comp.clear_popup()
+        }
+        .Move(delta) => {
+            let n = s.comp_rows().len()
+            if n == 0 { s.comp.sel = 0; return }
+            let next = ((s.comp.sel.to_i64() + delta) % n.to_i64() + n.to_i64()) % n.to_i64()
+            s.comp.sel = next.to_u64()
+        }
+        .Pick(idx) => {
+            s.comp.sel = idx
+            s.accept_comp()
+        }
+        .Accept => s.accept_comp()
+    }
+}
+
+priv fn State.accept_comp(mut s: State) needs { ui.WindowHost } {
+    let rows = s.comp_rows()
+    if s.comp.sel >= rows.len() { return }
+    let insert = rows[s.comp.sel].insert.clone()
+    let start = std.num.min(s.comp.start, s.draft.text.len())
+    let caret = std.num.min(s.draft.caret, s.draft.text.len())
+    s.draft.anchor = start
+    s.draft.caret = caret
+    s.draft.type(insert, mut s.ruler)
+    s.comp.clear_popup()
+    s.grown()
+}
+
+fn draw_comp_popup(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let rows = s.comp_rows()
+    if rows.len() == 0 { return }
+    let high = s.comp_h()
+    v.col("comp_wrap", ui.Box { w: .Fixed(s.chat_w), h: .Fixed(high), pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+        v.scroll("comp_list", ui.Box { h: .Fixed(high - 4.0), style: l.panel }) { mut v =>
+            for i in 0..rows.len() {
+                let on = i == s.comp.sel
+                v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: if on { l.row_on } else { l.row } }) { mut v =>
+                    v.on_click(.CompAct(.Pick(i)))
+                    v.text("n", rows[i].label, l.body)
+                    if !rows[i].detail.is_empty() {
+                        v.text_box("d", rows[i].detail, .Fill, .Fixed(18.0), l.small)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses `slashCommands` from one provider object in `subscribeServerConfig`.
+fn read_slash_commands(p: std.json.Cursor, driver: view str, mut out: Vec<SlashCmd>) fails { std.json.Bad } {
+    let .Some(list) = p.get_field("slashCommands")? else { return }
+    if list.kind()? != .Array { return }
+    let cmds = list
+    while cmds.next_elem()? is .Some(c) {
+        let name = c.str_or("name", "")?
+        if name.is_empty() { continue }
+        let desc = c.str_or("description", "")?
+        let hint = ""
+        if c.get_field("input")? is .Some(inp) && inp.kind()? == .Object {
+            hint = inp.str_or("hint", "")?
+        }
+        out.push(SlashCmd { driver: driver.to_owned(), name, desc, hint })
+    }
+}

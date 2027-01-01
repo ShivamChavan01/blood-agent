@@ -1,0 +1,93 @@
+/// Chats nobody has used for a while are settled on their own, by T3 Code's rules.
+namespace chat
+
+priv const DAY_MS: i64 = 86_400_000
+
+/// Settle the chats without activity for `days`. `keep_linked` spares those with a pull request.
+/// Returns how many there were.
+pub fn Chat.settle_idle(mut chat: Chat, days: u64, keep_linked: bool, now: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let due: Vec<(str, i64)> = []
+    let oldest = now - days.to_i64() * DAY_MS
+    for id in chat.rows.keys() {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        if !may_settle(row, keep_linked, now) { continue }
+        let at = last_activity(row)
+        if at > 0 && at < oldest { due.push((id.clone(), at)) }
+    }
+    if due.len() == 0 { return 0 }
+    for (id, at) in due {
+        let .Some(row) = chat.rows.remove(id) else { continue }
+        row.thread.settled_override = .Some("settled")
+        row.thread.settled_at = .Some(iso(at))
+        row.thread.snoozed_until = .None
+        row.thread.snoozed_at = .None
+        row.thread.updated_at = iso(now)
+        put_thread(mut chat, row, "thread.settled", now)
+        chat.rows.insert(id.clone(), move row)
+    }
+    commit(mut chat, now)?
+    due.len()
+}
+
+priv fn may_settle(row: Row, keep_linked: bool, now: i64) -> bool {
+    let thread = row.thread
+    if thread.archived_at.is_some() || thread.pinned_at.is_some() || thread.auto_settle_disabled_at.is_some() { return false }
+    // Someone who brought a chat back wants it to stay, unless they sent it away again since.
+    if thread.settled_override is .Some(_) { return false }
+    if row.live.is_some() || row.capturing.is_some() || row.pending.is_some() || row.queue.len() != 0 || row.worktree.len() != 0 { return false }
+    if thread.snoozed_until is .Some(until) && moment(until) > now { return false }
+    !(keep_linked && thread.pull_requests.len() > 2)
+}
+
+priv fn last_activity(row: Row) -> i64 {
+    let latest = moment(row.thread.created_at)
+    if row.user_message_at is .Some(at) && moment(at) > latest { latest = moment(at) }
+    if row.completed_ms > latest { latest = row.completed_ms }
+    if row.thread.snoozed_until is .Some(at) && moment(at) > latest { latest = moment(at) }
+    latest
+}
+
+priv fn moment(at: str) -> i64 {
+    try { std.time.parse_rfc3339(at)?.ns / 1_000_000i64 } catch { _ => 0 }
+}
+
+/// The branch of the thread's worktree at `path` was renamed from `old`. Chats that share the
+/// worktree get the new name too.
+pub fn Chat.branch_renamed(mut chat: Chat, path: str, old: str, branch: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let there: Vec<str> = []
+    for id in chat.rows.keys() {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        if (row.thread.worktree_path ?? "") == path && (row.thread.branch ?? "") == old { there.push(id.clone()) }
+    }
+    if there.len() == 0 { return }
+    for id in there {
+        let .Some(row) = chat.rows.remove(id) else { continue }
+        row.thread.branch = .Some(branch.clone())
+        row.thread.updated_at = iso(now)
+        put_thread(mut chat, row, "thread.metadata-updated", now)
+        chat.rows.insert(id.clone(), move row)
+    }
+    commit(mut chat, now)?
+}
+
+/// The project a thread belongs to, or empty.
+pub fn Chat.project_of(chat: Chat, thread: str) -> str {
+    match chat.rows.get_view(thread) {
+        .Some(row) => row.thread.project_id.clone(),
+        .None => "",
+    }
+}
+
+/// The chats linked to a pull request or an issue, as a JSON array.
+pub fn Chat.linked_threads(chat: Chat) -> str {
+    let out: Vec<str> = []
+    for id in chat.rows.keys() {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        let t = row.thread
+        if t.pull_requests.len() <= 2 && t.issues.len() <= 2 { continue }
+        let archived = if t.archived_at is .Some(at) { quote(at) } else { "null" }
+        let issues = if t.issues.len() == 0 { "[]" } else { t.issues.clone() }
+        out.push("{\"id\":${quote(t.id)},\"projectId\":${quote(t.project_id)},\"title\":${quote(t.title)},\"archivedAt\":${archived},\"settled\":${t.settled_override == .Some("settled")},\"pullRequests\":${t.pull_requests},\"issues\":${issues}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}

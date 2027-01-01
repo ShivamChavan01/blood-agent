@@ -1,0 +1,64 @@
+/// Draws the terminal drawer under the chat: a drag grip, tabs, and the emulator pane.
+namespace window
+
+fn draw_term(s: State, l: Looks, mut v: ui.View<Msg>) {
+    if !s.drawer_open() { return }
+    let high = s.term_h()
+    let grip = v.style(ui.Style { bg: .Some(rgb(if s.term_drag { 0x3b6fd4 } else { EDGE })) })
+    v.col("term", ui.Box { h: .Fixed(high) }) { mut v =>
+        // `on_input` binds to the node that just closed, so it sits after the stack, not inside it.
+        v.stack("grip", ui.Box { h: .Fixed(TERM_GRIP), style: grip }) { mut v => }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(.TermGrip)
+                .Move => if s.term_drag { .Send(.TermDrag(e.rect.y + e.y)) } else { .Pass }
+                .Up | .Cancel => .Send(.Drop)
+                _ => .Pass
+            }
+        }
+        draw_term_tabs(s, l, mut v)
+        let pane_h = std.num.max(high - TERM_TAB - TERM_GRIP, 18.0)
+        v.stack("pane", ui.Box { h: .Fixed(pane_h) }) { mut v =>
+            if s.active_pane() is .Some(i) { ui.terminal.view_pane(s.panes[i].pane, mut v) }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { clicks, button } => .Send(.TermPtr { x: e.x, y: e.y, kind: .Down { clicks, button }, mods: e.mods })
+                .Move => .Send(.TermPtr { x: e.x, y: e.y, kind: .Move, mods: e.mods })
+                .Up { button } => .Send(.TermPtr { x: e.x, y: e.y, kind: .Up { button }, mods: e.mods })
+                .Wheel { dy, .. } => .Send(.TermPtr { x: e.x, y: e.y, kind: .Wheel { dy, dx: 0.0, precise: false }, mods: e.mods })
+                .Key { key, .. } => .Send(.TermKey { key, mods: e.mods })
+                .Text { text } => .Send(.TermText(text.clone()))
+                .Focus => .Send(.TermFocus(true))
+                .Blur => .Send(.TermFocus(false))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn draw_term_tabs(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.row("tabs", ui.Box { h: .Fixed(TERM_TAB), align: .Center, pad: ui.Insets.xy(8.0, 0.0), gap: 4.0, style: bar }) { mut v =>
+        if s.chat_term() is .Some(t) {
+            for i in 0..s.terms[t].ids.len() {
+                let id = s.terms[t].ids[i].clone()
+                let on = id == s.terms[t].active
+                let name = tab_name(s, id)
+                v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center, gap: 4.0, style: if on { l.row_on } else { l.row } }) { mut v =>
+                    v.on_click(.TermPick(id.clone()))
+                    v.text("n", name, l.body)
+                    v.button_styled("x", "x", l.chip, .TermClose(id.clone()))
+                }
+            }
+        }
+        v.button_styled("add", "+", l.chip, .TermNew)
+        v.space()
+        v.button_styled("hide", "Hide", l.chip, .TermToggle)
+    }
+}
+
+priv fn tab_name(s: State, id: str) -> str {
+    if s.pane_at(s.open, id) is .Some(i) && !s.panes[i].label.is_empty() { return s.panes[i].label.clone() }
+    id.clone()
+}

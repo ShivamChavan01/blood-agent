@@ -1,0 +1,316 @@
+/// Search across all chats (ctrl+k) and inside the open chat (ctrl+f).
+namespace window
+
+enum FindMsg {
+    OpenQuick,
+    CloseQuick,
+    QuickText(str),
+    QuickMove(i64),
+    QuickOpen(str),
+    QuickEnter,
+    OpenInChat,
+    CloseInChat,
+    InChatText(str),
+    InChatStep(i64),
+}
+
+struct QuickHit {
+    id: str,
+    title: str,
+    snippet: str = "",
+    project: str = "",
+}
+
+struct FindState {
+    quick_open: bool = false,
+    quick_query: str = "",
+    quick_local: Vec<QuickHit> = [],
+    quick_remote: Vec<QuickHit> = [],
+    quick_sel: u64 = 0,
+    quick_req: u64 = 0,
+    quick_busy: bool = false,
+    in_open: bool = false,
+    in_query: str = "",
+    in_req: u64 = 0,
+    in_total: u64 = 0,
+    in_index: u64 = 0,
+    in_entry: str = "",
+    in_occ: u64 = 0,
+}
+
+fn lower_ascii(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    (try out.to_str()).ok() ?? s.to_owned()
+}
+
+fn State.find_bar_h(s: State) -> f32 { if s.find.in_open { 40.0 } else { 0.0 } }
+
+fn State.quick_hits(s: State) -> Vec<QuickHit> {
+    let out: Vec<QuickHit> = []
+    let seen: Set<str> = Set.new()
+    for h in s.find.quick_local {
+        if seen.insert(h.id.clone()) { out.push(h.clone()) }
+    }
+    for h in s.find.quick_remote {
+        if seen.insert(h.id.clone()) { out.push(h.clone()) }
+    }
+    out
+}
+
+priv fn State.project_name(s: State, pid: view str) -> str {
+    for p in s.projects { if p.id == pid { return p.title.clone() } }
+    ""
+}
+
+priv fn State.filter_quick_local(mut s: State) {
+    let q = lower_ascii(s.find.quick_query.trim())
+    let out: Vec<QuickHit> = []
+    let order: Vec<u64> = []
+    for i in 0..s.chats.len() {
+        if s.chats[i].deleted { continue }
+        if q.is_empty() || lower_ascii(s.chats[i].title).contains(q) {
+            order.push(i)
+        }
+    }
+    order.sort_by { a, b => std.text.cmp(s.chats[b].at, s.chats[a].at) }
+    for i in order {
+        if out.len() >= 25 { break }
+        let c = s.chats[i]
+        out.push(QuickHit {
+            id: c.id.clone(),
+            title: c.title.clone(),
+            snippet: if c.archived { "Archived" } else if c.settled { "Settled" } else { "" },
+            project: s.project_name(c.project),
+        })
+    }
+    s.find.quick_local = out
+}
+
+priv fn State.run_quick_remote(mut s: State) {
+    let q = s.find.quick_query.trim()
+    if q.len() < 2 {
+        s.find.quick_remote = []
+        s.find.quick_busy = false
+        s.find.quick_req = 0
+        return
+    }
+    s.find.quick_busy = true
+    let of = s.order("orchestration.searchThreads", "{\"query\":${std.json.encode(q)},\"limit\":20}")
+    s.find.quick_req = of
+    s.jobs.insert(of, .SearchThreads)
+}
+
+fn State.take_search_threads(mut s: State, of: u64, value: str) {
+    if of != s.find.quick_req { return }
+    s.find.quick_busy = false
+    let out: Vec<QuickHit> = []
+    let bytes = std.bytes.of_str(value)
+    let _ = try {
+        let matches = std.json.Cursor.new(bytes.view_of()).field("matches")?
+        while matches.next_elem()? is .Some(m) {
+            let tid = m.str_or("threadId", "")?
+            if tid.is_empty() { continue }
+            let title = tid.clone()
+            let project = ""
+            if s.chat_by_id(tid) is .Some(i) {
+                title = s.chats[i].title.clone()
+                project = s.project_name(s.chats[i].project)
+            }
+            let snippet = m.str_or("snippet", "")?.replace("\n", " ").trim()
+            out.push(QuickHit { id: tid, title, snippet, project })
+        }
+    }
+    s.find.quick_remote = out
+    let total = s.quick_hits().len()
+    if total == 0 { s.find.quick_sel = 0 } else if s.find.quick_sel >= total { s.find.quick_sel = total - 1 }
+}
+
+priv fn State.run_in_chat(mut s: State, index: Option<u64>) {
+    let q = s.find.in_query.trim()
+    if s.open.is_empty() || q.is_empty() {
+        s.find.in_total = 0
+        s.find.in_index = 0
+        s.find.in_entry = ""
+        s.find.in_occ = 0
+        s.find.in_req = 0
+        return
+    }
+    let idx_part = match index { .Some(i) => ",\"index\":$i", .None => "" }
+    let payload = "{\"threadId\":${std.json.encode(s.open)},\"query\":${std.json.encode(q)}$idx_part}"
+    let of = s.order("orchestration.searchThreadStream", payload)
+    s.find.in_req = of
+    s.jobs.insert(of, .SearchInChat)
+}
+
+fn State.take_in_chat(mut s: State, of: u64, value: str) {
+    if of != s.find.in_req || value.is_empty() || value == "null" { return }
+    let bytes = std.bytes.of_str(value)
+    let _ = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        s.find.in_total = cur.u64_or("totalMatches", 0)?
+        s.find.in_index = cur.u64_or("activeIndex", 0)?
+        if cur.get_field("match")? is .Some(m) && m.kind()? == .Object {
+            s.find.in_entry = m.str_or("entryId", "")?
+            s.find.in_occ = m.u64_or("occurrence", 0)?
+        } else {
+            s.find.in_entry = ""
+            s.find.in_occ = 0
+        }
+    }
+    s.jump_to_match()
+}
+
+fn State.jump_to_match(mut s: State) {
+    if s.find.in_entry.is_empty() { return }
+    for i in 0..s.items.len() {
+        if s.items[i].id == s.find.in_entry {
+            let most = std.num.max(s.tall - s.feed_h(), 0.0)
+            let target = std.num.clamp(s.tops[i] - 80.0, 0.0, most)
+            s.scroll = target
+            s.stuck = false
+            s.near_top()
+            return
+        }
+    }
+    // It is in a part that isn't here yet. Asking twice for the same thing would go on for ever.
+    if s.earlier.seek != s.find.in_entry { s.earlier.seek = s.find.in_entry.clone(); s.ask_earlier() }
+}
+
+fn State.on_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let box = ui.key("root").child("main").child("chat").child("foot").child("box").child("type")
+    match move msg {
+        .OpenQuick => {
+            s.menu = .None
+            s.side_ui.menu = .None
+            s.find.quick_open = true
+            s.find.quick_sel = 0
+            s.filter_quick_local()
+            if s.find.quick_query.trim().len() >= 2 { s.run_quick_remote() }
+            cmds.focus(ui.key("root").child("quick_over").child("at").child("box").child("q"))
+        }
+        .CloseQuick => {
+            s.find.quick_open = false
+            s.find.quick_req = 0
+            cmds.focus(box)
+        }
+        .QuickText(text) => {
+            s.find.quick_query = text
+            s.find.quick_sel = 0
+            s.filter_quick_local()
+            s.run_quick_remote()
+        }
+        .QuickMove(delta) => {
+            let n = s.quick_hits().len()
+            if n == 0 { s.find.quick_sel = 0; return }
+            let cur = s.find.quick_sel.to_i64()
+            let next = ((cur + delta) % n.to_i64() + n.to_i64()) % n.to_i64()
+            s.find.quick_sel = next.to_u64()
+        }
+        .QuickOpen(id) => {
+            s.find.quick_open = false
+            s.find.quick_req = 0
+            if !id.is_empty() && id != s.open { s.follow(id) }
+            s.fit()
+            cmds.focus(box)
+        }
+        .QuickEnter => {
+            let hits = s.quick_hits()
+            if s.find.quick_sel < hits.len() {
+                let id = hits[s.find.quick_sel].id.clone()
+                s.find.quick_open = false
+                s.find.quick_req = 0
+                if id != s.open { s.follow(id) }
+                s.fit()
+                cmds.focus(box)
+            }
+        }
+        .OpenInChat => {
+            s.find.in_open = true
+            s.settle()
+            if !s.find.in_query.trim().is_empty() { s.run_in_chat(.None) }
+            cmds.focus(ui.key("root").child("main").child("chat").child("find_bar").child("in_q"))
+        }
+        .CloseInChat => {
+            s.find.in_open = false
+            s.find.in_entry = ""
+            s.find.in_total = 0
+            s.find.in_index = 0
+            s.find.in_req = 0
+            s.settle()
+            cmds.focus(box)
+        }
+        .InChatText(text) => {
+            s.find.in_query = text
+            s.run_in_chat(.None)
+        }
+        .InChatStep(delta) => {
+            if s.find.in_total == 0 { return }
+            let t = s.find.in_total.to_i64()
+            let next = ((s.find.in_index.to_i64() + delta) % t + t) % t
+            s.run_in_chat(.Some(next.to_u64()))
+        }
+    }
+}
+
+/// Draws the ctrl+f find bar right below the chat header.
+fn draw_find_bar(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(16.0, 4.0) })
+    let field = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0xfafafa)), bg: .Some(rgb(0x121216)), radius: 6.0, border_w: 1.0, border: .Some(rgb(0x3a3a43)), pad: ui.Insets.xy(10.0, 4.0) })
+    v.row("find_bar", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, style: bar }) { mut v =>
+        v.field("in_q", "Find in chat", s.find.in_query, ui.FieldSpec { w: .Fixed(280.0), h: .Fixed(28.0), style: field }, { move t => Msg.FindAct(.InChatText(move t)) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .FindAct(.InChatStep(1)))
+        v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, .FindAct(.InChatStep(-1)))
+        v.on_key(.Escape, ui.Mods {}, .FindAct(.CloseInChat))
+        let count_text = if s.find.in_query.trim().is_empty() { "" } else if s.find.in_total == 0 { "No matches" } else { "${s.find.in_index + 1} / ${s.find.in_total}" }
+        v.text("cnt", count_text, l.small)
+        v.button_styled("prev", "Prev", l.chip, .FindAct(.InChatStep(-1)))
+        v.button_styled("next", "Next", l.chip, .FindAct(.InChatStep(1)))
+        v.space()
+        v.button_styled("close", "Close", l.chip, .FindAct(.CloseInChat))
+    }
+}
+
+/// Draws the ctrl+k quick switcher modal over the window.
+fn draw_quick_find(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5)), overlay: true })
+    let field = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(0xfafafa)), bg: .Some(rgb(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(rgb(0x3a3a43)), pad: ui.Insets.xy(12.0, 8.0) })
+    let hits = s.quick_hits()
+    v.stack("quick_over", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.on_click(.FindAct(.CloseQuick))
+        v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 600.0) / 2.0, 10.0), top: 80.0 } }) { mut v =>
+            v.col("box", ui.Box { w: .Fixed(600.0), h: .Fixed(460.0), style: l.panel, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.on_click(.FindAct(.QuickMove(0)))
+                v.field("q", "Search chats by title or text...", s.find.quick_query, ui.FieldSpec { h: .Fixed(38.0), style: field }, { move t => Msg.FindAct(.QuickText(move t)) })
+                v.on_key(.Down, ui.Mods {}, .FindAct(.QuickMove(1)))
+                v.on_key(.Up, ui.Mods {}, .FindAct(.QuickMove(-1)))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .FindAct(.QuickEnter))
+                v.on_key(.Escape, ui.Mods {}, .FindAct(.CloseQuick))
+                v.scroll("hits", ui.Box { h: .Fill }) { mut v =>
+                    if hits.len() == 0 {
+                        v.row("empty", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            v.text("t", if s.find.quick_busy { "Searching..." } else { "No matching chats" }, l.small)
+                        }
+                    } else {
+                        for i in 0..hits.len() {
+                            let h = hits[i]
+                            let on = i == s.find.quick_sel
+                            let row_h: f32 = if h.snippet.is_empty() { 36.0 } else { 52.0 }
+                            v.col_ix(i, ui.Box { h: .Fixed(row_h), justify: .Center, pad: ui.Insets.xy(10.0, 4.0), style: if on { l.row_on } else { l.row } }) { mut v =>
+                                v.on_click(.FindAct(.QuickOpen(h.id.clone())))
+                                v.row("top", ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                                    v.text_box("t", h.title, .Fill, .Fixed(18.0), l.body)
+                                    if !h.project.is_empty() { v.text("p", h.project, l.small) }
+                                }
+                                if !h.snippet.is_empty() {
+                                    v.text_box("s", h.snippet, .Fill, .Fixed(16.0), l.small)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

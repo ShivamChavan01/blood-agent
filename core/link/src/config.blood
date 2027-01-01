@@ -5,7 +5,8 @@ namespace link
 /// Package version kept for workspace smoke checks.
 pub fn version() -> u32 { 1u32 }
 
-/// Maximum buffered outbound bytes per WebSocket connection before it is dropped (16 MiB).
+/// A screen with more than this still waiting to be sent is too slow, and is dropped (16 MiB). One message may be
+/// bigger than this: what counts is what was waiting before it.
 pub const MAX_OUTBOUND_QUEUE_BYTES: u64 = 16_777_216u64
 
 /// Maximum reassembled inbound WebSocket message size (32 MiB).
@@ -38,7 +39,18 @@ priv struct HubState {
     priv stopping: bool,
     priv waker: Option<std.sys.Waker>,
     priv auth: Option<Auth>,
+    /// Where answers to the HTTP side's own questions go.
+    priv answers: Option<std.sync.Sink<Answer>>,
 }
+
+/// What the owner said to question `id` of the HTTP side. `body` is only there when it went well.
+priv struct Answer {
+    priv id: u64,
+    priv body: Option<str>,
+}
+
+/// Stands for the HTTP side where a connection is named. Real ones count up from 1.
+priv const ASKER: u64 = 0u64
 
 /// Shareable handle used by the owner thread to send WebSocket frames, close connections,
 /// and manage pairing tokens without ever blocking.
@@ -56,6 +68,7 @@ priv fn hub_state_new() -> HubState {
         stopping: false,
         waker: .None,
         auth: .None,
+        answers: .None,
     }
 }
 
@@ -74,7 +87,8 @@ pub fn Hub.release(move h: Hub) {
     let Hub { inner } = move h
     std.sync.Shared.release_with(move inner) { move mtx =>
         let st = std.sync.Mutex.into_inner(move mtx)
-        let HubState { waker, auth, .. } = move st
+        let HubState { waker, auth, answers, .. } = move st
+        if move answers is .Some(a) { a.release() }
         match move waker {
             .Some(w) => w.release(),
             .None => {},
@@ -121,8 +135,8 @@ priv fn hub_enqueue_text(h: Hub, conn: u64, payload: str) {
             let _ = st.queues.put(conn, move q)
             return Option.None
         }
-        // Drop slow clients immediately when queued bytes would exceed 16 MiB so memory stays bounded.
-        if flen > MAX_OUTBOUND_QUEUE_BYTES || q.queued_bytes > MAX_OUTBOUND_QUEUE_BYTES - flen {
+        // Drop slow clients, so memory stays bounded.
+        if q.queued_bytes > MAX_OUTBOUND_QUEUE_BYTES {
             q.frames.clear()
             q.queued_bytes = 0u64
             q.closing = true
@@ -145,17 +159,31 @@ pub fn Hub.chunk(h: Hub, conn: u64, request_id: u64, values_json: str) {
 
 /// Queues `{"_tag":"Exit","requestId":request_id,"exit":{"_tag":"Success","value":value_json}}`.
 pub fn Hub.succeed(h: Hub, conn: u64, request_id: u64, value_json: str) {
+    if conn == ASKER { hub_answer(h, request_id, .Some(value_json.clone())); return }
     hub_enqueue_text(h, conn, build_succeed(request_id, value_json))
 }
 
 /// Queues `{"_tag":"Exit","requestId":request_id,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error_json}]}}`.
 pub fn Hub.fail(h: Hub, conn: u64, request_id: u64, error_json: str) {
+    if conn == ASKER { hub_answer(h, request_id, .None); return }
     hub_enqueue_text(h, conn, build_fail(request_id, error_json))
 }
 
 /// Ends the request with a plain message, for failures that aren't one of the operation's own errors.
 pub fn Hub.die(h: Hub, conn: u64, request_id: u64, message: str) {
+    if conn == ASKER { hub_answer(h, request_id, .None); return }
     hub_enqueue_text(h, conn, build_die(request_id, message))
+}
+
+priv fn hub_answer(h: Hub, id: u64, body: Option<str>) {
+    std.sync.Shared.with_mutex(h.inner) { st =>
+        if st.answers is .Some(sink) { let _ = sink.try_send(Answer { id, body: body.clone() }) }
+    }
+}
+
+priv fn hub_set_answers(h: Hub, move to: Option<std.sync.Sink<Answer>>) {
+    let prev = std.sync.Shared.with_mutex(h.inner) { mut st => std.mem.replace(mut st.answers, move to) }
+    if move prev is .Some(old) { old.release() }
 }
 
 /// Name of the session cookie, which the screen's configuration mentions. Empty before `bind`.

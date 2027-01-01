@@ -668,8 +668,15 @@ priv fn close_reasoning(mut chat: Chat, mut row: Row, mut live: Live, now: i64) 
 priv fn grow(mut chat: Chat, mut row: Row, mut live: Live, agent_item: str, reasoning: bool, delta: str, now: i64) {
     let .Some(i) = find_text(live, agent_item, reasoning) else {
         if !reasoning { close_reasoning(mut chat, mut row, mut live, now) }
-        let open = open_text(mut chat, mut row, mut live, agent_item, reasoning, delta, false, now)
+        let open = open_text(mut chat, mut row, mut live, agent_item, reasoning, if chat.whole_replies { "" } else { delta }, false, now)
+        if chat.whole_replies { open.text = delta.clone() }
         live.texts.push(move open)
+        return
+    }
+    if chat.whole_replies {
+        live.texts[i].text.push(delta)
+        live.texts[i].dirty = true
+        let _ = chat.streaming.insert(row.thread.id.clone())
         return
     }
     let offset = live.texts[i].units

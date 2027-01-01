@@ -1,0 +1,7 @@
+/// How much the agents were used, read from the files Claude Code and Codex keep, and what it would cost.
+Package {
+    name: "usage"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    test_caps: [.Stdio]
+}

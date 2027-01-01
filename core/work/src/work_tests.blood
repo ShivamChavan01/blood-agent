@@ -606,6 +606,25 @@ test "watcher coalesces burst into one event and stops cleanly" {
     }
 }
 
+test "file contents of a working-tree change come back for expanding a fold" {
+    provide { std.sys.Host } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-contents")?
+    defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+    let dir: str = tmp.path()
+    setup_git_repo(dir.clone())?
+    write_text_file(dir.clone(), "a.txt", "one\ntwo\n")?
+    commit_all(dir.clone(), "one")?
+    write_text_file(dir.clone(), "a.txt", "one\nTWO\n")?
+    let got: str = diff_file_contents("{\"cwd\":\"$dir\",\"sourceKind\":\"working-tree\",\"changeType\":\"change\",\"baseRef\":\"HEAD\",\"oldPath\":\"a.txt\",\"newPath\":\"a.txt\"}")?
+    assert(got.contains("\"oldContents\":\"one\\ntwo\\n\""))
+    assert(got.contains("\"newContents\":\"one\\nTWO\\n\""))
+    let bad: Result<str, WorkError> = try {
+        Result.Ok(diff_file_contents("{\"cwd\":\"$dir\",\"sourceKind\":\"working-tree\",\"changeType\":\"change\",\"oldPath\":\"../x\",\"newPath\":\"a.txt\"}")?)
+    } catch { e => Result.Err(e) }
+    assert(bad.is_err())
+    }
+}
+
 test "a thread gets a separate branch and cannot replace another checkout" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("work-isolated")?

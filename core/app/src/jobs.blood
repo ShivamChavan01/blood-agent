@@ -4,14 +4,32 @@ namespace coreapp
 
 /// What jobs need besides their own fields.
 pub struct Tools {
-    /// The program that writes commit messages.
+    /// The programs that write names and commit messages. Empty when they aren't installed.
     pub claude: str,
-    /// Where worktrees go when the screen names no folder.
-    pub worktrees: str,
+    pub codex: str,
     /// Where the core keeps its own files.
     pub data: str,
     /// The environment variables that matter for finding and opening programs.
     pub env: Vec<(str, str)>,
+    /// The programs of the agents that speak ACP, by driver.
+    pub others: Vec<(str, str)> = [],
+}
+
+pub fn Tools.home(t: Tools) -> str {
+    for i in 0u64..t.env.len() { if t.env[i].0 == "HOME" { return t.env[i].1.clone() } }
+    "/"
+}
+
+/// The value of one environment variable, or empty.
+pub fn Tools.env_value(t: Tools, name: str) -> str {
+    for i in 0u64..t.env.len() { if t.env[i].0 == name { return t.env[i].1.clone() } }
+    ""
+}
+
+/// The folder an agent keeps its things in, which a variable can move.
+pub fn Tools.folder(t: Tools, variable: str, usual: str) -> str {
+    for i in 0u64..t.env.len() { if t.env[i].0 == variable && !t.env[i].1.is_empty() { return t.env[i].1.clone() } }
+    std.path.join(t.home(), usual)
 }
 
 /// Only the main thread may read the environment, so workers get a copy of what they need.
@@ -32,7 +50,7 @@ priv layer KnownEnv(known: Vec<(str, str)>): std.sys.Env {
 
 pub fn known_env() -> Vec<(str, str)> needs { std.sys.Env } {
     let found: Vec<(str, str)> = []
-    for name in ["HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY"] {
+    for name in ["HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
         if std.sys.Env.var(name) is .Some(value) { found.push((name.clone(), value)) }
     }
     found
@@ -43,21 +61,31 @@ pub struct Shelf {
     pub files: attach.Store,
     /// Held while saving a file, so two saves made from the same text can't both replace it.
     pub saving: std.sync.Shared<std.sync.Mutex<u8>>,
+    /// What Git hosts said a moment ago.
+    pub hosts: std.sync.Shared<std.sync.Mutex<hosts.Hosts>>,
+    /// Samples kept while a diagnostics page is open.
+    pub telemetry: std.sync.Shared<std.sync.Mutex<usage.Store>>,
 }
 
-pub fn Shelf.new(files: attach.Store) -> Shelf { Shelf { files: files.share(), saving: std.sync.Shared.new_mutex(0u8) } }
+pub fn Shelf.new(files: attach.Store, move telemetry: std.sync.Shared<std.sync.Mutex<usage.Store>>) -> Shelf { Shelf { files: files.share(), saving: std.sync.Shared.new_mutex(0u8), hosts: std.sync.Shared.new_mutex(hosts.Hosts.new()), telemetry } }
 
-pub fn Shelf.share(s: Shelf) -> Shelf { Shelf { files: s.files.share(), saving: s.saving.share() } }
+pub fn Shelf.share(s: Shelf) -> Shelf { Shelf { files: s.files.share(), saving: s.saving.share(), hosts: s.hosts.share(), telemetry: s.telemetry.share() } }
 
 pub fn Shelf.release(move s: Shelf) {
-    let Shelf { files, saving } = move s
+    let Shelf { files, saving, hosts: known, telemetry } = move s
     files.release()
+    std.sync.Shared.release_mutex(move known)
     std.sync.Shared.release_mutex(move saving)
+    std.sync.Shared.release_mutex(move telemetry)
 }
 
 pub enum Job {
-    /// Answer a client's request.
-    Ask { conn: u64, id: u64, tag: str, payload: str },
+    /// Answer a client's request. `settings` is empty unless the answer depends on them.
+    Ask { conn: u64, id: u64, tag: str, payload: str, settings: str },
+    /// Answer a request about pull requests, issues or repositories. `threads` is the chats with links.
+    Host { conn: u64, id: u64, tag: str, payload: str, projects: Vec<hosts.Project>, threads: str },
+    /// Let the script of a scheduled task say whether `run` goes on.
+    Gate { run: str, script: str, cwd: str },
     /// Read the Git state of a folder. The result comes back with `conn` 0, which no client has.
     Look { cwd: str, token: u64 },
     /// Answer a request for the changes between two snapshots of a thread.
@@ -66,20 +94,28 @@ pub enum Job {
     Restore { thread: str, cwd: str, ordinal: u64 },
     Reject { thread: str, reason: str },
     /// Ask the AI for a better name than `old`.
-    Title { thread: str, request: str, cwd: str, old: str, text: str },
+    Title { thread: str, request: str, cwd: str, old: str, text: str, prefs: Prefs },
+    /// Give the new worktree at `path` a branch named after what will be done in it.
+    NameBranch { path: str, old: str, text: str, prefs: Prefs },
+    /// Look on the Git host for changes. Nothing waits for it.
+    Fetch { cwd: str, pull: bool },
     /// Save a snapshot of the project after a turn.
     Snapshot { thread: str, cwd: str, ordinal: u64 },
+    /// Look at the core's worktrees and maybe remove the ones the rules allow.
+    Cleanup { occupancy: str, settings: str, root: str, trigger: str, remove: bool, conn: u64, id: u64 },
+    /// Ask the Git hosts which linked chats have a merged pull request.
+    Merged { projects: Vec<hosts.Project>, threads: str },
 }
 
 /// Whether a request is answered by a worker.
 pub fn is_slow(tag: str) -> bool {
     match tag {
-        "projects.readFile" | "projects.listEntries" | "projects.searchEntries" | "review.getDiffPreview" | "vcs.refreshStatus" | "vcs.listRefs" => true,
+        "projects.readFile" | "projects.listEntries" | "projects.searchEntries" | "review.getDiffPreview" | "review.getDiffFileContents" | "vcs.refreshStatus" | "vcs.listRefs" => true,
         "projects.writeFile" | "projects.searchContents" | "projects.listIgnoredFiles" | "projects.createNew" | "projects.ensureScratch" => true,
         "filesystem.browse" | "filesystem.getMetadata" | "shell.openInEditor" => true,
         "attachments.createUploadUrl" | "attachments.delete" | "assets.persistChatAttachments" | "assets.createUrl" => true,
         "vcs.createRef" | "vcs.switchRef" | "vcs.init" | "vcs.createWorktree" | "vcs.removeWorktree" => true,
-        _ => is_long(tag),
+        _ => usage.handles(tag) || is_long(tag),
     }
 }
 
@@ -87,12 +123,17 @@ pub fn is_slow(tag: str) -> bool {
 /// up the snapshot that ends a turn.
 pub fn is_long(tag: str) -> bool {
     match tag {
-        "git.runStackedAction" | "git.resolvePullRequest" | "git.preparePullRequestThread" | "vcs.pull" => true,
+        "git.runStackedAction" | "git.resolvePullRequest" | "git.preparePullRequestThread" | "vcs.pull" | "server.getUsageSummary" | "server.runStorageCleanup" => true,
         _ => false,
     }
 }
 
-priv fn answer(tag: str, payload: str, tools: Tools) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
+/// Whether the answer depends on the user's settings.
+pub fn needs_settings(tag: str) -> bool {
+    tag == "git.runStackedAction" || tag == "vcs.createWorktree" || tag == "git.preparePullRequestThread"
+}
+
+priv fn answer(tag: str, payload: str, settings: str, tools: Tools) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
     match tag {
         "projects.readFile" => work.read_file(payload)?,
         "projects.listEntries" => work.list_entries(payload)?,
@@ -105,16 +146,17 @@ priv fn answer(tag: str, payload: str, tools: Tools) -> str needs { std.sys.Fs, 
         "filesystem.getMetadata" => work.metadata(payload)?,
         "shell.openInEditor" => work.open_in_editor(payload)?,
         "review.getDiffPreview" => work.diff_preview(payload)?,
+        "review.getDiffFileContents" => work.diff_file_contents(payload)?,
         "vcs.refreshStatus" => work.refresh_status(text_field(payload, "cwd"), payload)?,
         "vcs.listRefs" => work.list_refs(text_field(payload, "cwd"), payload)?,
         "vcs.createRef" => work.create_ref(payload)?,
         "vcs.switchRef" => work.switch_ref(payload)?,
         "vcs.pull" => work.pull(payload)?,
-        "vcs.createWorktree" => work.add_worktree(payload, tools.worktrees)?,
+        "vcs.createWorktree" => work.add_worktree(payload, Prefs.read(settings, "", tools).worktrees)?,
         "vcs.init" => { let _ = work.init(payload)?; "null" },
         "vcs.removeWorktree" => { let _ = work.remove_worktree(payload)?; "null" },
         "git.resolvePullRequest" => work.resolve_pull_request(payload)?,
-        "git.preparePullRequestThread" => work.prepare_pull_request_thread(payload, tools.worktrees)?,
+        "git.preparePullRequestThread" => work.prepare_pull_request_thread(payload, Prefs.read(settings, "", tools).worktrees)?,
         _ => fail work.WorkError { kind: .BadInput, message: "'$tag' isn't available yet" },
     }
 }
@@ -144,10 +186,10 @@ priv fn attached(tag: str, payload: str, files: attach.Store) -> Option<attach.R
 }
 
 /// Answers one request that needs a worker.
-priv fn ask(conn: u64, id: u64, tag: str, payload: str, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Event>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
+priv fn ask(conn: u64, id: u64, tag: str, payload: str, settings: str, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Event>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { work.WorkError } {
     if tag == "git.runStackedAction" {
         // Its steps are shown as they happen. The last one holds the result.
-        let _ = work.run_action(payload, work.Writer.new([tools.claude.clone()])) { step =>
+        let _ = work.run_action(payload, Prefs.read(settings, "", tools).committer) { step =>
             let _ = sink.send(shape.Event.Stream { conn, id, values: "[$step]" })
         }?
         return "null"
@@ -158,7 +200,53 @@ priv fn ask(conn: u64, id: u64, tag: str, payload: str, tools: Tools, shelf: She
         }
         return saved?
     }
-    answer(tag, payload, tools)?
+    answer(tag, payload, settings, tools)?
+}
+
+/// How much the agents were used, and how this computer is doing.
+priv fn ask_usage(conn: u64, id: u64, tag: str, payload: str, tools: Tools, shelf: Shelf) -> shape.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let paths: usage.Paths = usage.Paths {
+        claude_projects: std.path.join(tools.folder("CLAUDE_CONFIG_DIR", ".claude"), "projects"),
+        codex_sessions: std.path.join(tools.folder("CODEX_HOME", ".codex"), "sessions"),
+        cache: std.path.join(tools.data, "usage"),
+        database: std.path.join(tools.data, "core.db"),
+    }
+    if tag == "server.getResourceTelemetryHistory" || tag == "server.getProcessResourceHistory" {
+        let now: str = std.time.format_rfc3339(std.sys.Clock.wall())
+        let body: str = std.sync.Shared.with_mutex(shelf.telemetry) { s => s.history(payload, now, tag == "server.getResourceTelemetryHistory") }
+        return shape.Event.Done { conn, id, body, failed: false }
+    }
+    try { shape.Event.Done { conn, id, body: usage.answer(tag, payload, paths)?, failed: false } } catch {
+        e => shape.Event.Done { conn, id, body: e.json(), failed: true },
+    }
+}
+
+/// Each request works on its own copy of what is known, so several can wait for the host at once.
+priv fn ask_host(conn: u64, id: u64, tag: str, payload: str, projects: Vec<hosts.Project>, threads: str, shelf: Shelf, sink: std.sync.Sink<shape.Event>) -> shape.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let h: hosts.Hosts = std.sync.Shared.with_mutex(shelf.hosts) { known => known.clone() }
+    h.projects = projects.clone()
+    h.threads_json = threads.clone()
+    let before: u64 = h.revision
+    let event: shape.Event = try { shape.Event.Done { conn, id, body: hosts.answer(mut h, tag, payload)?, failed: false } } catch {
+        e => shape.Event.Done { conn, id, body: e.json(), failed: true },
+    }
+    let wrote: bool = h.revision != before
+    std.sync.Shared.with_mutex(shelf.hosts) { mut known =>
+        if wrote {
+            known.revision += 1u64
+            known.cache.clear()
+        } else if known.revision == before {
+            known.cache.take_new(h.cache)
+        }
+    }
+    if wrote { let _ = sink.send(shape.Event.HostChanged { tag: tag.clone(), payload: payload.clone() }) }
+    event
+}
+
+/// Names the branch `old` after `text`. Gives back the name it has in the end, `old` when nothing came of it.
+priv fn new_branch_name(path: str, old: str, text: str, prefs: Prefs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(raw) = work.generate_branch_name(prefs.namer, path, text, if prefs.branch_mode == "custom" { prefs.branch_rules } else { "" }) else { return old.clone() }
+    try { work.rename_branch(path, old, work.format_branch(raw, prefs.branch_mode, prefs.branch_prefix))? } catch { _ => old.clone() }
 }
 
 pub fn number_field(payload: str, name: str) -> u64 {
@@ -169,14 +257,20 @@ pub fn number_field(payload: str, name: str) -> u64 {
 /// One job, start to finish. Every job sends exactly one event, also when it fails.
 pub fn do_job(job: Job, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let event: shape.Event = match job {
-        .Ask { conn, id, tag, payload } => match attached(tag, payload, shelf.files) {
+        .Ask { conn, id, tag, payload, settings } => match attached(tag, payload, shelf.files) {
             .Some(reply) => shape.Event.Done { conn, id, body: reply.body, failed: !reply.ok },
-            .None => try {
-                shape.Event.Done { conn, id, body: ask(conn, id, tag, payload, tools, shelf, sink)?, failed: false }
+            .None => if usage.handles(tag) { ask_usage(conn, id, tag, payload, tools, shelf) } else { try {
+                shape.Event.Done { conn, id, body: ask(conn, id, tag, payload, settings, tools, shelf, sink)?, failed: false }
             } catch {
                 e => shape.Event.Done { conn, id, body: failure(tag, payload, e), failed: true },
-            },
+            } },
         },
+        .Gate { run, script, cwd } => match tasks.run_gate(script, cwd) {
+            .Passed => shape.Event.Gated { run: run.clone(), passed: true, error: "" },
+            .Skipped => shape.Event.Gated { run: run.clone(), passed: false, error: "" },
+            .Failed(why) => shape.Event.Gated { run: run.clone(), passed: false, error: why },
+        },
+        .Host { conn, id, tag, payload, projects, threads } => ask_host(conn, id, tag, payload, projects, threads, shelf, sink),
         .Diff { conn, id, cwd, thread, from, to } => try {
             shape.Event.Done { conn, id, body: work.turn_diff(cwd, thread, from, to)?, failed: false }
         } catch {
@@ -190,9 +284,26 @@ pub fn do_job(job: Job, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Ev
         .Reject { thread, reason } => shape.Event.Agent {
             thread: thread.clone(), driver: "", event: .Finished { outcome: .Failed, error: reason.clone(), input_tokens: 0, output_tokens: 0 },
         },
-        .Title { thread, request, cwd, old, text } => shape.Event.Titled {
+        .Title { thread, request, cwd, old, text, prefs } => shape.Event.Titled {
             thread: thread.clone(), request: request.clone(),
-            title: work.generate_title(work.Writer.new([tools.claude.clone(), "--model", "haiku"]), cwd, old, text) ?? "",
+            title: work.generate_title(prefs.namer, cwd, old, text, prefs.title_rules) ?? "",
+        },
+        .NameBranch { path, old, text, prefs } => {
+            let name: str = new_branch_name(path, old, text, prefs)
+            shape.Event.BranchRenamed { path: path.clone(), old: old.clone(), branch: name }
+        },
+        .Fetch { cwd, pull } => {
+            work.fetch_quietly(cwd)
+            if pull { let _ = work.auto_pull(cwd) }
+            shape.Event.Fetched
+        },
+        .Cleanup { occupancy, settings, root, trigger, remove, conn, id } => {
+            let now = std.sys.Clock.wall().ns / 1_000_000i64
+            shape.Event.Done { conn, id, body: work.cleanup_report(root, occupancy, settings, trigger, now, remove), failed: false }
+        },
+        .Merged { projects, threads } => {
+            let ids = merged_ids(projects, threads)
+            shape.Event.Done { conn: 0u64, id: MERGED_TOKEN, body: ids, failed: false }
         },
         .Worktree { thread, cwd, base, branch, root } => try {
             let path = work.create_worktree(cwd, root, thread, base, branch)?
@@ -215,4 +326,57 @@ pub fn do_job(job: Job, tools: Tools, shelf: Shelf, sink: std.sync.Sink<shape.Ev
         },
     }
     let _ = sink.send(event)
+}
+
+/// Tokens the owner uses for background answers that no folder look owns.
+pub const MERGED_TOKEN: u64 = 9_000_000_000_001u64
+pub const CLEAN_TOKEN: u64 = 9_000_000_000_002u64
+
+priv fn merged_ids(projects: Vec<hosts.Project>, threads: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let h: hosts.Hosts = hosts.Hosts.new()
+    h.projects = projects.clone()
+    h.threads_json = threads.clone()
+    let ids: Vec<str> = []
+    let bytes = std.bytes.of_str(threads)
+    let parsed: Option<Vec<str>> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        while c.next_elem()? is .Some(one) {
+            let text = std.text.from_utf8_slice(one.raw()?)?
+            if text_field(text, "archivedAt") != "" && field_raw_app(text, "archivedAt") != "null" { continue }
+            if field_raw_app(text, "settled") == "true" { continue }
+            let id = text_field(text, "id")
+            let project = text_field(text, "projectId")
+            let links = field_raw_app(text, "pullRequests")
+            if links.len() <= 2u64 { continue }
+            if all_merged(mut h, project, links) { ids.push(std.json.encode(id)) }
+        }
+        ids
+    }
+    "[${std.text.join(parsed ?? [], ",")}]"
+}
+
+priv fn all_merged(mut h: hosts.Hosts, project: str, links: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bytes = std.bytes.of_str(links)
+    let parsed: Option<bool> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let any = false
+        let ok = true
+        while c.next_elem()? is .Some(one) {
+            let text = std.text.from_utf8_slice(one.raw()?)?
+            any = true
+            let number = field_raw_app(text, "number")
+            let host = text_field(text, "host")
+            let repo = text_field(text, "repository")
+            let payload = "{\"projectId\":${std.json.encode(project)},\"repository\":${std.json.encode(repo)},\"number\":$number,\"host\":${std.json.encode(host)}}"
+            let summary = try { hosts.answer(mut h, "pullRequests.summary", payload)? } catch { _ => "" }
+            if !summary.contains("\"state\":\"merged\"") { ok = false }
+        }
+        any && ok
+    }
+    parsed ?? false
+}
+
+priv fn field_raw_app(json: str, name: str) -> str {
+    let raw: Option<str> = try { .Some(std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?)) } catch { _ => .None }
+    (raw ?? "").trim()
 }

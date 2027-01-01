@@ -33,6 +33,8 @@ pub struct Spec {
     pub effort: str,
     /// The Codex thread to continue, empty for a new conversation.
     pub resume: str,
+    /// JSON object of `mcp_servers.<name>` keys for this thread, empty for none.
+    pub mcp_config: str = "",
 }
 
 priv const FULL_ACCESS: str = "full-access"

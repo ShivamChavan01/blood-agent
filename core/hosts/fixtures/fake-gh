@@ -1,0 +1,138 @@
+#!/bin/sh
+# Stand-in for gh. Replays small recorded answers. Never talks to the network.
+log="${FAKE_GH_LOG:-}"
+if [ -n "$log" ]; then
+  printf '%s\n' "$*" >> "$log"
+fi
+
+mode="${FAKE_GH_MODE:-ok}"
+if [ "$mode" = "missing-auth" ]; then
+  echo "gh: not logged in. Run gh auth login" >&2
+  exit 1
+fi
+if [ "$mode" = "rate" ]; then
+  echo "API rate limit exceeded" >&2
+  exit 1
+fi
+
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.80.0 (fake)"
+  exit 0
+fi
+
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  echo "alice"
+  exit 0
+fi
+
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  body=$(cat)
+  case "$body" in
+    *reviewThreads*)
+      cat <<'EOF'
+{"data":{"repository":{"pullRequest":{"author":{"login":"alice","avatarUrl":null},"comments":{"totalCount":1,"nodes":[{"id":"IC_1","author":{"login":"alice","avatarUrl":null},"body":"Looks good","createdAt":"2026-12-01T00:00:00Z","url":"https://github.com/acme/app/pull/7#issuecomment-1","viewerDidAuthor":true}]},"reviews":{"nodes":[]},"reviewThreads":{"nodes":[{"id":"TH_1","isResolved":false,"isOutdated":false,"path":"src/a.ts","line":3,"diffSide":"RIGHT","comments":{"nodes":[{"id":"RC_1","author":{"login":"bob","avatarUrl":null},"body":"nit","createdAt":"2026-12-01T01:00:00Z","url":"https://github.com/acme/app/pull/7#discussion_r1"}]}}]},"commits":{"nodes":[{"commit":{"oid":"abc123","messageHeadline":"Add widget","committedDate":"2026-12-01T00:00:00Z","additions":2,"deletions":0,"changedFilesIfAvailable":1}}]},"reactionGroups":[]}}}}
+EOF
+      exit 0
+      ;;
+    *viewerViewedState*)
+      echo '{"data":{"repository":{"pullRequest":{"files":{"nodes":[{"path":"src/a.ts","viewerViewedState":"VIEWED"}]}}}}}'
+      exit 0
+      ;;
+    *addPullRequestReviewThreadReply*|*resolveReviewThread*|*unresolveReviewThread*|*addReaction*|*removeReaction*|*updateIssueComment*|*updatePullRequestReviewComment*|*markFileAsViewed*|*unmarkFileAsViewed*|*addPullRequestReview*)
+      echo '{"data":{}}'
+      exit 0
+      ;;
+    *PullRequestReviewThread*)
+      echo '{"data":{"node":{"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"RC_2","author":{"login":"bob","avatarUrl":null},"body":"more","createdAt":"2026-12-01T02:00:00Z","url":null}]}}}}'
+      exit 0
+      ;;
+  esac
+  echo '{"data":{}}'
+  exit 0
+fi
+
+if [ "$1" = "api" ] && [ "$2" = "--method" ]; then
+  exit 0
+fi
+
+if [ "$1" = "api" ]; then
+  case "$2" in
+    user/starred/*) exit 0 ;;
+    repos/*/collaborators*)
+      echo '[{"login":"alice","avatar_url":null},{"login":"bob","avatar_url":null}]'
+      exit 0
+      ;;
+    repos/*/contents/*)
+      echo '{"encoding":"base64","content":"aGVsbG8K"}'
+      exit 0
+      ;;
+    repos/*/issues/*/comments*)
+      echo '[{"id":"9","author":{"login":"alice"},"body":"later","createdAt":"2026-12-02T00:00:00Z","url":null}]'
+      exit 0
+      ;;
+    *)
+      echo '{}'
+      exit 0
+      ;;
+  esac
+fi
+
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat <<'EOF'
+[{"number":7,"title":"Add widget","url":"https://github.com/acme/app/pull/7","author":{"login":"alice","name":"Alice","avatarUrl":null},"headRefName":"feat","baseRefName":"main","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","labels":[{"name":"bug","color":"ff0000","description":null}],"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{"name":"ci","conclusion":"SUCCESS","detailsUrl":"https://example.invalid/ci"}],"reviewRequests":[{"login":"bob"}]}]
+EOF
+  exit 0
+fi
+
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  cat <<'EOF'
+{"number":7,"title":"Add widget","body":"Please review","url":"https://github.com/acme/app/pull/7","author":{"login":"alice","name":"Alice","avatarUrl":null},"headRefName":"feat","baseRefName":"main","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","additions":4,"deletions":1,"changedFiles":1,"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"mergedAt":null,"mergeCommit":null,"mergedBy":null,"labels":[{"name":"bug","color":"ff0000"}],"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{"name":"ci","conclusion":"SUCCESS","detailsUrl":null}],"reviewRequests":[{"login":"bob"}],"headRefOid":"abc123","headRepository":{"nameWithOwner":"acme/app"},"maintainerCanModify":true,"autoMergeRequest":null,"files":[{"path":"src/a.ts","additions":4,"deletions":1}],"id":"PR_7","baseRefOid":"def456"}
+EOF
+  exit 0
+fi
+
+if [ "$1" = "pr" ]; then
+  echo "https://github.com/acme/app/pull/7"
+  exit 0
+fi
+
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  cat <<'EOF'
+[{"number":3,"title":"Broken widget","url":"https://github.com/acme/app/issues/3","author":{"login":"alice","name":null,"avatarUrl":null},"state":"OPEN","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"assignees":[{"login":"bob","name":null,"avatarUrl":null}],"labels":[{"name":"bug","color":"ff0000"}],"comments":[]}]
+EOF
+  exit 0
+fi
+
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  cat <<'EOF'
+{"number":3,"title":"Broken widget","body":"It fails","url":"https://github.com/acme/app/issues/3","author":{"login":"alice","name":null,"avatarUrl":null},"state":"OPEN","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"assignees":[],"labels":[],"comments":[{"id":"1","author":{"login":"bob"},"body":"seen","createdAt":"2026-12-01T03:00:00Z","url":null}],"id":"I_3"}
+EOF
+  exit 0
+fi
+
+if [ "$1" = "issue" ] && [ "$2" = "create" ]; then
+  echo "https://github.com/acme/app/issues/4"
+  exit 0
+fi
+
+if [ "$1" = "issue" ]; then
+  exit 0
+fi
+
+if [ "$1" = "label" ] && [ "$2" = "list" ]; then
+  echo '[{"name":"bug","color":"ff0000","description":"defect"}]'
+  exit 0
+fi
+
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  echo '{"nameWithOwner":"acme/app","url":"https://github.com/acme/app","sshUrl":"git@github.com:acme/app.git"}'
+  exit 0
+fi
+
+if [ "$1" = "repo" ] && [ "$2" = "create" ]; then
+  echo "https://github.com/acme/app"
+  exit 0
+fi
+
+echo "fake-gh: unexpected $*" >&2
+exit 1

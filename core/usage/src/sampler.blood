@@ -1,0 +1,38 @@
+/// Samples kept while a diagnostics page is open. History RPCs read this store.
+/// Nothing is kept once the last subscriber leaves.
+namespace usage
+
+pub struct Store {
+    pub live: bool,
+    pub stop: bool,
+    pub latest: str,
+    pub samples: Vec<Sample>,
+    pub prev: Prev,
+    pub watching: Vec<(u64, u64)>,
+}
+
+pub fn Store.new() -> Store {
+    Store { live: false, stop: false, latest: "", samples: [], prev: Prev.new(), watching: [] }
+}
+
+/// History JSON from whatever is currently retained.
+pub fn Store.history(s: Store, payload: str, now: str, telemetry: bool) -> str {
+    history_of(std.json.Cursor.new(payload), now, telemetry, s.samples.clone(), if s.live { SAMPLE_MS } else { 0u64 })
+}
+
+/// One sample into `store`. Gives back the snapshot and who should hear it.
+/// Empty watching means nobody is looking, so the store is cleared.
+pub fn Store.tick(mut s: Store) -> (str, Vec<(u64, u64)>) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.live {
+        s.samples.clear()
+        s.latest = ""
+        s.prev = Prev.new()
+        return ("", [])
+    }
+    let (snap, held) = sample("/proc", std.os.current_pid().to_u64(), mut s.prev)
+    s.latest = snap.clone()
+    s.samples.push(held)
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+    s.samples = trim_samples(s.samples, now_ms)
+    (snap, s.watching.clone())
+}

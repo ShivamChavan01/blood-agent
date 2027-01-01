@@ -1,0 +1,228 @@
+namespace usage
+
+@derive(std.Json, Copy)
+struct Tokens {
+    input: u64 = 0,
+    read: u64 = 0,
+    write: u64 = 0,
+    long_write: u64 = 0,
+    output: u64 = 0,
+    reasoning: u64 = 0,
+}
+
+@derive(std.Json)
+struct Record {
+    at: i64,
+    model: str,
+    session: str,
+    project: str,
+    key: str,
+    tokens: Tokens,
+    reported: f64 = -1.0,
+    fast: bool = false,
+}
+
+@derive(std.Json)
+struct State {
+    session: str = "",
+    project: str = "",
+    model: str = "",
+    last: str = "",
+    cumulative: str = "",
+    baseline: Tokens = Tokens {},
+    latest: i64 = 0,
+    pending: Vec<Record> = [],
+    fork: i64 = 0,
+    ledger: bool = false,
+    fast: bool = false,
+    malformed: u64 = 0,
+}
+
+fn string(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+fn count(c: std.json.Cursor, key: str) -> u64 {
+    std.num.min(c.u64_or(key, 0) ?? 0, 1_000_000_000_000u64)
+}
+
+fn millis(s: str) -> i64 {
+    try { std.time.parse_rfc3339(s)?.ns / 1_000_000i64 } catch { std.Malformed { .. } => -1i64 }
+}
+
+fn claude_tokens(u: std.json.Cursor) -> Tokens {
+    let output = count(u, "output_tokens")
+    let thinking = try { count(u.field("output_tokens_details")?, "thinking_tokens") } catch { std.json.Bad { .. } => 0u64 }
+    let hour = try { count(u.field("cache_creation")?, "ephemeral_1h_input_tokens") } catch { std.json.Bad { .. } => 0u64 }
+    Tokens {
+        input: count(u, "input_tokens"), read: count(u, "cache_read_input_tokens"),
+        write: count(u, "cache_creation_input_tokens"), long_write: hour,
+        output, reasoning: std.num.min(output, thinking),
+    }
+}
+
+fn claude(c: std.json.Cursor, mut rows: Vec<Record>) fails { std.json.Bad } {
+    let msg = c.field("message")?
+    let .Some(u) = msg.opt_field("usage")? else { return }
+    let model = string(msg, "model").trim()
+    if model.is_empty() || model == "<synthetic>" { return }
+    let id = string(msg, "id")
+    let request = string(c, "requestId")
+    let key = if id.is_empty() && request.is_empty() { "" } else { "$id:$request" }
+    let at = millis(string(c, "timestamp"))
+    let session = string(c, "sessionId")
+    let project = string(c, "cwd")
+    rows.push(Record {
+        at, session: session.clone(), project: project.clone(), model, key: key.clone(),
+        tokens: claude_tokens(u), reported: c.f64_or("costUSD", -1.0) ?? -1.0,
+        fast: string(u, "speed") == "fast",
+    })
+    let .Some(items) = u.opt_field("iterations")? else { return }
+    let i: u64 = 0
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        i += 1
+        let name = string(item, "model").trim()
+        if string(item, "type") == "advisor_message" && !name.is_empty() {
+            rows.push(Record { at, session: session.clone(), project: project.clone(), model: name,
+                key: if key.is_empty() { "" } else { "$key:advisor:$i" }, tokens: claude_tokens(item) })
+        }
+    }
+}
+
+fn codex_tokens(u: std.json.Cursor) -> Tokens {
+    let input = count(u, "input_tokens")
+    let read = count(u, "cached_input_tokens")
+    let write = count(u, "cache_write_input_tokens")
+    let output = count(u, "output_tokens")
+    if read + write > input { return Tokens {} }
+    Tokens { input: input - read - write, read, write, output, reasoning: count(u, "reasoning_output_tokens") }
+}
+
+fn plus(a: Tokens, b: Tokens) -> Tokens {
+    Tokens { input: a.input + b.input, read: a.read + b.read, write: a.write + b.write,
+        output: a.output + b.output, reasoning: a.reasoning + b.reasoning }
+}
+
+fn request(state: State, at: i64, tokens: Tokens, key: str) -> Record {
+    Record { at, key: key.clone(), tokens, session: state.session.clone(), project: state.project.clone(),
+        model: state.model.clone(), fast: state.fast }
+}
+
+// Anonymous requests may be interrupted before a snapshot. Only attribute
+// the prefix when it explains the entire gap up to the reported request.
+fn bridge(mut state: State, total: Tokens, last: Tokens, mut rows: Vec<Record>) {
+    if state.pending.is_empty() { return }
+    let n = state.pending.len()
+    let sum = state.baseline
+    for i in 0..n { sum = plus(sum, state.pending[i].tokens) }
+    if std.json.encode(sum) == std.json.encode(total) && std.json.encode(state.pending[n - 1].tokens) == std.json.encode(last) {
+        let _ = state.pending.pop() ?? return
+        while !state.pending.is_empty() { rows.push(state.pending.pop() ?? return) }
+    }
+    state.pending.clear()
+}
+
+fn codex(c: std.json.Cursor, kind: str, mut state: State, mut rows: Vec<Record>) fails { std.json.Bad } {
+    let p = c.field("payload")?
+    if kind == "session_meta" {
+        if !state.session.is_empty() { return }
+        state.session = p.str_or("id", string(p, "session_id"))?
+        state.project = string(p, "cwd")
+        state.model = string(p, "model").trim()
+        let spawned = (try { p.field("source")?.field("subagent")?.field("thread_spawn")?.field("parent_thread_id")?.as_str()? }).is_ok()
+        if !string(p, "forked_from_id").is_empty() || spawned {
+            state.fork = millis(string(c, "timestamp"))
+        }
+        return
+    }
+    if kind == "event_msg" && string(p, "type") == "thread_settings_applied" {
+        let tier = string(p.field("thread_settings")?, "service_tier")
+        state.fast = tier == "priority" || tier == "fast"
+        return
+    }
+    if kind == "turn_context" || kind == "thread_settings" {
+        if kind == "turn_context" { state.ledger = false }
+        let model = string(p, "model").trim()
+        if !model.is_empty() { state.model = model }
+        let cwd = string(p, "cwd")
+        if !cwd.is_empty() { state.project = cwd }
+        let tier = string(p, "service_tier")
+        if !tier.is_empty() { state.fast = tier == "priority" || tier == "fast" }
+        return
+    }
+    let ledger = kind == "token_usage_record"
+    if !ledger && (kind != "event_msg" || string(p, "type") != "token_count") { return }
+    let at = millis(string(c, "timestamp"))
+    if at < 0 || state.model.is_empty() { return }
+    let copied = state.fork > 0 && at < state.fork + 1000
+    state.fork = if copied { at } else { 0i64 }
+    let key: str = ""
+    let tokens = Tokens {}
+    if ledger {
+        let id = string(p, "response_id")
+        state.ledger = !id.is_empty()
+        if copied { return }
+        tokens = codex_tokens(p.field("usage")?)
+        if !state.ledger {
+            if state.pending.len() < 1024 {
+                let tag = "${state.session}:pending:$at:${state.pending.len()}"
+                let row = request(state, at, tokens, tag)
+                state.pending.push(row)
+            } else { state.malformed += 1 }
+            return
+        }
+        while !state.pending.is_empty() {
+            let pending = state.pending.pop() ?? break
+            state.baseline = plus(state.baseline, pending.tokens)
+            rows.push(pending)
+        }
+        state.baseline = plus(state.baseline, tokens)
+        state.cumulative = std.json.encode(state.baseline)
+        key = "${state.session}:response:$id"
+    } else {
+        let .Some(info) = p.opt_field("info")? else { return }
+        let last = info.field("last_token_usage")?
+        tokens = codex_tokens(last)
+        let signature = std.json.encode(tokens)
+        if info.opt_field("total_token_usage")? is .Some(total) {
+            let current = codex_tokens(total)
+            let cumulative = std.json.encode(current)
+            if cumulative == state.cumulative || at < state.latest { return }
+            if !copied && !state.ledger && !state.cumulative.is_empty() { bridge(mut state, current, tokens, mut rows) }
+            state.pending.clear()
+            state.baseline = current
+            state.latest = at
+            state.cumulative = cumulative
+            key = "${state.session}:$at:${state.cumulative}"
+        } else {
+            if state.ledger || (state.last == signature && !copied) { return }
+            state.pending.clear()
+            state.baseline = plus(state.baseline, tokens)
+            state.cumulative = std.json.encode(state.baseline)
+            key = "${state.session}:$at:$signature"
+        }
+        state.last = if copied { "" } else { signature }
+        if copied || state.ledger { return }
+        let total = last.u64_or("total_tokens", tokens.input + tokens.read + tokens.write + tokens.output)?
+        if tokens.reasoning > tokens.output || (tokens.input + tokens.read + tokens.write + tokens.output > 0 && total != tokens.input + tokens.read + tokens.write + tokens.output) {
+            state.malformed += 1
+            return
+        }
+    }
+    if tokens.input + tokens.read + tokens.write + tokens.output == 0 { return }
+    rows.push(request(state, at, tokens, key))
+}
+
+fn parse_line(line: [u8], is_claude: bool, mut state: State, mut rows: Vec<Record>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let check = std.json.Cursor.new(line)
+    check.skip_value()?
+    if !check.at_end() { state.malformed += 1; return }
+    let kind = c.field("type")?.as_str()?
+    if is_claude {
+        if kind == "assistant" { claude(c, mut rows)? }
+    } else if kind == "session_meta" || kind == "turn_context" || kind == "event_msg" || kind == "token_usage_record" || kind == "thread_settings" {
+        codex(c, kind, mut state, mut rows)?
+    }
+}

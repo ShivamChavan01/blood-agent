@@ -39,6 +39,21 @@ const upload = async (type, name, mimeType, bytes, headers = { cookie, origin: u
 const load = async (attachment) => { const got = await request("assets.createUrl", { resource: { _tag: "attachment", attachmentId: attachment.id } }); return { ...got, bytes: Buffer.from(await (await fetch(url + got.relativeUrl, { headers: { cookie } })).arrayBuffer()) }; };
 const same = (what, got, want) => { if (got !== want) { console.log("WRONG", what, JSON.stringify(got), "wanted", JSON.stringify(want)); finish(1); } console.log("ok", what); };
 const refused = (promise) => promise.then(() => "not refused", (e) => e.message);
+if (scenario === "review") {
+  const { execFileSync } = await import("node:child_process"), { writeFileSync: write } = await import("node:fs");
+  const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+  git(cwd, "config", "user.name", "Test"); git(cwd, "config", "user.email", "test@example.com");
+  write(cwd + "/seen.txt", "alpha\nbeta\n"); git(cwd, "add", "seen.txt"); git(cwd, "commit", "-qm", "seen");
+  write(cwd + "/seen.txt", "alpha\nBETA\n");
+  const preview = await request("review.getDiffPreview", { cwd, sourceKind: "working-tree", metadataOnly: true });
+  const file = preview.sources?.[0]?.files?.find((f) => f.path === "seen.txt");
+  same("the preview lists the changed file", file?.path, "seen.txt");
+  const contents = await request("review.getDiffFileContents", { cwd, sourceKind: "working-tree", changeType: "change", baseRef: "HEAD", headRef: null, oldPath: "seen.txt", newPath: "seen.txt" });
+  same("old text", contents.oldContents, "alpha\nbeta\n");
+  same("new text", contents.newContents, "alpha\nBETA\n");
+  same("a path that leaves the folder is refused", (await refused(request("review.getDiffFileContents", { cwd, sourceKind: "working-tree", changeType: "change", baseRef: "HEAD", headRef: null, oldPath: "../x", newPath: "seen.txt" }))).length > 0, true);
+  finish(0);
+}
 if (scenario === "git") {
   const { execFileSync } = await import("node:child_process"), { writeFileSync: write } = await import("node:fs");
   const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
@@ -61,6 +76,22 @@ if (scenario === "git") {
   same("worktree branch", git(made.path, "branch", "--show-current"), "wt/a"); console.log(made.path);
   await request("vcs.removeWorktree", { cwd, path: made.path, force: true }); same("worktree is gone", existsSync(made.path), false);
   await request("vcs.switchRef", { cwd, refName: "master" }); same("switched back", git(cwd, "branch", "--show-current"), "master");
+  finish(0);
+}
+if (scenario === "term") {
+  // A shell keeps its output for the next screen that looks at it, also one of another size.
+  const attach = (cols, rows) => { const seen = { text: "", snap: null, kinds: [] }; request("terminal.attach", { threadId: "probe", terminalId: "term-1", cwd, cols, rows, restartIfNotRunning: true }, (v) => { seen.kinds.push(v.type); if (v.snapshot) { seen.snap = v.snapshot; seen.text = v.snapshot.history; } if (v.type === "output") seen.text += v.data; if (v.type === "cleared") seen.text = ""; }).catch(() => {}); seen.id = next - 1; return seen; };
+  const one = attach(140, 12); await until("a shell", () => one.text.includes("$"));
+  await request("terminal.write", { threadId: "probe", terminalId: "term-1", data: "seq 1 400; echo COPY-$((1+1))\r" });
+  await until("the output", () => one.text.includes("COPY-2"));
+  ws.send(JSON.stringify({ _tag: "Interrupt", requestId: one.id })); await new Promise((r) => setTimeout(r, 300));
+  for (const [cols, rows] of [[140, 12], [90, 30]]) {
+    const again = attach(cols, rows); await until("the old output", () => again.snap); await new Promise((r) => setTimeout(r, 400));
+    console.log("again", cols, rows, "history", again.snap.history.length, "then", again.kinds.join());
+    same("the old output is there", again.snap.history.includes("399") && again.text.includes("COPY-2"), true);
+    if (process.env.SHOW_TERM) console.log(JSON.stringify(again.text.slice(-300)));
+    ws.send(JSON.stringify({ _tag: "Interrupt", requestId: again.id }));
+  }
   finish(0);
 }
 if (scenario === "files") {
@@ -103,6 +134,86 @@ if (scenario === "files") {
   same("the whole configuration", (await request("server.getConfig", {})).settings.sidebarAutoSettleAfterDays, 12);
   finish(0);
 }
+if (scenario === "mcp") {
+  // Settings MCP servers reach the agent, and the two listing calls answer for real.
+  const { writeFileSync, readFileSync, mkdirSync } = await import("node:fs");
+  const script = process.env.STANDIN_MCP;
+  same("stand-in MCP script", Boolean(script), true);
+  await request("server.updateSettings", { patch: { mcpServers: { standin: { enabled: true, transport: { type: "stdio", command: "node", args: [script] } } } } });
+  const gateway = await request("mcpGateway.servers", {});
+  same("gateway lists the server", gateway.servers?.some((s) => s.name === "standin" && s.signIn === "no-sign-in"), true);
+  const home = process.env.HOME;
+  mkdirSync(home + "/.claude", { recursive: true });
+  writeFileSync((process.env.CLAUDE_CONFIG_DIR || home + "/.claude") + "/.claude.json", JSON.stringify({ mcpServers: { fromclaude: { command: "echo", args: ["hi"] } } }));
+  mkdirSync(process.env.CODEX_HOME || home + "/.codex", { recursive: true });
+  const codexCfg = (process.env.CODEX_HOME || home + "/.codex") + "/config.toml";
+  const had = existsSync(codexCfg) ? readFileSync(codexCfg, "utf8") : "";
+  if (!had.includes("[mcp_servers.fromcodex]")) writeFileSync(codexCfg, had + "\n[mcp_servers.fromcodex]\ncommand = \"echo\"\n");
+  const own = await request("tools.agentMcpServers", {});
+  same("Claude's own server is listed", own.servers?.some((s) => s.name === "fromclaude"), true);
+  same("Codex's own server is listed", own.servers?.some((s) => s.name === "fromcodex"), true);
+  const threadId = uuid();
+  const runs = new Map();
+  const selection = process.env.PROBE_DRIVER === "codex" ? { instanceId: "codex", model: "gpt-5.5", options: [{ id: "reasoningEffort", value: "low" }] } : { instanceId: "claudeAgent", model: "claude-opus-5-6" };
+  await request("orchestration.launchThread", { commandId: uuid(), creationSource: "web", threadId, projectId: project.id, title: "MCP", modelSelection: selection, runtimeMode: "full-access", interactionMode: "default", workspaceStrategy: { type: "root", branch: "master" }, initialMessage: { messageId: uuid(), text: "Say hello please", attachments: [] } });
+  request("orchestration.subscribeThread", { threadId, requestCompletionMarker: true }, (v) => { if (v.kind === "snapshot") { for (const r of v.projection.runs ?? []) runs.set(r.id, r); } if (v.kind === "event" && String(v.event?.type ?? "").startsWith("run.")) runs.set(v.event.payload.id, v.event.payload); }).catch(() => {});
+  await until("the MCP turn to end", () => [...runs.values()].some((r) => r.status === "completed" || r.status === "failed"), 40000);
+  same("the MCP turn completed", [...runs.values()].some((r) => r.status === "completed"), true);
+  finish(0);
+}
+if (scenario === "pages") {
+  // The pages around the chats: agents, usage, pull requests and issues.
+  const { execFileSync } = await import("node:child_process");
+  const agents = ["antigravity", "cursor", "opencode", "githubCopilot"];
+  let now = (await request("server.getConfig", {})).providers;
+  const list = () => now.filter((p) => agents.includes(p.driver));
+  request("subscribeServerConfig", {}, (v) => { if (v.type === "providerStatuses") now = v.payload.providers; }).catch(() => {});
+  same("the other agents are here", list().map((p) => p.driver).join(), agents.join());
+  await request("server.refreshProviders", {});
+  await until("their models", () => list().every((p) => p.models.length));
+  console.log("  ", list().map((p) => p.displayName + " " + p.version + ": " + p.models.length + " models").join(", "));
+  const day = (ago) => new Date(Date.now() - ago * 864e5).toISOString().slice(0, 10);
+  let t = at(); const usage = await request("server.getUsageSummary", { sinceDay: day(7), untilDay: day(0), timeZone: "UTC" });
+  console.log("   usage in", at() - t, "ms:", Object.keys(usage).join(" "));
+  for (const tag of ["server.getDatabaseStorage", "server.getHostResources", "server.getProcessDiagnostics", "server.getTraceDiagnostics", "server.getWrappedHistory", "server.discoverSourceControl", "sourceControl.appAccess", "issueTrackers.list"])
+    same(tag, typeof await request(tag, {}), "object");
+  const repo = cwd + "/../hosted", projectId = uuid();
+  execFileSync("git", ["init", "-q", repo]); execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/acme/app.git"]);
+  await request("projects.mutate", { commandId: uuid(), type: "project.create", projectId, title: "Hosted", workspaceRoot: repo });
+  const plain = [], scoped = [];
+  request("pullRequests.subscribeRefreshes", {}, (v) => plain.push(v)).catch(() => {});
+  request("pullRequests.subscribeRefreshes", { scoped: true }, (v) => scoped.push(v)).catch(() => {});
+  await until("the first counts", () => plain.length && scoped.length);
+  const ref = { projectId, repository: "acme/app", number: 7 };
+  t = at(); const prs = await request("pullRequests.list", { state: "open", projectId });
+  console.log("   pull requests in", at() - t, "ms"); same("a pull request is listed", JSON.stringify(prs).includes('"number":7'), true);
+  t = at(); await request("pullRequests.list", { state: "open", projectId }); console.log("   and again in", at() - t, "ms");
+  same("its page", (await request("pullRequests.detail", ref)).number ?? 7, 7);
+  await request("pullRequests.comment", { ...ref, body: "hello" });
+  await until("the screens to hear of the comment", () => plain.length > 1 && scoped.length > 1);
+  same("what changed", scoped.at(-1).reason + " " + scoped.at(-1).scope.projectId, "mutation " + projectId);
+  same("the issues", typeof await request("issues.list", { projectId, state: "open" }), "object");
+  finish(0);
+}
+if (scenario === "upkeep") {
+  const snaps = [];
+  request("subscribeResourceTelemetry", {}, (v) => snaps.push(v)).catch(() => {});
+  await until("a live resource snapshot", () => snaps.length, 12000);
+  const first = snaps[0];
+  same("the core is in the snapshot", first.processes?.some((p) => p.category === "server" && p.residentBytes > 0), true);
+  same("groups are present", typeof first.groups?.backend?.processCount, "number");
+  await until("a second snapshot", () => snaps.length > 1, 8000);
+  const hist = await request("server.getResourceTelemetryHistory", { windowMs: 60000, bucketMs: 5000 });
+  same("history kept the samples", hist.retainedSampleCount > 0, true);
+  const proc = await request("server.getProcessResourceHistory", { windowMs: 60000, bucketMs: 5000 });
+  same("process history kept the samples", proc.retainedSampleCount > 0, true);
+  let report;
+  request("server.getStorageCleanupReport", {}, (v) => { report = v; }).catch(() => {});
+  await until("the cleanup report stream", () => report !== undefined);
+  const ran = await request("server.runStorageCleanup", {});
+  same("cleanup returns a report", ran.trigger, "manual");
+  finish(0);
+}
 if (scenario === "projects") {
   const projectId = uuid();
   const change = (type, fields) => request("projects.mutate", { commandId: uuid(), type, projectId, ...fields });
@@ -115,9 +226,37 @@ const say = { image: "What is in this? [[picture]]", rollback: "Now [[bash]] mak
 const threadId = uuid(), runs = new Map(), items = new Map(), requests = new Map(); let sentAt = at();
 const modelSelection = process.env.PROBE_DRIVER === "codex"
   ? { instanceId: "codex", model: "gpt-5.5", options: [{ id: "reasoningEffort", value: "low" }] }
+  : process.env.PROBE_DRIVER === "cursor" ? { instanceId: "cursor", model: "auto" }
+  : process.env.PROBE_DRIVER === "opencode" ? { instanceId: "opencode", model: "opencode/big-pickle" }
+  : process.env.PROBE_DRIVER === "githubCopilot" ? { instanceId: "githubCopilot", model: "claude-sonnet-5.5" }
   : process.env.PROBE_DRIVER === "antigravity"
   ? { instanceId: "antigravity", model: "gemini-3.8-pro", options: [{ id: "thought_level", value: "low" }] }
   : { instanceId: "claudeAgent", model: "claude-opus-5-6" };
+if (scenario === "tasks") {
+  // Scheduled tasks: by the clock, stopped by their script, and by hand in one chat.
+  let tasks = [], chats = new Map();
+  request("scheduledTasks.subscribe", {}, (v) => { tasks = v.tasks; }).catch(() => {});
+  request("orchestration.subscribeShell", {}, (v) => { for (const t of v.snapshot?.threads ?? []) chats.set(t.id, t); if (v.thread) chats.set(v.thread.id, v.thread); }).catch(() => {});
+  const plan = (title, fields) => request("scheduledTasks.upsert", { title, prompt: "Say hello please", enabled: true, projectId: project.id, workspaceStrategy: { type: "root", branch: "master" }, modelSelection, runtimeMode: "full-access", interactionMode: "default", ...fields });
+  const soon = () => ({ type: "once", runAt: new Date(Date.now() + 1500).toISOString() });
+  const named = (title) => tasks.find((t) => t.title === title), made = (title) => [...chats.values()].filter((t) => t.title === title);
+  const began = Date.now();
+  await plan("By the clock", { schedule: soon() });
+  await plan("Stopped", { schedule: soon(), gateScript: "exit 3" });
+  await plan("Let through", { schedule: soon(), gateScript: "test -e README" });
+  same("they are listed", tasks.length, 3);
+  await until("the tasks to run", () => made("By the clock").length && made("Let through").length);
+  console.log("   began", Date.now() - began, "ms after they were saved for 1500 ms later");
+  await until("the finished ones to go", () => !named("By the clock") && !named("Let through"));
+  same("the stopped one made no chat", made("Stopped").length, 0);
+  await plan("By hand", { schedule: { type: "interval", everyMs: 3600000 }, threadMode: "continue" });
+  await until("it in the list", () => named("By hand"));
+  const id = named("By hand").id;
+  for (let n = 1; n <= 2; n++) { await request("scheduledTasks.runNow", { id }); await until("run " + n, () => named("By hand").runCount === n && !named("By hand").lastRunInProgress); same("run " + n, named("By hand").lastRunStatus, "succeeded"); }
+  same("both runs are in one chat", made("By hand").length, 1);
+  await request("scheduledTasks.delete", { id }); await until("it to go", () => !named("By hand"));
+  finish(0);
+}
 if (scenario === "pair") {
   // A browser that came in by a read-only link can look and nothing else.
   const post = async (path, body, as = cookie) => { const r = await fetch(url + path, { method: "POST", headers: { "content-type": "application/json", origin: url, ...(as && { cookie: as }) }, body: JSON.stringify(body) }); return { status: r.status, cookie: r.headers.getSetCookie().map((c) => c.split(";")[0]).join("; "), ...(await r.json()) }; };
@@ -187,7 +326,7 @@ if (scenario === "memory" || scenario === "switch") {
       const sh = (c) => { try { return execFileSync("sh", ["-c", c], { encoding: "utf8" }).trim(); } catch { return ""; } };
       const below = (pid) => sh(`pgrep -P ${pid}`).split("\n").filter(Boolean).flatMap((p) => [p, ...below(p)]);
       for (const p of below(sh(`pgrep -f "^./core.out --port ${new URL(url).port} "`))) sh(`kill -9 ${p}`);
-      for (const d of [process.env.CLAUDE_CONFIG_DIR + "/projects", process.env.CODEX_HOME + "/sessions", process.env.HOME + "/../antigravity.jsonl.sessions"]) rmSync(d, { recursive: true, force: true });
+      for (const d of [process.env.CLAUDE_CONFIG_DIR + "/projects", process.env.CODEX_HOME + "/sessions", ...["antigravity", "cursor", "opencode", "githubCopilot"].map((d) => process.env.HOME + `/../${d}.jsonl.sessions`)]) rmSync(d, { recursive: true, force: true });
       await new Promise((r) => setTimeout(r, 300));
       await hold("an agent that lost its conversation", "one:1 two:1 three:1 four:1", modelSelection);
       same("went on in a new one", (await kept()).ids !== before.ids, true);

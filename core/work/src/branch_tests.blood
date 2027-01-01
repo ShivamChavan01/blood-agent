@@ -1,0 +1,52 @@
+/// Tests for branch names, renames and the writer that Codex stands behind. All programs are stand-ins.
+namespace work
+
+test "branches are named after the user's choice" {
+    assert(format_branch("Fix the Login page!", "static", "t3") == "t3/fix-the-login-page")
+    assert(format_branch("Fix login", "static", " my team/a b/ ") == "my-team/a-b/fix-login")
+    assert(format_branch("Fix login", "static", "") == "fix-login")
+    assert(format_branch("fix/Login page", "semantic", "t3") == "fix/login-page")
+    assert(format_branch(" JIRA-12_Login ", "custom", "t3") == "JIRA-12_Login")
+}
+
+test "only names the screen made up are temporary" {
+    for name in ["t3/0a1b2c3d", "t3-0A1B2C3D", "t3code/0a1b2c3d", "t3code/0a1b2c3d-1111-4222-8333-444455556666"] { assert(is_temporary_branch(name)) }
+    for name in ["t3/fix", "t3/0a1b2c3", "main", "t3/0a1b2c3z", "my/0a1b2c3d"] { assert(!is_temporary_branch(name)) }
+}
+
+test "a taken branch name gets a number" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-branch")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let repo: str = std.path.join(tmp.path(), "r")
+        make_repo_with_commit(repo, "a.txt", "a", "first")?
+        let _ = run_git_write(repo, "", [], ["branch", "t3/login"], "branch")?
+        let _ = run_git_write(repo, "", [], ["switch", "-c", "t3/0a1b2c3d"], "switch")?
+        assert(rename_branch(repo, "t3/0a1b2c3d", "t3/login")? == "t3/login-2")
+        assert(run_git_write(repo, "", [], ["branch", "--show-current"], "show")?.trim() == "t3/login-2")
+        let gone: bool = try { let _ = rename_branch(repo, "t3/0a1b2c3d", "t3/other")?; false } catch { _ => true }
+        assert(gone)
+    }
+}
+
+test "Codex writes names with the chosen model" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("work-branch")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let program: str = std.path.join(tmp.path(), "codex")
+        let seen: str = std.path.join(tmp.path(), "seen")
+        write_exec_script(program, "#!/bin/sh\necho \"$*\" > $seen\ncat >> $seen\necho thinking >&2\necho '{\"branch\":\"fix login\",\"title\":\"Login fix\"}'\n")?
+        let w: Writer = Writer.new([program])
+        w.codex = true
+        w.dir = tmp.path().clone()
+        w.model = "small"
+        w.effort = "low"
+        assert(generate_branch_name(w, tmp.path(), "please fix login", "") == .Some("fix login"))
+        let said: str = std.sys.Fs.read_text(seen)?
+        assert(said.contains("--model small"))
+        assert(said.contains("model_reasoning_effort=\"low\""))
+        assert(said.contains("please fix login"))
+        assert(generate_title(w, tmp.path(), "old", "hi", "Always in French") == .Some("Login fix"))
+        assert(std.sys.Fs.read_text(seen)?.contains("Always in French"))
+    }
+}

@@ -28,6 +28,14 @@ pub enum Event {
     Restored { thread: str, ordinal: u64, error: str },
     /// The name asked for by title request `request`, empty when none could be made.
     Titled { thread: str, request: str, title: str },
+    /// The branch `old` of the worktree at `path` is called `branch` now.
+    BranchRenamed { path: str, old: str, branch: str },
+    /// The script of a scheduled task said whether `run` goes on.
+    Gated { run: str, passed: bool, error: str },
+    /// Request `tag` changed something on a Git host.
+    HostChanged { tag: str, payload: str },
+    /// A fetch from a Git host is over, whether or not it brought anything.
+    Fetched,
     /// More values for the open stream `id`, as a JSON array. Goes to the screen as it is.
     Stream { conn: u64, id: u64, values: str },
     /// Files changed under a watched folder.

@@ -1,0 +1,557 @@
+/// Settings the core keeps, and the few this window uses for new chats and confirms.
+namespace window
+
+@derive(Copy, Eq)
+enum SetSection { General, Agents, Git, Cleanup, Mcp, Keys, Links, Monitor }
+
+enum SettingsMsg {
+    Section(SetSection),
+    Flag { key: str, on: bool },
+    Text { key: str, value: str },
+    Save(str),
+    Pick { key: str, value: str },
+    Model { key: str, driver: str, slug: str },
+    AgentOn { id: str, on: bool },
+    AgentPath { id: str, value: str },
+    SavePath(str),
+    HideModel { driver: str, slug: str, hide: bool },
+    Days { key: str, value: str },
+    Style(str),
+    Branch(str),
+    Place(str),
+    Access(str),
+    Stream(str),
+    Settle(str),
+    McpAdd,
+    McpEdit(str),
+    McpDrop(str),
+    McpOn { name: str, on: bool },
+    McpSave,
+    McpCancel,
+    CleanRun,
+    Pair,
+    RevokeLink(str),
+    RevokeClient(str),
+    RevokeOthers,
+    Again,
+}
+
+struct AgentRow {
+    id: str,
+    driver: str,
+    name: str,
+    version: str,
+    auth: str,
+    on: bool,
+    path: str,
+    models: Vec<(str, str, bool)>,
+}
+
+struct McpRow {
+    name: str,
+    on: bool,
+    kind: str,
+    target: str,
+    secret: bool,
+}
+
+struct LinkRow { id: str, label: str, expires: str }
+struct ClientRow { id: str, label: str, current: bool, connected: bool }
+
+struct SettingsPage {
+    waiting: bool = false,
+    json: str = "",
+    prev: str = "",
+    why: str = "",
+    section: SetSection = .General,
+    save: u64 = 0,
+    config: u64 = 0,
+    clean: u64 = 0,
+    live: u64 = 0,
+    access: u64 = 0,
+    http: u64 = 0,
+    place: str = "local",
+    access_mode: str = "full-access",
+    model_driver: str = "",
+    model_slug: str = "",
+    confirm_archive: bool = false,
+    confirm_delete: bool = true,
+    settle: str = "7",
+    settle_merge: bool = true,
+    settle_pr: bool = false,
+    stream: str = "paragraph",
+    awake: bool = true,
+    branch_mode: str = "static",
+    branch_prefix: str = "",
+    branch_rules: str = "",
+    auto_pull: bool = false,
+    worktrees: str = "",
+    title_rules: str = "",
+    write_driver: str = "",
+    write_slug: str = "",
+    commit_driver: str = "",
+    commit_slug: str = "",
+    style: str = "repo_conventions",
+    style_custom: str = "",
+    after_days: str = "",
+    settled_days: str = "",
+    on_merge: bool = false,
+    on_delete: bool = false,
+    unchanged: bool = false,
+    report: str = "",
+    agents: Vec<AgentRow> = [],
+    mcp: Vec<McpRow> = [],
+    mcp_edit: str = "",
+    mcp_name: str = "",
+    mcp_kind: str = "stdio",
+    mcp_target: str = "",
+    mcp_secret: str = "",
+    mcp_adding: bool = false,
+    links: Vec<LinkRow> = [],
+    clients: Vec<ClientRow> = [],
+    pair_text: str = "",
+    cpu: f64 = 0.0,
+    rss: u64 = 0,
+    procs: u64 = 0,
+    live_at: str = "",
+}
+
+fn State.open_settings(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    s.pages.settings.waiting = true
+    s.pages.settings.why = ""
+    if !s.held.is_empty() { s.read_held(); s.pages.settings.waiting = false }
+    let of = s.page_ask(.Settings, "server.getSettings", "{}")
+    s.pages.settings.save = of
+    s.pages.settings.config = s.page_ask(.Settings, "subscribeServerConfig", "{}")
+}
+
+fn State.take_settings(mut s: State, of: u64, came: Came, value: str) needs { ui.WindowHost, std.sys.Fs } {
+    if came == .Refused {
+        if of == s.pages.settings.save && !s.pages.settings.prev.is_empty() {
+            s.held = s.pages.settings.prev.clone()
+            s.read_held()
+            s.follow_held()
+        }
+        s.pages.settings.why = plain_refusal(value)
+        s.pages.settings.waiting = false
+        return
+    }
+    if of == s.pages.settings.save && came == .Answer {
+        s.held = value.clone()
+        s.read_held()
+        s.follow_held()
+        s.pages.settings.waiting = false
+        s.pages.settings.prev = ""
+        return
+    }
+    if of == s.pages.settings.config {
+        s.take_config(value)
+        return
+    }
+    if of == s.pages.settings.clean {
+        s.pages.settings.report = value.clone()
+        return
+    }
+    if of == s.pages.settings.live {
+        s.take_live(value)
+        return
+    }
+    if of == s.pages.settings.access {
+        s.take_access(value)
+        return
+    }
+    if came == .Answer && of == s.pages.settings.http {
+        s.take_http(value)
+    }
+}
+
+fn State.on_settings(mut s: State, move msg: SettingsMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    match move msg {
+        .Again => s.open_settings(),
+        .Section(sec) => s.open_section(sec),
+        .Flag { key, on } => {
+            if key.starts_with("worktree") { s.patch_held("{\"storageCleanup\":{\"$key\":${if on { "true" } else { "false" }}}}") }
+            else { s.patch_held("{\"$key\":${if on { "true" } else { "false" }}}") }
+        }
+        .Text { key, value } => s.set_draft(key, value),
+        .Save(key) => s.save_draft(key),
+        .Pick { key, value } => {
+            if key == "mcp_kind" { s.pages.settings.mcp_kind = value }
+            else { s.patch_held("{\"$key\":${std.json.encode(value)}}") }
+        }
+        .Model { key, driver, slug } => {
+            s.patch_held("{\"$key\":{\"instanceId\":${std.json.encode(driver)},\"model\":${std.json.encode(slug)}}}")
+        }
+        .AgentOn { id, on } => s.patch_agent(id, on, ""),
+        .AgentPath { id, value } => {
+            for a in mut s.pages.settings.agents { if a.id == id { a.path = value.clone() } }
+        }
+        .SavePath(id) => {
+            let path = ""
+            let on = true
+            for a in s.pages.settings.agents { if a.id == id { path = a.path.clone(); on = a.on } }
+            s.patch_agent(id, on, path)
+        }
+        .HideModel { driver, slug, hide } => {
+            s.patch_held("{\"setModelsHidden\":[{\"provider\":${std.json.encode(driver)},\"model\":${std.json.encode(slug)},\"hidden\":${if hide { "true" } else { "false" }}}]}")
+        }
+        .Days { key, value } => s.set_draft(key, value),
+        .Style(mode) => {
+            let custom = s.pages.settings.style_custom.clone()
+            s.patch_held("{\"sourceControlWritingStyle\":{\"mode\":${std.json.encode(mode)},\"customInstructions\":${std.json.encode(custom)}}}")
+        }
+        .Branch(mode) => s.patch_held("{\"branchNamingMode\":${std.json.encode(mode)}}"),
+        .Place(mode) => s.patch_held("{\"defaultThreadEnvMode\":${std.json.encode(mode)}}"),
+        .Access(mode) => s.patch_held("{\"defaultRuntimeMode\":${std.json.encode(mode)}}"),
+        .Stream(mode) => s.patch_held("{\"responseStreamingMode\":${std.json.encode(mode)}}"),
+        .Settle(days) => {
+            if days == "never" { s.patch_held("{\"sidebarAutoSettleAfterDays\":null}") }
+            else { s.patch_held("{\"sidebarAutoSettleAfterDays\":$days}") }
+        }
+        .McpAdd => {
+            s.pages.settings.mcp_adding = true
+            s.pages.settings.mcp_edit = ""
+            s.pages.settings.mcp_name = ""
+            s.pages.settings.mcp_kind = "stdio"
+            s.pages.settings.mcp_target = ""
+            s.pages.settings.mcp_secret = ""
+            cmds.focus(ui.key("root").child("main").child("page").child("body").child("mcp_name"))
+        }
+        .McpEdit(name) => {
+            s.pages.settings.mcp_adding = true
+            s.pages.settings.mcp_edit = name.clone()
+            s.pages.settings.mcp_name = name
+            s.pages.settings.mcp_secret = ""
+            for m in s.pages.settings.mcp {
+                if m.name == s.pages.settings.mcp_edit {
+                    s.pages.settings.mcp_kind = m.kind.clone()
+                    s.pages.settings.mcp_target = m.target.clone()
+                }
+            }
+            cmds.focus(ui.key("root").child("main").child("page").child("body").child("mcp_target"))
+        }
+        .McpDrop(name) => s.patch_held("{\"mcpServers\":{${std.json.encode(name)}:null}}"),
+        .McpOn { name, on } => s.patch_held("{\"mcpServers\":{${std.json.encode(name)}:{\"enabled\":${if on { "true" } else { "false" }}}}}"),
+        .McpSave => s.save_mcp(),
+        .McpCancel => { s.pages.settings.mcp_adding = false },
+        .CleanRun => {
+            let of = s.page_ask(.Settings, "server.runStorageCleanup", "{}")
+            s.pages.settings.save = of
+        }
+        .Pair => s.ask_http("POST", "/api/auth/pairing-token", "{\"label\":\"Another device\"}"),
+        .RevokeLink(id) => s.ask_http("POST", "/api/auth/pairing-links/revoke", "{\"id\":${std.json.encode(id)}}"),
+        .RevokeClient(id) => s.ask_http("POST", "/api/auth/clients/revoke", "{\"sessionId\":${std.json.encode(id)}}"),
+        .RevokeOthers => s.ask_http("POST", "/api/auth/clients/revoke-others", "{}"),
+    }
+}
+
+fn State.open_section(mut s: State, sec: SetSection) {
+    if s.pages.settings.live != 0 && sec != .Monitor { s.page_stop(s.pages.settings.live); s.pages.settings.live = 0 }
+    if s.pages.settings.clean != 0 && sec != .Cleanup { s.page_stop(s.pages.settings.clean); s.pages.settings.clean = 0 }
+    if s.pages.settings.access != 0 && sec != .Links { s.page_stop(s.pages.settings.access); s.pages.settings.access = 0 }
+    s.pages.settings.section = sec
+    s.pages.settings.why = ""
+    if sec == .Cleanup && s.pages.settings.clean == 0 {
+        s.pages.settings.clean = s.page_ask(.Settings, "server.getStorageCleanupReport", "{}")
+    }
+    if sec == .Monitor && s.pages.settings.live == 0 {
+        s.pages.settings.live = s.page_ask(.Settings, "subscribeResourceTelemetry", "{}")
+    }
+    if sec == .Links && s.pages.settings.access == 0 {
+        s.pages.settings.access = s.page_ask(.Settings, "subscribeAuthAccess", "{}")
+    }
+}
+
+fn State.patch_held(mut s: State, patch: str) {
+    s.pages.settings.prev = s.held.clone()
+    s.pages.settings.why = ""
+    s.pages.settings.save = s.page_ask(.Settings, "server.updateSettings", "{\"patch\":$patch}")
+}
+
+fn State.patch_agent(mut s: State, id: str, on: bool, path: str) {
+    let driver = id.clone()
+    let enabled = on
+    for a in s.pages.settings.agents { if a.id == id { driver = a.driver.clone(); if path.is_empty() { enabled = on } } }
+    let cfg = if path.is_empty() { "" } else { ",\"config\":{\"binaryPath\":${std.json.encode(path)}}" }
+    let payload = "{\"patch\":{},\"providerInstanceMutation\":{\"operation\":\"upsert\",\"instanceId\":${std.json.encode(id)},\"instance\":{\"driver\":${std.json.encode(driver)},\"enabled\":${if enabled { "true" } else { "false" }}$cfg}}}"
+    s.pages.settings.prev = s.held.clone()
+    s.pages.settings.save = s.page_ask(.Settings, "server.updateSettings", payload)
+}
+
+fn State.set_draft(mut s: State, key: str, move value: str) {
+    match key {
+        "settle" => s.pages.settings.settle = value,
+        "branch_prefix" => s.pages.settings.branch_prefix = value,
+        "branch_rules" => s.pages.settings.branch_rules = value,
+        "worktrees" => s.pages.settings.worktrees = value,
+        "title_rules" => s.pages.settings.title_rules = value,
+        "style_custom" => s.pages.settings.style_custom = value,
+        "after_days" => s.pages.settings.after_days = value,
+        "settled_days" => s.pages.settings.settled_days = value,
+        "mcp_name" => s.pages.settings.mcp_name = value,
+        "mcp_target" => s.pages.settings.mcp_target = value,
+        "mcp_secret" => s.pages.settings.mcp_secret = value,
+        _ => {}
+    }
+}
+
+fn State.save_draft(mut s: State, key: str) {
+    match key {
+        "settle" => {
+            let days = s.pages.settings.settle.trim()
+            if days.is_empty() || days == "never" { s.patch_held("{\"sidebarAutoSettleAfterDays\":null}") }
+            else { s.patch_held("{\"sidebarAutoSettleAfterDays\":$days}") }
+        }
+        "branch_prefix" => s.patch_held("{\"branchNamePrefix\":${std.json.encode(s.pages.settings.branch_prefix)}}"),
+        "branch_rules" => s.patch_held("{\"branchNameInstructions\":${std.json.encode(s.pages.settings.branch_rules)}}"),
+        "worktrees" => s.patch_held("{\"worktreesDirectory\":${std.json.encode(s.pages.settings.worktrees)}}"),
+        "title_rules" => s.patch_held("{\"threadTitleInstructions\":${std.json.encode(s.pages.settings.title_rules)}}"),
+        "style_custom" => {
+            s.patch_held("{\"sourceControlWritingStyle\":{\"mode\":\"custom\",\"customInstructions\":${std.json.encode(s.pages.settings.style_custom)}}}")
+        }
+        "after_days" => s.patch_clean_days("worktreeAfterDays", s.pages.settings.after_days.clone()),
+        "settled_days" => s.patch_clean_days("worktreeSettledAfterDays", s.pages.settings.settled_days.clone()),
+        _ => {}
+    }
+}
+
+fn State.patch_clean_days(mut s: State, key: str, raw: str) {
+    let days = raw.trim()
+    if days.is_empty() || days == "never" { s.patch_held("{\"storageCleanup\":{\"$key\":null}}") }
+    else { s.patch_held("{\"storageCleanup\":{\"$key\":$days}}") }
+}
+
+fn State.save_mcp(mut s: State) {
+    let name = s.pages.settings.mcp_name.trim()
+    if name.is_empty() || s.pages.settings.mcp_target.trim().is_empty() {
+        s.pages.settings.why = "A server needs a name and a command or address."
+        return
+    }
+    let kind = s.pages.settings.mcp_kind.clone()
+    let target = s.pages.settings.mcp_target.trim()
+    let transport = if kind == "http" {
+        "{\"type\":\"http\",\"url\":${std.json.encode(target)}}"
+    } else {
+        "{\"type\":\"stdio\",\"command\":${std.json.encode(target)}}"
+    }
+    s.patch_held("{\"mcpServers\":{${std.json.encode(name)}:{\"enabled\":true,\"transport\":$transport}}}")
+    s.pages.settings.mcp_adding = false
+}
+
+fn State.ask_http(mut s: State, move method: str, move path: str, move body: str) {
+    s.pages.settings.http = s.pages.next
+    s.pages.next += 1
+    s.media.orders.push(.Http { of: s.pages.settings.http, method, path, body })
+}
+
+fn State.take_http(mut s: State, value: str) {
+    let cred = jtext(value.clone(), "credential")
+    if !cred.is_empty() {
+        s.pages.settings.pair_text = cred
+        s.pages.settings.why = ""
+    } else if jhas(value.clone(), "code") || jhas(value.clone(), "reason") {
+        s.pages.settings.why = jtext(value, "reason")
+        if s.pages.settings.why.is_empty() { s.pages.settings.why = "The core refused this." }
+    }
+}
+
+/// Reads the held settings JSON into the fields the page shows.
+fn State.read_held(mut s: State) {
+    if s.held.is_empty() { return }
+    s.pages.settings.json = s.held.clone()
+    let raw = s.held.clone()
+    s.pages.settings.place = jtext(raw.clone(), "defaultThreadEnvMode")
+    if s.pages.settings.place.is_empty() { s.pages.settings.place = "local" }
+    s.pages.settings.access_mode = jtext(raw.clone(), "defaultRuntimeMode")
+    if s.pages.settings.access_mode.is_empty() { s.pages.settings.access_mode = "full-access" }
+    let model = jraw(raw.clone(), "defaultModelSelection")
+    s.pages.settings.model_driver = jtext(model.clone(), "instanceId")
+    s.pages.settings.model_slug = jtext(model, "model")
+    s.pages.settings.confirm_archive = jflag(raw.clone(), "confirmThreadArchive", false)
+    s.pages.settings.confirm_delete = jflag(raw.clone(), "confirmThreadDelete", true)
+    let days = jraw(raw.clone(), "sidebarAutoSettleAfterDays")
+    s.pages.settings.settle = if days.is_empty() { "7" } else if days == "null" { "never" } else { days }
+    s.pages.settings.settle_merge = jflag(raw.clone(), "sidebarAutoSettleOnMerge", true)
+    s.pages.settings.settle_pr = jflag(raw.clone(), "sidebarAutoSettleKeepPullRequests", false)
+    s.pages.settings.stream = jtext(raw.clone(), "responseStreamingMode")
+    if s.pages.settings.stream.is_empty() { s.pages.settings.stream = "paragraph" }
+    s.pages.settings.awake = jflag(raw.clone(), "keepAwakeWhileAgentsWork", true)
+    s.pages.settings.branch_mode = jtext(raw.clone(), "branchNamingMode")
+    if s.pages.settings.branch_mode.is_empty() { s.pages.settings.branch_mode = "static" }
+    s.pages.settings.branch_prefix = jtext(raw.clone(), "branchNamePrefix")
+    s.pages.settings.branch_rules = jtext(raw.clone(), "branchNameInstructions")
+    s.pages.settings.auto_pull = jflag(raw.clone(), "defaultAutoPull", false)
+    s.pages.settings.worktrees = jtext(raw.clone(), "worktreesDirectory")
+    s.pages.settings.title_rules = jtext(raw.clone(), "threadTitleInstructions")
+    let write = jraw(raw.clone(), "textGenerationModelSelection")
+    s.pages.settings.write_driver = jtext(write.clone(), "instanceId")
+    s.pages.settings.write_slug = jtext(write, "model")
+    let commit = jraw(raw.clone(), "sourceControlWriterModelSelection")
+    s.pages.settings.commit_driver = jtext(commit.clone(), "instanceId")
+    s.pages.settings.commit_slug = jtext(commit, "model")
+    let style = jraw(raw.clone(), "sourceControlWritingStyle")
+    s.pages.settings.style = jtext(style.clone(), "mode")
+    if s.pages.settings.style.is_empty() { s.pages.settings.style = "repo_conventions" }
+    s.pages.settings.style_custom = jtext(style, "customInstructions")
+    let clean = jraw(raw.clone(), "storageCleanup")
+    let after = jraw(clean.clone(), "worktreeAfterDays")
+    s.pages.settings.after_days = if after.is_empty() || after == "null" { "" } else { after }
+    let settled = jraw(clean.clone(), "worktreeSettledAfterDays")
+    s.pages.settings.settled_days = if settled.is_empty() || settled == "null" { "" } else { settled }
+    s.pages.settings.on_merge = jflag(clean.clone(), "worktreeOnMerge", false)
+    s.pages.settings.on_delete = jflag(clean.clone(), "worktreeOnDelete", false)
+    s.pages.settings.unchanged = jflag(clean, "worktreeUnchanged", false)
+    s.read_mcp(jraw(raw.clone(), "mcpServers"))
+    s.read_paths(jraw(raw.clone(), "providerInstances"), jraw(raw, "providerModelPreferences"))
+}
+
+fn State.read_mcp(mut s: State, raw: str) {
+    s.pages.settings.mcp = []
+    if raw.is_empty() || raw == "null" { return }
+    let bytes = std.bytes.of_str(raw.clone())
+    let obj = std.json.Cursor.new(bytes.view_of())
+    try {
+        while obj.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            let on = json_flag(f.value, "enabled", true)
+            let tr = json_raw(f.value, "transport")
+            let kind = jtext(tr.clone(), "type")
+            let target = if kind == "http" { jtext(tr.clone(), "url") } else { jtext(tr.clone(), "command") }
+            let secret = raw.contains("\"valueRedacted\":true") || tr.contains(settings_dots())
+            s.pages.settings.mcp.push(McpRow { name, on, kind, target, secret })
+        }
+    } catch { _ => {} }
+}
+
+fn settings_dots() -> str { "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" }
+
+fn State.read_paths(mut s: State, instances: str, prefs: str) {
+    for a in mut s.pages.settings.agents {
+        let one = json_inner(instances.clone(), a.id.clone())
+        if !one.is_empty() {
+            a.on = jflag(one.clone(), "enabled", a.on)
+            let path = jtext(jraw(one, "config"), "binaryPath")
+            if !path.is_empty() { a.path = path }
+        }
+        let pref = json_inner(prefs.clone(), a.id.clone())
+        let hidden = jraw(pref, "hiddenModels")
+        for m in mut a.models {
+            m.2 = hidden.contains(std.json.encode(m.0))
+        }
+    }
+}
+
+fn State.take_config(mut s: State, value: str) {
+    let kind = jtext(value.clone(), "type")
+    if kind == "settingsUpdated" {
+        let settings = jraw(jraw(value, "payload"), "settings")
+        if !settings.is_empty() { s.held = settings; s.read_held(); s.follow_held() }
+        return
+    }
+    let cfg = if jhas(value.clone(), "config") { jraw(value.clone(), "config") } else { value.clone() }
+    if jhas(cfg.clone(), "settings") {
+        s.held = jraw(cfg.clone(), "settings")
+        s.read_held()
+        s.follow_held()
+    }
+    let providers = jraw(cfg, "providers")
+    if providers.is_empty() { return }
+    let bytes = std.bytes.of_str(providers)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let agents: Vec<AgentRow> = []
+    try {
+        while list.next_elem()? is .Some(p) {
+            let id = json_text(p, "instanceId")
+            if id.is_empty() { continue }
+            let models: Vec<(str, str, bool)> = []
+            if p.get_field("models")? is .Some(ms) {
+                let arr = ms
+                while arr.next_elem()? is .Some(m) {
+                    models.push((json_text(m, "slug"), json_text(m, "name"), false))
+                }
+            }
+            let auth = jtext(json_raw(p, "auth"), "status")
+            agents.push(AgentRow {
+                id: id.clone(), driver: json_text(p, "driver"), name: json_text(p, "displayName"),
+                version: json_text(p, "version"), auth, on: json_flag(p, "enabled", true),
+                path: "", models,
+            })
+        }
+    } catch { _ => {} }
+    s.pages.settings.agents = agents
+    s.read_paths(json_inner(s.held.clone(), "providerInstances"), json_inner(s.held.clone(), "providerModelPreferences"))
+    s.pages.settings.waiting = false
+}
+
+fn State.take_live(mut s: State, value: str) {
+    s.pages.settings.live_at = jtext(value.clone(), "readAt")
+    let backend = jraw(jraw(value, "groups"), "backend")
+    s.pages.settings.cpu = jf64(backend.clone(), "currentCpuPercent", 0.0)
+    s.pages.settings.rss = ju64(backend.clone(), "currentRssBytes", 0)
+    s.pages.settings.procs = ju64(backend, "processCount", 0)
+}
+
+fn State.take_access(mut s: State, value: str) {
+    let payload = if jhas(value.clone(), "payload") { jraw(value, "payload") } else { value }
+    s.pages.settings.links = []
+    s.pages.settings.clients = []
+    let bytes = std.bytes.of_str(payload)
+    let top = std.json.Cursor.new(bytes.view_of())
+    try {
+        if top.get_field("pairingLinks")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(one) {
+                let label = json_text(one, "label")
+                s.pages.settings.links.push(LinkRow { id: json_text(one, "id"), label: if label.is_empty() { "Pairing link" } else { label }, expires: json_text(one, "expiresAt") })
+            }
+        }
+        if top.get_field("clientSessions")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(one) {
+                let client = json_raw(one, "client")
+                let label = jtext(client.clone(), "label")
+                let device = jtext(client, "deviceType")
+                s.pages.settings.clients.push(ClientRow {
+                    id: json_text(one, "sessionId"),
+                    label: if !label.is_empty() { label } else if !device.is_empty() { device } else { "Signed-in device" },
+                    current: json_flag(one, "current", false),
+                    connected: json_flag(one, "connected", false),
+                })
+            }
+        }
+    } catch { _ => {} }
+}
+
+/// Applies settings the window itself uses: how a new chat starts, and confirms.
+fn State.follow_held(mut s: State) {
+    if s.held.is_empty() { return }
+    let raw = s.held.clone()
+    s.confirm_archive = jflag(raw.clone(), "confirmThreadArchive", false)
+    s.confirm_delete = jflag(raw.clone(), "confirmThreadDelete", true)
+    if s.open.is_empty() {
+        let mode = jtext(raw.clone(), "defaultRuntimeMode")
+        if !mode.is_empty() { s.mode = mode }
+        let place = jtext(raw.clone(), "defaultThreadEnvMode")
+        s.changes.place = if place == "worktree" { "worktree" } else { "root" }
+        let model = jraw(raw, "defaultModelSelection")
+        let driver = jtext(model.clone(), "instanceId")
+        let slug = jtext(model, "model")
+        if !slug.is_empty() { s.choice = Choice { driver: if driver.is_empty() { s.choice.driver.clone() } else { driver }, model: slug } }
+        else if s.choice.model.is_empty() { s.default_model() }
+    }
+}
+
+fn plain_refusal(value: view str) -> str {
+    if value.is_empty() { return "The core refused this change." }
+    let cause = jtext(value.clone(), "cause")
+    if !cause.is_empty() { return cause }
+    let message = jtext(value.clone(), "message")
+    if !message.is_empty() { return message }
+    if value.len() < 200 { value.to_owned() } else { "The core refused this change." }
+}
+
+fn model_hidden(s: State, driver: view str, slug: view str) -> bool {
+    let prefs = json_inner(s.held.clone(), "providerModelPreferences")
+    let one = json_inner(prefs, driver.to_owned())
+    jraw(one, "hiddenModels").contains(std.json.encode(slug))
+}

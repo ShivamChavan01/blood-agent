@@ -1,0 +1,315 @@
+/// Pull request detail view: overview, checks, chronological activity, actions and diff.
+namespace window
+
+fn draw_pr_detail(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let pr = w.pr
+    let edge = v.style(ui.Style { bg: .Some(wrgb(0x2a2a31)) })
+    let body_w = work_body_w(s)
+    v.col("detail", ui.Box { h: .Fill }) { mut v =>
+        // Header bar
+        v.row("top", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 8.0 }) { mut v =>
+            v.button_styled("back", "Back", l.chip, .WorkAct(.BackToList))
+            draw_state_badge(if pr.state.is_empty() { "open" } else { pr.state }, pr.draft, mut v)
+            v.text("num", "#${pr.number}", l.small)
+            v.text_box("title", if pr.title.is_empty() { "Loading..." } else { pr.title.clone() }, .Fill, .Fixed(20.0), l.title)
+            if !pr.url.is_empty() { v.button_styled("browser", "Open", l.chip, .WorkAct(.OpenUrl(pr.url.clone()))) }
+            v.button_styled("chat", "Start a chat", l.button, .WorkAct(.StartPrChat(false)))
+            if !pr.workspace_root.is_empty() {
+                v.button_styled("chat_wt", "Start in worktree", l.chip, .WorkAct(.StartPrChat(true)))
+            }
+        }
+        // Sub-tabs and meta line
+        v.row("sub", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 6.0 }) { mut v =>
+            v.button_styled("ov", "Overview", if w.pr_tab == .Overview { l.button } else { l.chip }, .WorkAct(.PrTab(.Overview)))
+            let flabel = if pr.changed_files > 0 { "Files (${pr.changed_files})" } else { "Files" }
+            v.button_styled("fl", flabel, if w.pr_tab == .Files { l.button } else { l.chip }, .WorkAct(.PrTab(.Files)))
+            v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: edge })
+            if !pr.head_branch.is_empty() {
+                v.text("br", "${pr.head_branch} -> ${pr.base_branch}", l.small)
+            }
+            if pr.adds > 0 || pr.dels > 0 {
+                let add_look = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ink_color(.Add)) })
+                let del_look = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ink_color(.Cut)) })
+                v.text("a", "+${pr.adds}", add_look)
+                v.text("d", "-${pr.dels}", del_look)
+            }
+            v.space()
+            v.button_styled("ref", "Refresh", l.chip, .WorkAct(.Refresh))
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+        // Action bar
+        if pr.number > 0 && !pr.state.is_empty() {
+            draw_pr_actions(s, l, mut v)
+        }
+        if !w.action_busy.is_empty() || !w.action_err.is_empty() || !w.action_ok.is_empty() || !(w.confirm is .None) {
+            v.col("status", ui.Box { pad: ui.Insets.xy(16.0, 6.0), gap: 6.0 }) { mut v =>
+                draw_work_feedback(s, l, mut v)
+                draw_work_confirm(w.confirm, pr.number, "", l, mut v)
+            }
+        }
+        if w.pr_tab == .Files {
+            draw_pr_files(s, l, mut v)
+        } else {
+            draw_pr_overview(s, l, body_w, mut v)
+        }
+    }
+}
+
+priv fn draw_pr_actions(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let pr = w.pr
+    let bar = v.style(ui.Style { bg: .Some(wrgb(0x131318)) })
+    let edge = v.style(ui.Style { bg: .Some(wrgb(0x2a2a31)) })
+    v.row("actions", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 6.0, style: bar }) { mut v =>
+        if pr.state == "open" {
+            v.button_styled("draft", if pr.draft { "Mark ready" } else { "Mark as draft" }, l.button, .WorkAct(.ToggleDraft))
+            if pr.merge_methods.len() > 0 {
+                v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: edge })
+                for m in pr.merge_methods {
+                    let on = w.merge_method == m
+                    let lbl = match m { "squash" => "Squash", "rebase" => "Rebase", _ => "Merge commit" }
+                    v.button_styled("mm_$m", lbl, if on { l.button } else { l.chip }, .WorkAct(.PickMerge(m.clone())))
+                }
+                v.button_styled("merge", "Merge", l.main_button, .WorkAct(.AskConfirm(.Merge(w.merge_method.clone()))))
+            }
+            v.space()
+            v.button_styled("close_pr", "Close PR", l.button, .WorkAct(.AskConfirm(.ClosePr)))
+        } else if pr.state == "closed" {
+            v.space()
+            v.button_styled("reopen_pr", "Reopen PR", l.main_button, .WorkAct(.AskConfirm(.ReopenPr)))
+        } else {
+            v.text("merged", "This pull request is merged.", l.small)
+        }
+    }
+    v.rect("aline", ui.Box { h: .Fixed(1.0), style: edge })
+}
+
+priv fn draw_pr_overview(s: State, l: Looks, body_w: f32, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let pr = w.pr
+    let card = v.style(ui.Style { bg: .Some(wrgb(0x16161c)), border_w: 1.0, border: .Some(wrgb(0x2a2a31)), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let field_look = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(wrgb(0xfafafa)), caret_ink: .Some(wrgb(0xfafafa)),
+        bg: .Some(wrgb(0x121216)), radius: 8.0, border_w: 1.0, border: .Some(wrgb(0x3a3a43)), pad: ui.Insets.xy(10.0, 6.0),
+    })
+    v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 14.0), gap: 16.0 }) { mut v =>
+        // Labels and reviewers
+        if pr.labels.len() > 0 || pr.reviewers.len() > 0 || !pr.author.is_empty() {
+            v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if !pr.author.is_empty() { v.text("auth", "Author: ${pr.author}", l.small) }
+                if !pr.review_decision.is_empty() { draw_review_badge(pr.review_decision, mut v) }
+                if !pr.mergeability.is_empty() && pr.mergeability != "unknown" {
+                    v.text("mg", if pr.mergeability == "mergeable" { "Can merge cleanly" } else { "Has conflicts" }, l.small)
+                }
+                if pr.reviewers.len() > 0 { v.text("revs", "Reviewers: ${std.text.join(pr.reviewers, ", ")}", l.small) }
+                for k in 0..pr.labels.len() { draw_label_pill(pr.labels[k], k, mut v) }
+            }
+        }
+        // Description as markdown
+        v.col("desc", ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+            v.text("h", "Description", l.small)
+            if pr.body_laid.h > 0.0 {
+                draw_laid_block("md", pr.body_laid, body_w - 28.0, mut v)
+            } else {
+                v.text("empty", if w.loading_detail { "Loading..." } else { "No description." }, l.small)
+            }
+        }
+        // Linked chats
+        draw_linked_chats(w.linked, l, mut v)
+        // Checks
+        if pr.checks.len() > 0 {
+            v.col("checks", ui.Box { w: .Fixed(body_w), style: card, gap: 6.0 }) { mut v =>
+                v.text("h", "Checks (${pr.checks.len()})", l.small)
+                for k in 0..pr.checks.len() {
+                    let ck = pr.checks[k]
+                    v.row_ix(k, ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                        draw_checks_badge(ck.status, mut v)
+                        v.text_box("n", ck.name.clone(), .Fill, .Fixed(18.0), l.body)
+                        if !ck.url.is_empty() {
+                            v.button_styled("url", "Details", l.chip, .WorkAct(.OpenUrl(ck.url.clone())))
+                        }
+                    }
+                }
+            }
+        }
+        // Timeline: comments, reviews and review threads in chronological order
+        v.col("timeline", ui.Box { w: .Fixed(body_w), gap: 10.0 }) { mut v =>
+            v.text("h", "Activity (${w.timeline.len()})", l.small)
+            if w.timeline.len() == 0 {
+                v.text("empty", "No comments or reviews yet.", l.small)
+            }
+            for k in 0..w.timeline.len() {
+                let item = w.timeline[k]
+                v.col_ix(k, ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+                    v.row("head", ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("who", if item.author.is_empty() { "someone" } else { item.author.clone() }, l.title)
+                        if item.kind == "review" && !item.review_state.is_empty() {
+                            draw_review_badge(item.review_state, mut v)
+                        } else if item.kind == "thread" {
+                            let loc = if item.line > 0 { "${item.path}:${item.line}" } else { item.path.clone() }
+                            v.text("loc", loc, l.small)
+                            if item.resolved { v.text("res", "Resolved", l.small) }
+                        } else {
+                            v.text("k", "commented", l.small)
+                        }
+                        v.space()
+                        v.text("at", age_of(item.created_at, w.observed_ms), l.small)
+                    }
+                    if item.kind == "thread" {
+                        for r in 0..item.replies.len() {
+                            let rep = item.replies[r]
+                            v.col_ix(r, ui.Box { pad: ui.Insets { left: 10.0 }, gap: 4.0 }) { mut v =>
+                                v.row("rh", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("ra", rep.author.clone(), l.body)
+                                    v.text("rt", age_of(rep.created_at, w.observed_ms), l.small)
+                                }
+                                if rep.laid.h > 0.0 {
+                                    draw_laid_block("rmd", rep.laid, body_w - 44.0, mut v)
+                                } else {
+                                    v.text("rb", rep.body.clone(), l.body)
+                                }
+                            }
+                        }
+                        v.row("tact", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("reply_btn", if w.reply_for == item.id { "Cancel reply" } else { "Reply" }, l.chip, .WorkAct(.ReplyToggle(item.id.clone())))
+                            v.button_styled("resolve_btn", if item.resolved { "Unresolve" } else { "Resolve" }, l.chip, .WorkAct(.ResolveThread { id: item.id.clone(), resolved: !item.resolved }))
+                        }
+                        if w.reply_for == item.id {
+                            v.row("rform", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                v.field("reply_in", "Write a reply", w.reply_draft, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look }, { move t => Msg.WorkAct(.ReplyText(move t)) })
+                                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.SendReply(item.id.clone())))
+                                v.button_styled("send_reply", "Post reply", l.main_button, .WorkAct(.SendReply(item.id.clone())))
+                            }
+                        }
+                    } else if item.laid.h > 0.0 {
+                        draw_laid_block("cmd", item.laid, body_w - 28.0, mut v)
+                    } else if !item.body.is_empty() {
+                        v.text("b", item.body.clone(), l.body)
+                    }
+                }
+            }
+        }
+        // New comment box
+        v.col("new_comment", ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+            v.text("h", "Add a comment", l.small)
+            v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.field("cm_in", "Write a comment", w.comment_draft, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_look }, { move t => Msg.WorkAct(.CommentText(move t)) })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.SendComment))
+                v.button_styled("send_cm", "Comment", l.main_button, .WorkAct(.SendComment))
+            }
+        }
+        // Submit review box
+        if pr.state == "open" {
+            v.col("review_box", ui.Box { w: .Fixed(body_w), style: card, gap: 8.0 }) { mut v =>
+                v.text("h", "Submit a review", l.small)
+                v.field("rv_in", "Review note (optional for approve)", w.review_draft, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_look }, { move t => Msg.WorkAct(.ReviewText(move t)) })
+                v.row("btns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("approve", "Approve", l.main_button, .WorkAct(.SubmitReview("approve")))
+                    v.button_styled("reqchg", "Request changes", l.button, .WorkAct(.SubmitReview("request-changes")))
+                    v.button_styled("comment_rev", "Comment only", l.chip, .WorkAct(.SubmitReview("comment")))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pr_files(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let d = w.pr_diff
+    let width = work_main_w(s)
+    v.row("fbar", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 8.0 }) { mut v =>
+        let label = if w.pr_diff_loading { "Loading diff..." }
+            else if d.files.len() == 1 { "1 changed file" }
+            else { "${d.files.len()} changed files" }
+        v.text("n", label, l.small)
+        v.space()
+        if d.files.len() > 0 {
+            v.button_styled("fold_all", if w.all_files_shut { "Expand all" } else { "Collapse all" }, l.chip, .WorkAct(.ToggleAllFiles))
+        }
+    }
+    if !w.pr_diff_err.is_empty() {
+        v.col("err", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text("t", w.pr_diff_err.clone(), l.body) }
+        return
+    }
+    if d.files.len() == 0 {
+        v.col("empty", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+            v.text("t", if w.pr_diff_loading { "Reading changed files..." } else { "No diff available." }, l.small)
+        }
+        return
+    }
+    let high = work_diff_h(s)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("diff_see", ui.Box { h: .Fixed(high), style: clip }) { mut v =>
+        let (first, end) = d.view(high)
+        let at = ui.ListAt { first, end, anchor: first, top: if first < d.rows.len() { d.rows[first].y - d.scroll } else { 0.0 }, sticky: .None, count: d.rows.len() }
+        v.list("drows", ui.Box { h: .Fixed(high) }, at) { mut v =>
+            for i in first..end {
+                let row = d.rows[i]
+                v.col_ix(i, ui.Box { h: .Fixed(row.h) }) { mut v => paint_work_diff_row(d, row, width, mut v) }
+            }
+        }
+        v.rect("floor", ui.Box { h: .Fixed(0.0) })
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.WorkAct(.PressDiff { y: e.y }))
+            .Wheel { dy, .. } => .Send(.WorkAct(.RollDiff(dy)))
+            _ => .Pass
+        }
+    }
+}
+
+/// Paints one row of a PR diff, matching `changes_draw.blood`.
+priv fn paint_work_diff_row(d: Diff, row: DiffRow, width: f32, mut v: ui.View<Msg>) {
+    if row.kind == .File {
+        let f = d.files[row.file]
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, row.h), fill: wrgb(0x1c1c21) })
+        let marker = if f.shut { "> " } else { "v " }
+        let name = if f.previous.is_empty() || f.previous == f.path { "$marker${f.path}" } else { "$marker${f.previous} -> ${f.path}" }
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(12.0, 6.0, width - 110.0, 18.0), color: wrgb(0xfafafa), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+        let _ = v.paint_text("+${f.adds}", ui.PaintText { at: ui.Rect.new(width - 92.0, 6.0, 40.0, 18.0), color: ink_color(.Add), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        let _ = v.paint_text("-${f.dels}", ui.PaintText { at: ui.Rect.new(width - 48.0, 6.0, 40.0, 18.0), color: ink_color(.Cut), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        return
+    }
+    if row.kind == .Fold {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, row.h), fill: wrgb(0x16161b) })
+        let _ = v.paint_text("${row.n} unchanged lines", ui.PaintText { at: ui.Rect.new(56.0, 2.0, width - 64.0, 16.0), color: ink_color(.Note), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        return
+    }
+    let line = d.lines[row.line]
+    let fill = match line.kind { .Add => wrgb(0x14301f), .Del => wrgb(0x3a1d1f), .Hunk => wrgb(0x16161b), _ => wrgb(0x121216) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, row.h), fill })
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    let raw = d.text(row.line)
+    if line.kind == .Hunk || line.kind == .Meta {
+        let _ = v.paint_text(raw, ui.PaintText { at: ui.Rect.new(10.0, 2.0, width - 20.0, 16.0), color: ink_color(.Dim), font: mono })
+        return
+    }
+    if line.old_no > 0 { let _ = v.paint_text("${line.old_no}", ui.PaintText { at: ui.Rect.new(8.0, 2.0, 36.0, 16.0), color: ink_color(.Note), font: mono }) }
+    if line.new_no > 0 { let _ = v.paint_text("${line.new_no}", ui.PaintText { at: ui.Rect.new(46.0, 2.0, 36.0, 16.0), color: ink_color(.Note), font: mono }) }
+    let body = if raw.len() > 0 { "${raw[1..raw.len()]}" } else { "$raw" }
+    wpaint_code(body, d.files[row.file].lang, 88.0, width - 98.0, mut v)
+}
+
+priv fn wpaint_code(text: view str, lang: str, x: f32, w: f32, mut v: ui.View<Msg>) {
+    let lexer = syntax.start(if lang.is_empty() { "generic" } else { lang })
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, text, mut spans)
+    let at = x
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    if spans.len() == 0 {
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, 2.0, w, 16.0), color: ink_color(.Code), font: mono })
+        return
+    }
+    for s in spans {
+        let piece = text[s.start..s.end]
+        let ink = match s.tone { .Keyword => Ink.Key, .StringLit => Ink.Text, .Comment => Ink.Note, .Number | .Constant => Ink.Number, .Type => Ink.Kind, .Function => Ink.Name, _ => Ink.Code }
+        let letters: u64 = 0
+        for _ in piece.chars() { letters += 1 }
+        let pw = 7.2 * letters.to_f32()
+        let _ = v.paint_text(piece, ui.PaintText { at: ui.Rect.new(at, 2.0, pw + 8.0, 16.0), color: ink_color(ink), font: mono })
+        at += pw
+        if at > x + w { break }
+    }
+}

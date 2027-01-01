@@ -1,0 +1,114 @@
+namespace usage
+
+@derive(std.Json)
+struct ProcessRow {
+    pid: u64,
+    ppid: u64,
+    startTimeMs: u64,
+    status: str,
+    cpuPercent: f64,
+    rssBytes: u64,
+    elapsed: str,
+    command: str,
+    depth: u64 = 0,
+    childPids: Vec<u64> = [],
+}
+
+fn read_process(root: str, pid: u64, boot: u64, now: u64) -> Option<ProcessRow> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("$root/$pid/stat") ?? return .None
+    let open = stat.find("(") ?? return .None
+    let .Some(close) = std.bytes.rfind_byte(stat, ')') else { return .None }
+    if close <= open || close + 2 >= stat.len() { return .None }
+    let fields = stat[close + 2..stat.len()].trim().split(" ")
+    if fields.len() < 22 { return .None }
+    let ppid = std.num.parse_u64(fields[1]) ?? return .None
+    // Linux procfs exports times in USER_HZ (100 on this platform).
+    let ticks = std.num.parse_u64(fields[19]) ?? return .None
+    let start = boot + ticks * 10
+    let age = std.num.max(now, start) - start
+    let cpu_ms = ((std.num.parse_u64(fields[11]) ?? 0) + (std.num.parse_u64(fields[12]) ?? 0)) * 10
+    let percent = 100.0 * cpu_ms.to_f64() / std.num.max(age, 1u64).to_f64()
+    let rss = (std.num.parse_u64(fields[21]) ?? 0) * 4096
+    let name = stat[open + 1..close].trim()
+    .Some(ProcessRow { pid, ppid, startTimeMs: start, command: if name.is_empty() { "pid $pid" } else { name },
+        status: fields[0].clone(), elapsed: "${age / 1000}s", cpuPercent: percent, rssBytes: rss })
+}
+
+fn processes(root: str, server: u64, now: str) -> str needs { std.sys.Fs } {
+    let boot = field_number(std.sys.Fs.read_text("$root/stat") ?? "", "btime ") * 1000
+    let ms = std.num.max(0i64, millis(now)).to_u64()
+    let queue: Vec<ProcessRow> = []
+    let error_json = r#"{"_tag":"None"}"#
+    if read_process(root, server, boot, ms) is .Some(row) { queue.push(row) }
+    else { error_json = r#"{"_tag":"Some","value":{"message":"Process details unavailable."}}"# }
+    let children: Map<u64, Vec<ProcessRow>> = Map.new()
+    let entries = std.sys.Fs.list(root) ?? []
+    for i in 0..entries.len() {
+        let pid = std.num.parse_u64(entries[i].name) ?? 0
+        if pid == 0 || pid == server { continue }
+        let .Some(row) = read_process(root, pid, boot, ms) else { continue }
+        let parent = row.ppid
+        let rows = children.remove(parent) ?? []
+        rows.push(row)
+        children.insert(parent, rows)
+    }
+    let rows: Vec<str> = []
+    let rss: u64 = 0
+    let cpu: f64 = 0.0
+    let i: u64 = 0
+    while i < queue.len() {
+        let direct = children.remove(queue[i].pid) ?? []
+        for j in 0..direct.len() { queue[i].childPids.push(direct[j].pid) }
+        queue[i].childPids.sort()
+        rss += queue[i].rssBytes
+        cpu += queue[i].cpuPercent
+        let json = std.json.encode(queue[i])
+        rows.push("{\"pgid\":{\"_tag\":\"None\"},${json[1..json.len()]}")
+        while !direct.is_empty() {
+            let child = direct.pop() ?? break
+            child.depth = queue[i].depth + 1
+            queue.push(child)
+        }
+        i += 1
+    }
+    "{\"serverPid\":$server,\"readAt\":\"$now\",\"processCount\":$i,\"totalRssBytes\":$rss,\"totalCpuPercent\":${std.json.encode(cpu)},\"processes\":[${std.text.join(rows, ",")}],\"error\":$error_json}"
+}
+
+// Blood's Process.kill takes a numeric PID. Pin the target with
+// a pidfd before verifying the tree so PID reuse cannot redirect the signal.
+// Fail closed on kernels or installations without pidfd support.
+const SEND: str = r#"import os,signal,sys
+root,pid,start,sig=map(int,sys.argv[1:])
+fd=os.pidfd_open(pid)
+def stat(p):
+    return open('/proc/%d/stat'%p).read().rsplit(')',1)[1].split()
+boot=next(int(x.split()[1]) for x in open('/proc/stat') if x.startswith('btime '))
+row=stat(pid)
+if pid==root or boot*1000+int(row[19])*10!=start: sys.exit(1)
+p=int(row[1])
+while p>1 and p!=root: p=int(stat(p)[1])
+if p!=root: sys.exit(1)
+signal.pidfd_send_signal(fd,sig)
+"#
+
+fn signal_process(c: std.json.Cursor) -> str needs { std.sys.Process } {
+    let pid = c.u64_or("pid", 0) ?? 0
+    let start = c.u64_or("startTimeMs", 0) ?? 0
+    let sig = string(c, "signal")
+    let root = std.os.current_pid().to_u64()
+    let sent = false
+    if pid > 1 && pid != root && start > 0 && (sig == "SIGINT" || sig == "SIGKILL") {
+        let cmd = std.sys.command("/usr/bin/python3")
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, "-S")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, SEND)
+        std.sys.arg(mut cmd, "$root")
+        std.sys.arg(mut cmd, "$pid")
+        std.sys.arg(mut cmd, "$start")
+        std.sys.arg(mut cmd, if sig == "SIGINT" { "2" } else { "9" })
+        sent = try { std.sys.run_bytes(cmd, 4096)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+    }
+    let message = if sent { r#"{"_tag":"None"}"# } else { r#"{"_tag":"Some","value":"Could not signal a verified child process."}"# }
+    "{\"pid\":$pid,\"signal\":${std.json.encode(sig)},\"signaled\":$sent,\"message\":$message}"
+}

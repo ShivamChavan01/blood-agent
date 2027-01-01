@@ -1,18 +1,20 @@
 /// Configuration for an ACP `Fleet` and per-thread `Spec`.
 namespace acp
 
-/// Which ACP agent quirks to apply. Only Antigravity is implemented so far; Cursor, OpenCode
-/// and others can add their own file and variant later.
+/// Which ACP agent quirks to apply. Details for each live in `agents.blood`.
 @derive(Copy, Eq)
 pub enum Profile {
     Generic,
     Antigravity,
+    Cursor,
+    OpenCode,
+    Copilot,
 }
 
 pub struct Config {
-    /// The program to run (for example `["agy"]`).
+    /// The program to run (for example `["agy"]`, `["cursor-agent"]`, `["opencode"]`, `["copilot"]`).
     pub command: Vec<str>,
-    /// Extra arguments appended after `command` (for Antigravity: `["acp"]`).
+    /// Extra arguments appended after `command` (for example `["acp"]` or `["--acp"]`).
     pub args: Vec<str>,
     /// Extra `KEY=VALUE` variables for the agent process, on top of this process's.
     pub env: Vec<str>,
@@ -24,6 +26,8 @@ pub struct Config {
     pub gemini_dir: str = "",
     /// Passed as `--app-data-dir` when `gemini_dir` is set.
     pub app_data_dir: str = "antigravity-acp",
+    /// Optional provider config directory (for example `COPILOT_HOME`).
+    pub config_dir: str = "",
     /// Auth method id sent in `authenticate` before any session. Empty never sends it: that request can
     /// open a sign-in page, and a signed-out agent refuses `session/new` clearly anyway.
     pub auth_method: str = "",
@@ -42,14 +46,21 @@ pub struct Config {
 }
 
 pub fn Config.new() -> Config {
+    Config.for_profile(.Antigravity)
+}
+
+pub fn Config.for_profile(profile: Profile) -> Config {
+    let spec = agent_spec(profile)
+    let cmd: Vec<str> = if spec.command.is_empty() { [] } else { [spec.command.clone()] }
     Config {
-        command: ["agy"],
-        args: ["acp"],
+        command: cmd,
+        args: spec.args.clone(),
         env: [],
-        profile: .Antigravity,
-        driver: "antigravity",
+        profile,
+        driver: spec.driver.clone(),
         gemini_dir: "",
         app_data_dir: "antigravity-acp",
+        config_dir: "",
         auth_method: "",
         client_file_reads: true,
         idle_ms: 300_000,
@@ -60,12 +71,36 @@ pub fn Config.new() -> Config {
     }
 }
 
+pub fn Config.antigravity() -> Config { Config.for_profile(.Antigravity) }
+pub fn Config.cursor() -> Config { Config.for_profile(.Cursor) }
+pub fn Config.opencode() -> Config { Config.for_profile(.OpenCode) }
+pub fn Config.copilot() -> Config { Config.for_profile(.Copilot) }
+
+/// Maps a T3 driver id to its ACP profile when supported.
+pub fn profile_of_driver(driver: str) -> Option<Profile> {
+    match driver {
+        "antigravity" => .Some(.Antigravity),
+        "cursor" => .Some(.Cursor),
+        "opencode" => .Some(.OpenCode),
+        "githubCopilot" => .Some(.Copilot),
+        _ => .None,
+    }
+}
+
+/// Returns the default `Config` for a supported ACP driver id.
+pub fn config_for_driver(driver: str) -> Option<Config> {
+    match profile_of_driver(driver) {
+        .Some(p) => .Some(Config.for_profile(p)),
+        .None => .None,
+    }
+}
+
 /// What a caller wants a thread's conversation to be.
 pub struct Spec {
     pub thread: str,
     /// The folder the agent works in.
     pub cwd: str,
-    /// Empty (or `"antigravity-default"`) for the agent's own default.
+    /// Empty (or the agent's default placeholder) for the agent's own default.
     pub model: str,
     /// T3 Code's `runtimeMode`, or `plan`.
     pub mode: str,
@@ -73,6 +108,10 @@ pub struct Spec {
     pub effort: str,
     /// The ACP session id to continue, empty for a new conversation.
     pub resume: str,
+    /// Extra model option selections as JSON array `[{"id":"...","value":"..."}]`.
+    pub options: str = "[]",
+    /// JSON array of ACP MCP servers for `session/new` and resume.
+    pub mcp_servers: str = "[]",
 }
 
 priv const FULL_ACCESS: str = "full-access"

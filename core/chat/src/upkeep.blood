@@ -1,0 +1,55 @@
+/// Facts the background cleanup and merge-settling need from the chats.
+namespace chat
+
+/// Folders the chats and projects name, as a JSON array. Deleted chats are marked.
+pub fn Chat.worktree_users(chat: Chat) -> str {
+    let out: Vec<str> = chat.left_trees.clone()
+    for id in chat.rows.keys() {
+        let .Some(row) = chat.rows.get_view(id) else { continue }
+        if tree_user(row) is .Some(user) { out.push(user) }
+    }
+    for i in 0..chat.projects.len() {
+        let p = chat.projects[i]
+        out.push("{\"path\":${quote(p.workspace_root)},\"archivedAt\":null}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn tree_user(row: Row) -> Option<str> {
+    let path = row.thread.worktree_path ?? ""
+    if path.is_empty() { return .None }
+    let archived = if row.thread.archived_at is .Some(at) { quote(at) } else { "null" }
+    let settled_at = if row.thread.settled_at is .Some(at) { quote(at) } else { "null" }
+    .Some("{\"path\":${quote(path)},\"id\":${quote(row.thread.id)},\"title\":${quote(row.thread.title)},\"archivedAt\":$archived,\"deleted\":${row.thread.deleted_at.is_some()},\"settled\":${row.thread.settled_override == .Some("settled")},\"settledAt\":$settled_at,\"updatedAt\":${quote(row.thread.deleted_at ?? row.thread.updated_at)}}")
+}
+
+/// Settle chats whose linked pull request is merged. Returns how many were settled.
+pub fn Chat.settle_merged(mut chat: Chat, ids: Vec<str>, now: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(row) = chat.rows.remove(id) else { continue }
+        if !may_settle_merged(row) {
+            chat.rows.insert(id.clone(), move row)
+            continue
+        }
+        row.thread.settled_override = .Some("settled")
+        row.thread.settled_at = .Some(iso(now))
+        row.thread.snoozed_until = .None
+        row.thread.snoozed_at = .None
+        row.thread.updated_at = iso(now)
+        put_thread(mut chat, row, "thread.settled", now)
+        chat.rows.insert(id.clone(), move row)
+        n += 1u64
+    }
+    if n > 0u64 { commit(mut chat, now)? }
+    n
+}
+
+priv fn may_settle_merged(row: Row) -> bool {
+    let thread = row.thread
+    if thread.archived_at.is_some() || thread.pinned_at.is_some() || thread.auto_settle_disabled_at.is_some() { return false }
+    if thread.settled_override is .Some(_) { return false }
+    if row.live.is_some() || row.capturing.is_some() || row.pending.is_some() || row.queue.len() != 0 { return false }
+    thread.pull_requests.len() > 2
+}

@@ -1,0 +1,244 @@
+all done
+## app-ours1
+ready 80
+open settle first 427.2 last 530.2 ms, pictures 2
+open settle first 192.1 last 297.2 ms, pictures 2
+open settle first 195.4 last 280.8 ms, pictures 2
+memory-open screen 165 server 17
+idle6 screen 80 server 0
+switch settle first 103.6 last 146.7 ms, pictures 2
+switch-back settle first 30.3 last 60.2 ms, pictures 2
+switch settle first 33.0 last 71.1 ms, pictures 2
+switch-back settle first 29.9 last 62.7 ms, pictures 2
+switch settle first 88.6 last 123.2 ms, pictures 2
+switch-back settle first 75.1 last 99.7 ms, pictures 2
+type keys 60 lost 0 median 22.5 p95 34.9 worst 40.2 ms
+scroll wheel 250 pictures 222 in 4000 ms = 56 per second, first after 27.3 ms, longest gap 36 ms
+scroll-cpu 9170
+reply11 screen 7350 server 100
+memory-after screen 167 server 21
+steal 1198
+## app-ours2
+ready 70
+open settle first 143.7 last 220.8 ms, pictures 2
+open settle first 141.8 last 204.8 ms, pictures 2
+open settle first 138.8 last 202.8 ms, pictures 2
+memory-open screen 165 server 17
+idle6 screen 20 server 0
+switch settle first 17.3 last 32.6 ms, pictures 2
+switch-back settle first 20.8 last 38.2 ms, pictures 2
+switch settle first 26.9 last 45.8 ms, pictures 2
+switch-back settle first 25.7 last 43.8 ms, pictures 2
+switch settle first 18.6 last 33.5 ms, pictures 2
+switch-back settle first 17.4 last 33.4 ms, pictures 2
+type keys 60 lost 0 median 14.6 p95 25.8 worst 30.2 ms
+scroll wheel 250 pictures 252 in 4000 ms = 63 per second, first after 33.2 ms, longest gap 32 ms
+scroll-cpu 9980
+reply11 screen 6680 server 90
+memory-after screen 167 server 21
+steal 252
+## app-ours3
+ready 670
+open settle first 645.0 last 742.3 ms, pictures 2
+open settle first 133.9 last 188.9 ms, pictures 2
+open settle first 137.9 last 196.9 ms, pictures 2
+memory-open screen 157 server 17
+idle6 screen 30 server 0
+switch settle first 14.2 last 26.8 ms, pictures 2
+switch-back settle first 13.5 last 26.4 ms, pictures 2
+switch settle first 13.1 last 25.3 ms, pictures 2
+switch-back settle first 17.7 last 29.1 ms, pictures 2
+switch settle first 12.3 last 32.4 ms, pictures 2
+switch-back settle first 12.1 last 25.0 ms, pictures 2
+type keys 60 lost 0 median 11.4 p95 14.0 worst 14.6 ms
+scroll wheel 250 pictures 312 in 4000 ms = 78 per second, first after 14.1 ms, longest gap 27 ms
+scroll-cpu 11130
+reply11 screen 6270 server 80
+memory-after screen 161 server 21
+steal 54
+## app-stock1
+ready 2950
+open settle first 143.9 last 1854.2 ms, pictures 18
+open settle first 147.1 last 1529.9 ms, pictures 16
+open settle first 178.2 last 1699.4 ms, pictures 16
+memory-open screen 567 server 399
+idle6 screen 360 server 10
+switch settle first 108.2 last 385.5 ms, pictures 11
+switch-back settle first 125.0 last 283.4 ms, pictures 10
+switch settle first 95.2 last 256.8 ms, pictures 10
+switch-back settle first 104.0 last 269.3 ms, pictures 10
+switch settle first 87.5 last 271.9 ms, pictures 10
+switch-back settle first 96.6 last 250.8 ms, pictures 10
+type keys 60 lost 0 median 16.8 p95 26.9 worst 62.3 ms
+scroll wheel 250 pictures 229 in 4000 ms = 57 per second, first after 35.0 ms, longest gap 39 ms
+scroll-cpu 6920
+reply11 screen 1790 server 3030
+memory-after screen 593 server 609
+steal 828
+## app-stock2
+ready 1410
+open settle first 182.0 last 2010.7 ms, pictures 27
+open settle first 182.7 last 1910.2 ms, pictures 18
+open settle first 180.7 last 1721.4 ms, pictures 17
+memory-open screen 571 server 403
+idle6 screen 430 server 60
+switch settle first 37.9 last 316.2 ms, pictures 11
+switch-back settle first 95.1 last 252.6 ms, pictures 10
+switch settle first 115.4 last 274.8 ms, pictures 9
+switch-back settle first 85.9 last 243.7 ms, pictures 10
+switch settle first 93.0 last 257.8 ms, pictures 10
+switch-back settle first 84.7 last 237.9 ms, pictures 10
+type keys 60 lost 0 median 13.5 p95 21.1 worst 31.2 ms
+scroll wheel 250 pictures 236 in 4000 ms = 59 per second, first after 37.6 ms, longest gap 38 ms
+scroll-cpu 6780
+reply11 screen 1730 server 2930
+memory-after screen 599 server 610
+steal 660
+## app-stock3
+ready 1200
+open settle first 159.5 last 2045.7 ms, pictures 15
+open settle first 177.9 last 1670.5 ms, pictures 17
+open settle first 179.9 last 1653.3 ms, pictures 17
+memory-open screen 576 server 406
+idle6 screen 290 server 30
+switch settle first 33.2 last 331.4 ms, pictures 11
+switch-back settle first 84.9 last 243.0 ms, pictures 10
+switch settle first 87.9 last 242.1 ms, pictures 10
+switch-back settle first 91.6 last 259.3 ms, pictures 10
+switch settle first 89.5 last 237.7 ms, pictures 10
+switch-back settle first 77.8 last 240.1 ms, pictures 10
+type keys 60 lost 0 median 12.7 p95 21.2 worst 35.1 ms
+scroll wheel 250 pictures 238 in 4000 ms = 60 per second, first after 31.2 ms, longest gap 32 ms
+scroll-cpu 6940
+reply11 screen 3070 server 2610
+memory-after screen 604 server 614
+steal 554
+## srv-ours1
+START ready after 690 ms
+MEMORY nothing open: rss 14 MB, pss 12 MB, swap 0 MB, processes 1
+MEMORY screen open: rss 19 MB, pss 17 MB, swap 0 MB, processes 1
+new chat: accepted                 median      2 ms   worst      2 ms
+new chat: first text               median    513 ms   worst    513 ms
+new chat: turn over                median    883 ms   worst    883 ms
+next message: accepted             median      1 ms   worst      2 ms
+next message: first text           median     26 ms   worst     30 ms
+next message: turn over            median    391 ms   worst    399 ms
+10 new chats at once: accepted     median     15 ms   worst     20 ms
+10 new chats at once: first text   median   1565 ms   worst   1787 ms
+10 new chats at once: turn over    median   2637 ms   worst   2727 ms
+10 next messages at once: accepted median      6 ms   worst     21 ms
+10 next messages at once: first text median    120 ms   worst    148 ms
+10 next messages at once: turn over median    492 ms   worst    521 ms
+CPU of the server for all of it: 250 ms
+MEMORY after the chats, screen open: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+MEMORY a moment later: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+CPU idle with the screen open: 0 ms in 5 s
+steal 50
+## srv-ours2
+START ready after 400 ms
+MEMORY nothing open: rss 15 MB, pss 14 MB, swap 0 MB, processes 1
+MEMORY screen open: rss 19 MB, pss 17 MB, swap 0 MB, processes 1
+new chat: accepted                 median      2 ms   worst      2 ms
+new chat: first text               median    356 ms   worst    356 ms
+new chat: turn over                median    736 ms   worst    736 ms
+next message: accepted             median      2 ms   worst      3 ms
+next message: first text           median     35 ms   worst     43 ms
+next message: turn over            median    406 ms   worst    421 ms
+10 new chats at once: accepted     median     18 ms   worst     23 ms
+10 new chats at once: first text   median   1652 ms   worst   1898 ms
+10 new chats at once: turn over    median   2790 ms   worst   2907 ms
+10 next messages at once: accepted median     24 ms   worst     24 ms
+10 next messages at once: first text median    143 ms   worst    170 ms
+10 next messages at once: turn over median    507 ms   worst    549 ms
+CPU of the server for all of it: 330 ms
+MEMORY after the chats, screen open: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+MEMORY a moment later: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+CPU idle with the screen open: 0 ms in 5 s
+steal 260
+## srv-ours3
+START ready after 420 ms
+MEMORY nothing open: rss 15 MB, pss 13 MB, swap 0 MB, processes 1
+MEMORY screen open: rss 19 MB, pss 17 MB, swap 0 MB, processes 1
+new chat: accepted                 median      2 ms   worst      2 ms
+new chat: first text               median    353 ms   worst    353 ms
+new chat: turn over                median    729 ms   worst    729 ms
+next message: accepted             median      2 ms   worst      4 ms
+next message: first text           median     34 ms   worst     35 ms
+next message: turn over            median    401 ms   worst    426 ms
+10 new chats at once: accepted     median      8 ms   worst     10 ms
+10 new chats at once: first text   median   1613 ms   worst   1996 ms
+10 new chats at once: turn over    median   2678 ms   worst   2882 ms
+10 next messages at once: accepted median     22 ms   worst     95 ms
+10 next messages at once: first text median    139 ms   worst    163 ms
+10 next messages at once: turn over median    527 ms   worst    548 ms
+CPU of the server for all of it: 300 ms
+MEMORY after the chats, screen open: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+MEMORY a moment later: rss 22 MB, pss 20 MB, swap 0 MB, processes 1
+CPU idle with the screen open: 0 ms in 5 s
+steal 68
+## srv-stock1
+START ready after 2440 ms
+MEMORY nothing open: rss 416 MB, pss 356 MB, swap 0 MB, processes 3
+MEMORY screen open: rss 459 MB, pss 399 MB, swap 0 MB, processes 3
+new chat: accepted                 median    113 ms   worst    113 ms
+new chat: first text               median   1097 ms   worst   1097 ms
+new chat: turn over                median   1136 ms   worst   1136 ms
+next message: accepted             median     15 ms   worst     23 ms
+next message: first text           median    454 ms   worst    466 ms
+next message: turn over            median    480 ms   worst    495 ms
+10 new chats at once: accepted     median    187 ms   worst    245 ms
+10 new chats at once: first text   median   3693 ms   worst   5056 ms
+10 new chats at once: turn over    median   4485 ms   worst   5541 ms
+10 next messages at once: accepted median     71 ms   worst    101 ms
+10 next messages at once: first text median    855 ms   worst    984 ms
+10 next messages at once: turn over median   1001 ms   worst   1125 ms
+CPU of the server for all of it: 9050 ms
+tools/compare.sh: 21: cannot open /proc/381799/cmdline: No such file
+MEMORY after the chats, screen open: rss 661 MB, pss 596 MB, swap 0 MB, processes 3
+MEMORY a moment later: rss 465 MB, pss 400 MB, swap 0 MB, processes 3
+CPU idle with the screen open: 570 ms in 5 s
+steal 37
+## srv-stock2
+START ready after 2170 ms
+MEMORY nothing open: rss 421 MB, pss 362 MB, swap 0 MB, processes 3
+MEMORY screen open: rss 460 MB, pss 400 MB, swap 0 MB, processes 3
+new chat: accepted                 median    163 ms   worst    163 ms
+new chat: first text               median   1294 ms   worst   1294 ms
+new chat: turn over                median   1342 ms   worst   1342 ms
+next message: accepted             median     20 ms   worst     25 ms
+next message: first text           median    471 ms   worst    482 ms
+next message: turn over            median    502 ms   worst    532 ms
+10 new chats at once: accepted     median    155 ms   worst    221 ms
+10 new chats at once: first text   median   2993 ms   worst   4426 ms
+10 new chats at once: turn over    median   3811 ms   worst   4953 ms
+10 next messages at once: accepted median    121 ms   worst    168 ms
+10 next messages at once: first text median    932 ms   worst   1249 ms
+10 next messages at once: turn over median   1142 ms   worst   1355 ms
+CPU of the server for all of it: 9970 ms
+MEMORY after the chats, screen open: rss 648 MB, pss 583 MB, swap 0 MB, processes 3
+MEMORY a moment later: rss 463 MB, pss 397 MB, swap 0 MB, processes 3
+CPU idle with the screen open: 610 ms in 5 s
+steal 190
+## srv-stock3
+START ready after 2160 ms
+MEMORY nothing open: rss 418 MB, pss 358 MB, swap 0 MB, processes 3
+MEMORY screen open: rss 453 MB, pss 392 MB, swap 0 MB, processes 3
+new chat: accepted                 median    155 ms   worst    155 ms
+new chat: first text               median   1288 ms   worst   1288 ms
+new chat: turn over                median   1330 ms   worst   1330 ms
+next message: accepted             median     25 ms   worst     30 ms
+next message: first text           median    497 ms   worst    508 ms
+next message: turn over            median    532 ms   worst    548 ms
+10 new chats at once: accepted     median    200 ms   worst    257 ms
+10 new chats at once: first text   median   2981 ms   worst   4377 ms
+10 new chats at once: turn over    median   3449 ms   worst   4925 ms
+10 next messages at once: accepted median     96 ms   worst    139 ms
+10 next messages at once: first text median    916 ms   worst   1191 ms
+10 next messages at once: turn over median   1162 ms   worst   1303 ms
+CPU of the server for all of it: 10170 ms
+MEMORY after the chats, screen open: rss 655 MB, pss 589 MB, swap 0 MB, processes 3
+MEMORY a moment later: rss 458 MB, pss 392 MB, swap 0 MB, processes 3
+CPU idle with the screen open: 670 ms in 5 s
+steal 250
+
+[exited with code 0]

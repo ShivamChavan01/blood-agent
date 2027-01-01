@@ -1,0 +1,1176 @@
+/// Pull request reads and writes through `gh pr` and `gh api`.
+namespace hosts
+
+const PR_LIST_JSON: str = "number,title,url,author,headRefName,baseRefName,state,isDraft,mergeable,createdAt,updatedAt,labels,reviewDecision,statusCheckRollup,reviewRequests"
+const PR_VIEW_JSON: str = "number,title,body,url,author,headRefName,baseRefName,state,isDraft,mergeable,additions,deletions,changedFiles,createdAt,updatedAt,closedAt,mergedAt,mergeCommit,mergedBy,labels,reviewDecision,statusCheckRollup,reviewRequests,reviews,headRefOid,headRepository,headRepositoryOwner,maintainerCanModify,autoMergeRequest,files"
+
+pub fn pr_list(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if h.cache.get(cache_key("pullRequests.list", payload), std.sys.Clock.now()) is .Some(hit) {
+        return hit
+    }
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let state: str = ascii_lower(opt_str_field(c, "state")? ?? "open")
+    let involvement: str = ascii_lower(opt_str_field(c, "involvement")? ?? "all")
+    let limit: u64 = u64_field(c, "limit", 50u64)?
+    let query: str = opt_str_field(c, "query")? ?? ""
+    let want_project: str = opt_str_field(c, "projectId")? ?? ""
+    let host_filter: Option<str> = opt_str_field(c, "host")?
+    let _ = require_github_host(host_filter)?
+
+    if !gh_present(h.gh.view_of()) {
+        let empty: str = empty_list_json(h, "Install the GitHub CLI (gh) and sign in.")
+        let e: HostsError = unavailable("cli-missing", "Install the GitHub CLI (gh) and sign in.")
+        e.requirement = "Install the GitHub CLI (gh) and sign in."
+        e.list_result = empty
+        fail e
+    }
+
+    let viewer_res: Result<str, HostsError> = try { Result.Ok(gh_viewer(h.gh.view_of(), "")?) } catch { e => Result.Err(e) }
+    let viewer: str = match viewer_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .Unavailable {
+                let empty: str = empty_list_json(h, e.detail.clone())
+                e.list_result = empty
+                fail e
+            }
+            fail e
+        },
+    }
+
+    let j: JsonBuf = JsonBuf.new(2048u64)
+    j.raw("{\"viewers\":{\"github.com\":")
+    j.str_val(viewer.clone())
+    j.raw("},\"providers\":[")
+    let bound: Vec<Bound> = workspace_bounds(h, want_project)?
+    if bound.len() == 0u64 {
+        j.raw("],\"entries\":[],\"errors\":[],\"truncated\":false,\"nextCursors\":{}}")
+        let out: str = j.into_str()
+        remember(mut h, "pullRequests.list", payload, out.clone())
+        return out
+    }
+    j.raw("{\"host\":\"github.com\",\"kind\":\"github\",\"searchesOnHost\":true,\"projectCount\":")
+    j.u64_val(bound.len())
+    j.raw(",\"configured\":true,\"detail\":null}]")
+    j.raw(",\"entries\":[")
+    let first_entry: bool = true
+    let errors_j: JsonBuf = JsonBuf.new(256u64)
+    errors_j.byte('[')
+    let first_err: bool = true
+    let truncated: bool = false
+    for i in 0u64..bound.len() {
+        let b: Bound = Bound {
+            project: Project { id: bound[i].project.id.clone(), title: bound[i].project.title.clone(), cwd: bound[i].project.cwd.clone() },
+            repo: RepoId { host: bound[i].repo.host.clone(), owner: bound[i].repo.owner.clone(), name: bound[i].repo.name.clone(), name_with_owner: bound[i].repo.name_with_owner.clone() },
+        }
+        let listed: Result<str, HostsError> = try {
+            Result.Ok(list_repo(h, b, state.clone(), involvement.clone(), query.clone(), viewer.clone(), limit)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match listed {
+            .Ok(entries_json) => {
+                // entries_json is a JSON array; splice its insides
+                if entries_json.len() > 2u64 {
+                    let inner: str = entries_json[1u64..(entries_json.len() - 1u64)].clone()
+                    if !inner.trim().is_empty() {
+                        if !first_entry { j.byte(',') }
+                        first_entry = false
+                        j.raw(inner)
+                    }
+                }
+            },
+            .Err(e) => {
+                if !first_err { errors_j.byte(',') }
+                first_err = false
+                errors_j.raw("{\"projectId\":")
+                errors_j.str_val(bound[i].project.id.clone())
+                errors_j.raw(",\"projectTitle\":")
+                errors_j.str_val(bound[i].project.title.clone())
+                errors_j.raw(",\"message\":")
+                errors_j.str_val(nonempty(e.detail, "This repository could not be read."))
+                errors_j.byte('}')
+            },
+        }
+    }
+    j.raw("],\"errors\":")
+    errors_j.byte(']')
+    j.raw(errors_j.into_str())
+    j.raw(",\"truncated\":")
+    j.bool_val(truncated)
+    j.raw(",\"nextCursors\":{}}")
+    let out: str = j.into_str()
+    remember(mut h, "pullRequests.list", payload, out.clone())
+    out
+}
+
+priv fn empty_list_json(h: Hosts, detail: str) -> str {
+    let n: u64 = h.projects.len()
+    let count: u64 = if n == 0u64 { 1u64 } else { n }
+    "{\"viewers\":{},\"providers\":[{\"host\":\"github.com\",\"kind\":\"github\",\"searchesOnHost\":true,\"projectCount\":$count,\"configured\":false,\"detail\":${std.json.encode(detail)}}],\"entries\":[],\"errors\":[],\"truncated\":false,\"nextCursors\":{}}"
+}
+
+priv fn workspace_bounds(h: Hosts, want_project: str) -> Vec<Bound> needs { std.sys.Fs } fails { HostsError } {
+    let out: Vec<Bound> = []
+    for i in 0u64..h.projects.len() {
+        if !want_project.is_empty() && h.projects[i].id != want_project { continue }
+        match repo_of_cwd(h.projects[i].cwd.clone()) {
+            .Some(repo) => out.push(Bound {
+                project: Project { id: h.projects[i].id.clone(), title: h.projects[i].title.clone(), cwd: h.projects[i].cwd.clone() },
+                repo,
+            }),
+            .None => (),
+        }
+    }
+    if !want_project.is_empty() && out.len() == 0u64 {
+        let _ = bind_project(h, want_project)?
+    }
+    out
+}
+
+priv fn list_repo(h: Hosts, b: Bound, state: str, involvement: str, query: str, viewer: str, limit: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let gh_state: str = if state == "all" { "all" } else if state == "merged" { "merged" } else if state == "closed" { "closed" } else { "open" }
+    let args: Vec<str> = ["pr", "list", "--repo", b.repo.name_with_owner.clone(), "--state", gh_state, "--limit", "$limit", "--json", PR_LIST_JSON]
+    if involvement == "authored" {
+        args.push("--author")
+        args.push(viewer.clone())
+    }
+    if !query.trim().is_empty() {
+        args.push("--search")
+        args.push(query.clone())
+    }
+    let text: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "list")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(1024u64)
+    j.byte('[')
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                if involvement == "reviewing" {
+                    if !viewer_is_requested(item, viewer.clone()) { continue }
+                }
+                if !first { j.byte(',') }
+                first = false
+                write_list_entry(mut j, b, item, viewer.clone())
+            },
+            .None => break,
+        }
+    }
+    j.byte(']')
+    j.into_str()
+}
+
+priv fn viewer_is_requested(item: std.json.Cursor, viewer: str) -> bool {
+    match field_cursor(item, "reviewRequests") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(r) => {
+                        let login: str = cursor_str(r, "login", "")
+                        if ascii_lower(login) == ascii_lower(viewer.clone()) { return true }
+                    },
+                    .None => break,
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn write_list_entry(mut j: JsonBuf, b: Bound, item: std.json.Cursor, viewer: str) needs { std.sys.Clock } {
+    let number: u64 = cursor_u64(item, "number", 1u64)
+    let title: str = nonempty(cursor_str(item, "title", ""), "Untitled")
+    let url: str = nonempty(cursor_str(item, "url", ""), "https://github.com/${b.repo.name_with_owner}/pull/$number")
+    let (_checks, checks_state) = checks_from_rollup(item)
+    j.raw("{\"viewer\":")
+    j.str_val(viewer.clone())
+    j.raw(",\"provider\":\"github\",\"host\":\"github.com\",\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"projectTitle\":")
+    j.str_val(b.project.title.clone())
+    j.raw(",\"repository\":")
+    j.str_val(b.repo.name_with_owner.clone())
+    j.raw(",\"number\":")
+    j.u64_val(number)
+    j.raw(",\"title\":")
+    j.str_val(title)
+    j.raw(",\"url\":")
+    j.str_val(url)
+    j.raw(",\"author\":")
+    write_author_field(mut j, item)
+    j.raw(",\"headBranch\":")
+    j.str_val(nonempty(cursor_str(item, "headRefName", ""), "head"))
+    j.raw(",\"baseBranch\":")
+    j.str_val(nonempty(cursor_str(item, "baseRefName", ""), "main"))
+    j.raw(",\"state\":")
+    j.str_val(map_pr_state(cursor_str(item, "state", "OPEN")))
+    j.raw(",\"isDraft\":")
+    j.bool_val(cursor_bool(item, "isDraft", false))
+    j.raw(",\"mergeability\":")
+    j.str_val(map_mergeable(cursor_str(item, "mergeable", "UNKNOWN")))
+    j.raw(",\"additions\":0,\"deletions\":0,\"createdAt\":")
+    j.str_val(nonempty(cursor_str(item, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"updatedAt\":")
+    j.str_val(nonempty(cursor_str(item, "updatedAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"observedAt\":")
+    j.i64_val(observed_ms())
+    j.raw(",\"viewerReviewRequested\":")
+    j.bool_val(viewer_is_requested(item, viewer))
+    j.raw(",\"labels\":")
+    write_labels_array(mut j, item)
+    match map_review(cursor_str(item, "reviewDecision", "")) {
+        .Some(r) => {
+            let r = r
+            j.raw(",\"reviewDecision\":")
+            j.str_val(r)
+        },
+        .None => (),
+    }
+    if !checks_state.is_empty() {
+        j.raw(",\"checksState\":")
+        j.str_val(checks_state)
+    }
+    j.byte('}')
+}
+
+pub fn pr_list_stats(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"stats\":[")
+    let first: bool = true
+    match field_cursor(c, "refs") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(r) => {
+                        let project_id: str = cursor_str(r, "projectId", "")
+                        let repository: str = cursor_str(r, "repository", "")
+                        let number: u64 = cursor_u64(r, "number", 0u64)
+                        if project_id.is_empty() || number == 0u64 { continue }
+                        let b: Bound = bind_project(h, project_id.clone())?
+                        let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", "additions,deletions"], "", "listStats")?
+                        let vb: Vec<u8> = std.bytes.of_str(view)
+                        let vc: std.json.Cursor = std.json.Cursor.new(vb.view_of())
+                        if !first { j.byte(',') }
+                        first = false
+                        j.raw("{\"projectId\":")
+                        j.str_val(project_id)
+                        j.raw(",\"host\":\"github.com\",\"repository\":")
+                        j.str_val(if repository.is_empty() { b.repo.name_with_owner.clone() } else { repository })
+                        j.raw(",\"number\":")
+                        j.u64_val(number)
+                        j.raw(",\"additions\":")
+                        j.u64_val(cursor_u64(vc, "additions", 0u64))
+                        j.raw(",\"deletions\":")
+                        j.u64_val(cursor_u64(vc, "deletions", 0u64))
+                        j.byte('}')
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+pub fn pr_routing(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let (b, _number) = read_pr_ref(h, payload)?
+    let viewer: str = gh_viewer(h.gh.view_of(), b.project.cwd.clone())?
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.raw("{\"accountId\":")
+    j.str_val(viewer.clone())
+    j.raw(",\"host\":\"github.com\",\"provider\":\"github\",\"viewer\":")
+    j.str_val(viewer)
+    j.raw(",\"projectTitle\":")
+    j.str_val(b.project.title.clone())
+    j.raw(",\"workspaceRoot\":")
+    j.str_val(b.project.cwd.clone())
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn pr_routing_identity(h: Hosts, payload: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let _ = require_github_host(opt_str_field(c, "host")?)?
+    let viewer: str = gh_viewer(h.gh.view_of(), "")?
+    "{\"accountId\":${std.json.encode(viewer.clone())},\"host\":\"github.com\",\"provider\":\"github\",\"viewer\":${std.json.encode(viewer)}}"
+}
+
+pub fn read_pr_ref(h: Hosts, payload: str) -> (Bound, u64) needs { std.sys.Fs } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let project_id: str = req_str_field(c, "projectId")?
+    let number: u64 = u64_field(c, "number", 0u64)?
+    if number == 0u64 { fail bad_input("missing pull request number") }
+    let bound: Bound = bind_project(h, project_id)?
+    let repository: str = opt_str_field(c, "repository")? ?? bound.repo.name_with_owner.clone()
+    let repo: RepoId = if ascii_lower(repository.clone()) != ascii_lower(bound.repo.name_with_owner.clone()) {
+        let (owner, name) = split_owner_name(repository)?
+        RepoId { host: "github.com", owner: owner.clone(), name: name.clone(), name_with_owner: "$owner/$name" }
+    } else {
+        bound.repo
+    }
+    let _ = require_github_host(opt_str_field(c, "host")?)?
+    (Bound { project: bound.project, repo }, number)
+}
+
+priv fn pr_view(h: Hosts, b: Bound, number: u64, fields: str, op: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "view", "$number", "--repo", b.repo.name_with_owner.clone(), "--json", fields.clone()], "", op)?
+}
+
+pub fn pr_preview(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.preview", payload, true) is .Some(hit) { return hit }
+    let (b, number) = read_pr_ref(h, payload)?
+    let text: str = pr_view(h, b, number, "number,title,url,author,state,isDraft,createdAt,updatedAt", "preview")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"repository\":")
+    j.str_val(b.repo.name_with_owner.clone())
+    j.raw(",\"number\":")
+    j.u64_val(number)
+    j.raw(",\"title\":")
+    j.str_val(nonempty(cursor_str(c, "title", ""), "Untitled"))
+    j.raw(",\"url\":")
+    j.str_val(nonempty(cursor_str(c, "url", ""), "https://github.com"))
+    j.raw(",\"author\":")
+    write_author_field(mut j, c)
+    j.raw(",\"state\":")
+    j.str_val(map_pr_state(cursor_str(c, "state", "OPEN")))
+    j.raw(",\"isDraft\":")
+    j.bool_val(cursor_bool(c, "isDraft", false))
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(c, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"updatedAt\":")
+    j.str_val(nonempty(cursor_str(c, "updatedAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"observedAt\":")
+    j.i64_val(observed_ms())
+    j.byte('}')
+    let out: str = j.into_str()
+    remember(mut h, "pullRequests.preview", payload, out.clone())
+    out
+}
+
+pub fn pr_summary(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.summary", payload, true) is .Some(hit) { return hit }
+    let (b, number) = read_pr_ref(h, payload)?
+    let text: str = pr_view(h, b, number, "number,title,url,author,state,isDraft,mergeable,additions,deletions,changedFiles,headRefName,baseRefName,closedAt,mergedAt,updatedAt,reviewDecision,statusCheckRollup,headRefOid,autoMergeRequest", "summary")?
+    let out: str = write_summary(b, number, text)
+    remember(mut h, "pullRequests.summary", payload, out.clone())
+    out
+}
+
+priv fn write_summary(b: Bound, number: u64, text: str) -> str needs { std.sys.Clock } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let (_checks, checks_state) = checks_from_rollup(c)
+    let j: JsonBuf = JsonBuf.new(768u64)
+    j.raw("{\"provider\":\"github\",\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"repository\":")
+    j.str_val(b.repo.name_with_owner.clone())
+    j.raw(",\"number\":")
+    j.u64_val(number)
+    j.raw(",\"title\":")
+    j.str_val(nonempty(cursor_str(c, "title", ""), "Untitled"))
+    j.raw(",\"url\":")
+    j.str_val(nonempty(cursor_str(c, "url", ""), "https://github.com"))
+    j.raw(",\"state\":")
+    j.str_val(map_pr_state(cursor_str(c, "state", "OPEN")))
+    j.raw(",\"isDraft\":")
+    j.bool_val(cursor_bool(c, "isDraft", false))
+    j.raw(",\"headBranch\":")
+    j.str_val(nonempty(cursor_str(c, "headRefName", ""), "head"))
+    j.raw(",\"baseBranch\":")
+    j.str_val(nonempty(cursor_str(c, "baseRefName", ""), "main"))
+    j.raw(",\"closedAt\":")
+    j.opt_str(cursor_opt_str(c, "closedAt"))
+    j.raw(",\"mergedAt\":")
+    j.opt_str(cursor_opt_str(c, "mergedAt"))
+    j.raw(",\"updatedAt\":")
+    j.str_val(nonempty(cursor_str(c, "updatedAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"observedAt\":")
+    j.i64_val(observed_ms())
+    j.raw(",\"author\":")
+    write_author_field(mut j, c)
+    j.raw(",\"additions\":")
+    j.u64_val(cursor_u64(c, "additions", 0u64))
+    j.raw(",\"deletions\":")
+    j.u64_val(cursor_u64(c, "deletions", 0u64))
+    j.raw(",\"changedFiles\":")
+    j.u64_val(cursor_u64(c, "changedFiles", 0u64))
+    match map_review(cursor_str(c, "reviewDecision", "")) {
+        .Some(r) => { j.raw(",\"reviewDecision\":"); j.str_val(r) },
+        .None => { j.raw(",\"reviewDecision\":null") },
+    }
+    if checks_state.is_empty() {
+        j.raw(",\"checksState\":null")
+    } else {
+        j.raw(",\"checksState\":")
+        j.str_val(checks_state)
+    }
+    j.raw(",\"mergeability\":")
+    j.str_val(map_mergeable(cursor_str(c, "mergeable", "UNKNOWN")))
+    j.raw(",\"stack\":null")
+    match cursor_opt_str(c, "headRefOid") {
+        .Some(sha) => { j.raw(",\"headSha\":"); j.str_val(sha) },
+        .None => (),
+    }
+    let auto: bool = match field_cursor(c, "autoMergeRequest") {
+        .Some(a) => !is_null_cursor(a),
+        .None => false,
+    }
+    j.raw(",\"autoMergeEnabled\":")
+    j.bool_val(auto)
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn pr_detail(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.detail", payload, true) is .Some(hit) { return hit }
+    if !gh_present(h.gh.view_of()) {
+        let e: HostsError = unavailable("cli-missing", "Install the GitHub CLI (gh) and sign in.")
+        e.requirement = "Install the GitHub CLI (gh) and sign in."
+        fail e
+    }
+    let (b, number) = read_pr_ref(h, payload)?
+    let viewer: str = gh_viewer(h.gh.view_of(), b.project.cwd.clone())?
+    let text: str = pr_view(h, b, number, PR_VIEW_JSON, "detail")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let (checks_json, _cs) = checks_from_rollup(c)
+    let j: JsonBuf = JsonBuf.new(2048u64)
+    j.raw("{\"provider\":\"github\",\"capabilities\":")
+    j.raw(github_capabilities())
+    j.raw(",\"viewerPermissions\":")
+    j.raw(github_permissions())
+    j.raw(",\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"projectTitle\":")
+    j.str_val(b.project.title.clone())
+    j.raw(",\"workspaceRoot\":")
+    j.str_val(b.project.cwd.clone())
+    j.raw(",\"repository\":")
+    j.str_val(b.repo.name_with_owner.clone())
+    j.raw(",\"number\":")
+    j.u64_val(number)
+    j.raw(",\"title\":")
+    j.str_val(nonempty(cursor_str(c, "title", ""), "Untitled"))
+    j.raw(",\"body\":")
+    j.str_val(cursor_str(c, "body", ""))
+    j.raw(",\"url\":")
+    j.str_val(nonempty(cursor_str(c, "url", ""), "https://github.com"))
+    j.raw(",\"author\":")
+    write_author_field(mut j, c)
+    j.raw(",\"state\":")
+    j.str_val(map_pr_state(cursor_str(c, "state", "OPEN")))
+    j.raw(",\"isDraft\":")
+    j.bool_val(cursor_bool(c, "isDraft", false))
+    j.raw(",\"mergeability\":")
+    j.str_val(map_mergeable(cursor_str(c, "mergeable", "UNKNOWN")))
+    j.raw(",\"additions\":")
+    j.u64_val(cursor_u64(c, "additions", 0u64))
+    j.raw(",\"deletions\":")
+    j.u64_val(cursor_u64(c, "deletions", 0u64))
+    j.raw(",\"changedFiles\":")
+    j.u64_val(cursor_u64(c, "changedFiles", 0u64))
+    j.raw(",\"headBranch\":")
+    j.str_val(nonempty(cursor_str(c, "headRefName", ""), "head"))
+    match field_cursor(c, "headRepository") {
+        .Some(hr) if !is_null_cursor(hr) => {
+            let nwo: str = cursor_str(hr, "nameWithOwner", "")
+            if !nwo.is_empty() {
+                j.raw(",\"headRepositoryNameWithOwner\":")
+                j.str_val(nwo)
+            }
+        },
+        _ => (),
+    }
+    match cursor_opt_str(c, "headRefOid") {
+        .Some(sha) => { j.raw(",\"headSha\":"); j.str_val(sha) },
+        .None => (),
+    }
+    j.raw(",\"baseBranch\":")
+    j.str_val(nonempty(cursor_str(c, "baseRefName", ""), "main"))
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(c, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"updatedAt\":")
+    j.str_val(nonempty(cursor_str(c, "updatedAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"observedAt\":")
+    j.i64_val(observed_ms())
+    j.raw(",\"mergedAt\":")
+    j.opt_str(cursor_opt_str(c, "mergedAt"))
+    match field_cursor(c, "mergeCommit") {
+        .Some(mc) if !is_null_cursor(mc) => {
+            let oid: str = cursor_str(mc, "oid", "")
+            if !oid.is_empty() {
+                j.raw(",\"mergeCommitSha\":")
+                j.str_val(oid)
+            }
+        },
+        _ => (),
+    }
+    match field_cursor(c, "mergedBy") {
+        .Some(mb) if !is_null_cursor(mb) => {
+            j.raw(",\"mergedBy\":")
+            write_actor(mut j, mb)
+        },
+        _ => (),
+    }
+    j.raw(",\"closedAt\":")
+    j.opt_str(cursor_opt_str(c, "closedAt"))
+    j.raw(",\"reviewers\":")
+    write_reviewers(mut j, c)
+    j.raw(",\"labels\":")
+    write_labels_array(mut j, c)
+    j.raw(",\"checks\":")
+    j.raw(checks_json)
+    j.raw(",\"mergeCapabilities\":{\"merge\":true,\"squash\":true,\"rebase\":true}")
+    j.raw(",\"viewer\":")
+    j.str_val(viewer)
+    let auto: bool = match field_cursor(c, "autoMergeRequest") {
+        .Some(a) => !is_null_cursor(a),
+        .None => false,
+    }
+    j.raw(",\"autoMergeEnabled\":")
+    j.bool_val(auto)
+    match map_review(cursor_str(c, "reviewDecision", "")) {
+        .Some(r) => { j.raw(",\"reviewDecision\":"); j.str_val(r) },
+        .None => { j.raw(",\"reviewDecision\":null") },
+    }
+    j.raw(",\"maintainerCanModify\":")
+    j.bool_val(cursor_bool(c, "maintainerCanModify", false))
+    j.byte('}')
+    let out: str = j.into_str()
+    remember(mut h, "pullRequests.detail", payload, out.clone())
+    out
+}
+
+priv fn github_capabilities() -> str {
+    "{\"diff\":true,\"comment\":true,\"actions\":[\"merge\",\"ready\",\"draft\",\"close\",\"reopen\",\"delete-branch\",\"update-branch\",\"enable-auto-merge\",\"disable-auto-merge\",\"revert\"],\"mergeMethods\":[\"merge\",\"squash\",\"rebase\"],\"deleteBranch\":true,\"updateMethods\":[\"merge\",\"rebase\"],\"search\":true,\"reactions\":true,\"viewedFiles\":\"host\",\"review\":{\"inlineComment\":true,\"rangeComment\":true,\"reply\":true,\"resolve\":true,\"verdicts\":[\"comment\",\"approve\",\"request-changes\"]},\"reviewers\":{\"request\":true,\"listCandidates\":true,\"searchCandidates\":true},\"edit\":{\"changeRequest\":true,\"comment\":true,\"maintainerEdits\":true},\"stacks\":false,\"labels\":true,\"mentions\":true,\"referenceSigils\":[\"#\"],\"checksAlwaysReport\":true}"
+}
+
+priv fn github_permissions() -> str {
+    "{\"actions\":[\"merge\",\"ready\",\"draft\",\"close\",\"reopen\",\"delete-branch\",\"update-branch\",\"enable-auto-merge\",\"disable-auto-merge\",\"revert\"],\"comment\":true,\"resolve\":true,\"verdicts\":[\"comment\",\"approve\",\"request-changes\"],\"requestReviewers\":true,\"updateMethods\":[\"merge\",\"rebase\"],\"labels\":true,\"editChangeRequest\":true,\"maintainerEdits\":true}"
+}
+
+priv fn write_reviewers(mut j: JsonBuf, c: std.json.Cursor) {
+    j.byte('[')
+    let first: bool = true
+    match field_cursor(c, "reviewRequests") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(r) => {
+                        if !first { j.byte(',') }
+                        first = false
+                        write_actor(mut j, r)
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.byte(']')
+}
+
+pub fn pr_checks(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.checks", payload, true) is .Some(hit) { return hit }
+    let (b, number) = read_pr_ref(h, payload)?
+    let text: str = pr_view(h, b, number, "state,statusCheckRollup", "checks")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let (checks_json, _) = checks_from_rollup(c)
+    let out: str = "{\"observedAt\":${observed_ms()},\"state\":\"${map_pr_state(cursor_str(c, "state", "OPEN"))}\",\"checks\":$checks_json}"
+    remember(mut h, "pullRequests.checks", payload, out.clone())
+    out
+}
+
+pub fn pr_activity(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.activity", payload, true) is .Some(hit) { return hit }
+    let (b, number) = read_pr_ref(h, payload)?
+    let vars: str = "{\"owner\":${std.json.encode(b.repo.owner.clone())},\"name\":${std.json.encode(b.repo.name.clone())},\"number\":$number}"
+    let text: str = graphql(h.gh.view_of(), b.project.cwd.clone(), ACTIVITY_QUERY, vars, "activity")?
+    let out: str = map_activity(text)?
+    remember(mut h, "pullRequests.activity", payload, out.clone())
+    out
+}
+
+const ACTIVITY_QUERY: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){author{login avatarUrl} comments(first:50){totalCount nodes{id author{login avatarUrl} body createdAt url viewerDidAuthor}} reviews(first:40){nodes{id author{login avatarUrl} body createdAt url state}} reviewThreads(first:40){nodes{id isResolved isOutdated path line diffSide comments(first:20){nodes{id author{login avatarUrl} body createdAt url}}}} commits(first:40){nodes{commit{oid messageHeadline committedDate additions deletions changedFilesIfAvailable authors(first:3){nodes{name user{login avatarUrl}}}}}} reactionGroups{content reactors{totalCount} viewerHasReacted}}}}"
+
+priv fn map_activity(text: str) -> str fails { HostsError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let data: std.json.Cursor = match field_cursor(root, "data") {
+        .Some(d) => d,
+        .None => fail operation("activity", "GitHub returned no activity."),
+    }
+    let repo: std.json.Cursor = match field_cursor(data, "repository") {
+        .Some(r) => r,
+        .None => fail operation_reason("activity", "Repository not found.", "not-found"),
+    }
+    let pr: std.json.Cursor = match field_cursor(repo, "pullRequest") {
+        .Some(p) => p,
+        .None => fail operation_reason("activity", "Pull request not found.", "not-found"),
+    }
+    let j: JsonBuf = JsonBuf.new(2048u64)
+    j.raw("{\"author\":")
+    match field_cursor(pr, "author") {
+        .Some(a) => write_actor(mut j, a),
+        .None => j.null_val(),
+    }
+    j.raw(",\"comments\":[")
+    let first: bool = true
+    let count: u64 = 0u64
+    match field_cursor(pr, "comments") {
+        .Some(comments) => {
+            count = cursor_u64(comments, "totalCount", 0u64)
+            match field_cursor(comments, "nodes") {
+                .Some(nodes) => {
+                    let nodes = nodes
+                    loop {
+                        let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(n) => {
+                                if !first { j.byte(',') }
+                                first = false
+                                write_issue_comment_as_pr(mut j, n, "issue-comment")
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match field_cursor(pr, "reviews") {
+        .Some(reviews) => {
+            match field_cursor(reviews, "nodes") {
+                .Some(nodes) => {
+                    let nodes = nodes
+                    loop {
+                        let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(n) => {
+                                if !first { j.byte(',') }
+                                first = false
+                                write_review_comment(mut j, n)
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    j.raw("],\"commentCount\":")
+    j.u64_val(count)
+    j.raw(",\"commentsTruncated\":")
+    j.bool_val(count > 50u64)
+    j.raw(",\"reviewThreads\":[")
+    first = true
+    match field_cursor(pr, "reviewThreads") {
+        .Some(threads) => {
+            match field_cursor(threads, "nodes") {
+                .Some(nodes) => {
+                    let nodes = nodes
+                    loop {
+                        let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(n) => {
+                                if !first { j.byte(',') }
+                                first = false
+                                write_review_thread(mut j, n)
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    j.raw("],\"commits\":[")
+    first = true
+    match field_cursor(pr, "commits") {
+        .Some(commits) => {
+            match field_cursor(commits, "nodes") {
+                .Some(nodes) => {
+                    let nodes = nodes
+                    loop {
+                        let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(n) => {
+                                match field_cursor(n, "commit") {
+                                    .Some(commit) => {
+                                        if !first { j.byte(',') }
+                                        first = false
+                                        write_commit(mut j, commit)
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+priv fn write_issue_comment_as_pr(mut j: JsonBuf, n: std.json.Cursor, kind: str) {
+    j.raw("{\"id\":")
+    j.str_val(nonempty(cursor_str(n, "id", ""), "comment"))
+    j.raw(",\"kind\":\"$kind\",\"author\":")
+    match field_cursor(n, "author") {
+        .Some(a) => write_actor(mut j, a),
+        .None => j.null_val(),
+    }
+    j.raw(",\"body\":")
+    j.str_val(cursor_str(n, "body", ""))
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(n, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"url\":")
+    j.opt_str(cursor_opt_str(n, "url"))
+    j.raw(",\"path\":null,\"reviewState\":null,\"canEdit\":")
+    j.bool_val(cursor_bool(n, "viewerDidAuthor", false))
+    j.byte('}')
+}
+
+priv fn write_review_comment(mut j: JsonBuf, n: std.json.Cursor) {
+    j.raw("{\"id\":")
+    j.str_val(nonempty(cursor_str(n, "id", ""), "review"))
+    j.raw(",\"kind\":\"review\",\"author\":")
+    match field_cursor(n, "author") {
+        .Some(a) => write_actor(mut j, a),
+        .None => j.null_val(),
+    }
+    j.raw(",\"body\":")
+    j.str_val(cursor_str(n, "body", ""))
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(n, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"url\":")
+    j.opt_str(cursor_opt_str(n, "url"))
+    j.raw(",\"path\":null,\"reviewState\":")
+    j.opt_str(cursor_opt_str(n, "state"))
+    j.byte('}')
+}
+
+priv fn write_review_thread(mut j: JsonBuf, n: std.json.Cursor) {
+    let path: str = nonempty(cursor_str(n, "path", ""), "file")
+    let line: u64 = cursor_u64(n, "line", 0u64)
+    let side_raw: str = ascii_lower(cursor_str(n, "diffSide", "RIGHT"))
+    let side: str = if side_raw == "left" { "left" } else { "right" }
+    j.raw("{\"id\":")
+    j.str_val(nonempty(cursor_str(n, "id", ""), "thread"))
+    j.raw(",\"path\":")
+    j.str_val(path)
+    j.raw(",\"line\":")
+    if line == 0u64 { j.null_val() } else { j.u64_val(line) }
+    j.raw(",\"side\":\"$side\",\"isResolved\":")
+    j.bool_val(cursor_bool(n, "isResolved", false))
+    j.raw(",\"isOutdated\":")
+    j.bool_val(cursor_bool(n, "isOutdated", false))
+    j.raw(",\"comments\":[")
+    let first: bool = true
+    match field_cursor(n, "comments") {
+        .Some(comments) => {
+            match field_cursor(comments, "nodes") {
+                .Some(nodes) => {
+                    let nodes = nodes
+                    loop {
+                        let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(c) => {
+                                if !first { j.byte(',') }
+                                first = false
+                                j.raw("{\"id\":")
+                                j.str_val(nonempty(cursor_str(c, "id", ""), "c"))
+                                j.raw(",\"author\":")
+                                match field_cursor(c, "author") {
+                                    .Some(a) => write_actor(mut j, a),
+                                    .None => j.null_val(),
+                                }
+                                j.raw(",\"body\":")
+                                j.str_val(cursor_str(c, "body", ""))
+                                j.raw(",\"createdAt\":")
+                                j.str_val(nonempty(cursor_str(c, "createdAt", ""), "1970-01-01T00:00:00Z"))
+                                j.raw(",\"url\":")
+                                j.opt_str(cursor_opt_str(c, "url"))
+                                j.byte('}')
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    j.raw("]}")
+}
+
+priv fn write_commit(mut j: JsonBuf, c: std.json.Cursor) {
+    j.raw("{\"oid\":")
+    j.str_val(nonempty(cursor_str(c, "oid", ""), "0"))
+    j.raw(",\"messageHeadline\":")
+    j.str_val(cursor_str(c, "messageHeadline", ""))
+    j.raw(",\"committedDate\":")
+    j.str_val(nonempty(cursor_str(c, "committedDate", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"additions\":")
+    j.u64_val(cursor_u64(c, "additions", 0u64))
+    j.raw(",\"deletions\":")
+    j.u64_val(cursor_u64(c, "deletions", 0u64))
+    match field_cursor(c, "changedFilesIfAvailable") {
+        .Some(cf) if !is_null_cursor(cf) => {
+            j.raw(",\"changedFiles\":")
+            j.u64_val(cursor_u64(c, "changedFilesIfAvailable", 0u64))
+        },
+        _ => (),
+    }
+    j.byte('}')
+}
+
+pub fn pr_change_breakdown(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let (b, number) = read_pr_ref(h, payload)?
+    let text: str = pr_view(h, b, number, "files,changedFiles", "changeBreakdown")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let changed: u64 = cursor_u64(c, "changedFiles", 0u64)
+    if changed > 100u64 { return "null" }
+    let code_a: u64 = 0u64
+    let code_d: u64 = 0u64
+    let tests_a: u64 = 0u64
+    let tests_d: u64 = 0u64
+    let mocks_a: u64 = 0u64
+    let mocks_d: u64 = 0u64
+    let gen_a: u64 = 0u64
+    let gen_d: u64 = 0u64
+    let docs_a: u64 = 0u64
+    let docs_d: u64 = 0u64
+    match field_cursor(c, "files") {
+        .Some(files) => {
+            let files = files
+            loop {
+                let next: Option<std.json.Cursor> = try { files.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(f) => {
+                        let path: str = cursor_str(f, "path", "")
+                        let add: u64 = cursor_u64(f, "additions", 0u64)
+                        let del: u64 = cursor_u64(f, "deletions", 0u64)
+                        let kind: str = classify_path(path)
+                        if kind == "tests" { tests_a += add; tests_d += del }
+                        else if kind == "mocks" { mocks_a += add; mocks_d += del }
+                        else if kind == "generated" { gen_a += add; gen_d += del }
+                        else if kind == "docs" { docs_a += add; docs_d += del }
+                        else { code_a += add; code_d += del }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => return "null",
+    }
+    "{\"code\":{\"additions\":$code_a,\"deletions\":$code_d},\"tests\":{\"additions\":$tests_a,\"deletions\":$tests_d},\"mocks\":{\"additions\":$mocks_a,\"deletions\":$mocks_d},\"generated\":{\"additions\":$gen_a,\"deletions\":$gen_d},\"docs\":{\"additions\":$docs_a,\"deletions\":$docs_d}}"
+}
+
+priv fn classify_path(path: str) -> str {
+    let low: str = ascii_lower(path)
+    if low.ends_with(".lock") || low.contains("package-lock.json") || low.ends_with(".min.js") { return "generated" }
+    if low.contains("/test/") || low.contains("/tests/") || low.ends_with("_test.go") || low.contains(".test.") || low.contains(".spec.") { return "tests" }
+    if low.contains("/fixtures/") || low.contains("/mocks/") || low.contains("__snapshots__") { return "mocks" }
+    if low.ends_with(".md") || low.ends_with(".txt") || low.ends_with("readme") { return "docs" }
+    "code"
+}
+
+pub fn pr_diff(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if cached_or(mut h, "pullRequests.diff", payload, true) is .Some(hit) { return hit }
+    let (b, number) = read_pr_ref(h, payload)?
+    let diff: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["pr", "diff", "$number", "--repo", b.repo.name_with_owner.clone()], "", "diff")?
+    let out: str = "{\"diff\":${std.json.encode(diff)}}"
+    remember(mut h, "pullRequests.diff", payload, out.clone())
+    out
+}
+
+pub fn pr_diff_file_contents(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let (b, number) = read_pr_ref(h, payload)?
+    let change: str = req_str_field(c, "changeType")?
+    let old_path: str = req_str_field(c, "oldPath")?
+    let new_path: str = req_str_field(c, "newPath")?
+    let view: str = pr_view(h, b, number, "baseRefOid,headRefOid", "diffFileContents")?
+    let vb: Vec<u8> = std.bytes.of_str(view)
+    let vc: std.json.Cursor = std.json.Cursor.new(vb.view_of())
+    let base: str = cursor_str(vc, "baseRefOid", "")
+    let head: str = cursor_str(vc, "headRefOid", "")
+    let commit: str = opt_str_field(c, "commit")? ?? head.clone()
+    let old_contents: str = if change == "new" { "" } else { file_at(h, b, old_path, if change == "deleted" { commit.clone() } else { base })? }
+    let new_contents: str = if change == "deleted" { "" } else { file_at(h, b, new_path, commit)? }
+    "{\"oldContents\":${std.json.encode(old_contents)},\"newContents\":${std.json.encode(new_contents)}}"
+}
+
+priv fn file_at(h: Hosts, b: Bound, path: str, rev: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if rev.is_empty() { return "" }
+    let out: CmdOutput = run_gh(h.gh.view_of(), b.project.cwd.clone(), ["api", "repos/${b.repo.name_with_owner}/contents/$path?ref=$rev"], "")?
+    if !exited_ok(out) { return "" }
+    let text: str = stdout_text(out)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let encoding: str = cursor_str(c, "encoding", "")
+    let content: str = cursor_str(c, "content", "")
+    if encoding == "base64" {
+        let decoded: Option<Vec<u8>> = decode_b64(content)
+        match decoded {
+            .Some(raw) => std.sys.decode_utf8_lossy(raw),
+            .None => "",
+        }
+    } else {
+        content
+    }
+}
+
+priv fn decode_b64(raw: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = raw
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue }
+        clean.push_byte(b)
+    }
+    let view_b: [u8] = clean.view_of()
+    if view_b.len == 0u64 { return .Some([]) }
+    (try std.enc.base64_decode_vec(view_b, std.enc.Base64.Standard)).ok()
+}
+
+pub fn pr_thread_comments(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let thread_id: str = req_str_field(c, "threadId")?
+    let cursor: str = req_str_field(c, "cursor")?
+    let (b, _n) = read_pr_ref(h, payload)?
+    let vars: str = "{\"id\":${std.json.encode(thread_id)},\"cursor\":${std.json.encode(cursor)}}"
+    let q: str = "query($$id:ID!,$$cursor:String!){node(id:$$id){... on PullRequestReviewThread{comments(first:20,after:$$cursor){pageInfo{hasNextPage endCursor} nodes{id author{login avatarUrl} body createdAt url}}}}}"
+    let text: str = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "threadComments")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"comments\":[")
+    let first: bool = true
+    let next_cursor: Option<str> = .None
+    match field_cursor(root, "data") {
+        .Some(data) => match field_cursor(data, "node") {
+            .Some(node) => match field_cursor(node, "comments") {
+                .Some(comments) => {
+                    match field_cursor(comments, "pageInfo") {
+                        .Some(pi) => {
+                            if cursor_bool(pi, "hasNextPage", false) {
+                                next_cursor = cursor_opt_str(pi, "endCursor")
+                            }
+                        },
+                        .None => (),
+                    }
+                    match field_cursor(comments, "nodes") {
+                        .Some(nodes) => {
+                            let nodes = nodes
+                            loop {
+                                let next: Option<std.json.Cursor> = try { nodes.next_elem()? } catch { _ => .None }
+                                match next {
+                                    .Some(n) => {
+                                        if !first { j.byte(',') }
+                                        first = false
+                                        j.raw("{\"id\":")
+                                        j.str_val(nonempty(cursor_str(n, "id", ""), "c"))
+                                        j.raw(",\"author\":")
+                                        match field_cursor(n, "author") {
+                                            .Some(a) => write_actor(mut j, a),
+                                            .None => j.null_val(),
+                                        }
+                                        j.raw(",\"body\":")
+                                        j.str_val(cursor_str(n, "body", ""))
+                                        j.raw(",\"createdAt\":")
+                                        j.str_val(nonempty(cursor_str(n, "createdAt", ""), "1970-01-01T00:00:00Z"))
+                                        j.raw(",\"url\":")
+                                        j.opt_str(cursor_opt_str(n, "url"))
+                                        j.byte('}')
+                                    },
+                                    .None => break,
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    j.raw("],\"nextCursor\":")
+    j.opt_str(next_cursor)
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn pr_filter_options(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let kind: str = req_str_field(c, "kind")?
+    let want: str = opt_str_field(c, "projectId")? ?? ""
+    let bounds: Vec<Bound> = workspace_bounds(h, want)?
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"labels\":[")
+    if kind == "labels" && bounds.len() > 0u64 {
+        let text: str = gh_ok(h.gh.view_of(), bounds[0].project.cwd.clone(), ["label", "list", "--repo", bounds[0].repo.name_with_owner.clone(), "--json", "name,color,description", "--limit", "100"], "", "filterOptions")?
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        let first: bool = true
+        loop {
+            let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+            match next {
+                .Some(item) => {
+                    if !first { j.byte(',') }
+                    first = false
+                    write_label(mut j, item)
+                },
+                .None => break,
+            }
+        }
+    }
+    j.raw("],\"authors\":[")
+    if kind == "authors" {
+        let viewer: str = try { gh_viewer(h.gh.view_of(), "")? } catch { _ => "" }
+        if !viewer.is_empty() {
+            write_actor_login(mut j, viewer)
+        }
+    }
+    j.raw("],\"references\":[")
+    if kind == "references" && bounds.len() > 0u64 {
+        let q: str = opt_str_field(c, "query")? ?? ""
+        let listed: str = gh_ok(h.gh.view_of(), bounds[0].project.cwd.clone(), ["pr", "list", "--repo", bounds[0].repo.name_with_owner.clone(), "--state", "all", "--limit", "20", "--json", "number,title,state"], "", "filterOptions")?
+        let bytes: Vec<u8> = std.bytes.of_str(listed)
+        let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        let first: bool = true
+        loop {
+            let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+            match next {
+                .Some(item) => {
+                    let number: u64 = cursor_u64(item, "number", 0u64)
+                    let title: str = cursor_str(item, "title", "")
+                    if !q.is_empty() && !ascii_lower(title).contains(ascii_lower(q.clone())) && !"$number".contains(q.clone()) { continue }
+                    if !first { j.byte(',') }
+                    first = false
+                    j.raw("{\"reference\":\"#$number\",\"kind\":\"change-request\",\"number\":$number,\"title\":${std.json.encode(title)},\"state\":\"${map_pr_state(cursor_str(item, "state", "OPEN"))}\"}")
+                },
+                .None => break,
+            }
+        }
+    }
+    j.raw("],\"truncated\":false}")
+    j.into_str()
+}
+
+pub fn pr_linked_threads(h: Hosts, payload: str) -> str needs { std.sys.Fs } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let repository: str = ascii_lower(req_str_field(c, "repository")?)
+    let number: u64 = u64_field(c, "number", 0u64)?
+    linked_threads_json(h.threads_json.clone(), "pullRequests", repository, "$number", true)?
+}
+
+pub fn linked_threads_json(threads_json: str, field: str, scope_or_repo: str, key: str, pr: bool) -> str fails { HostsError } {
+    let bytes: Vec<u8> = std.bytes.of_str(if threads_json.trim().is_empty() { "[]" } else { threads_json })
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.raw("{\"threads\":[")
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(t) => {
+                if thread_matches(t, field.clone(), scope_or_repo.clone(), key.clone(), pr) {
+                    if !first { j.byte(',') }
+                    first = false
+                    j.raw("{\"id\":")
+                    j.str_val(nonempty(cursor_str(t, "id", ""), "thread"))
+                    j.raw(",\"projectId\":")
+                    j.str_val(nonempty(cursor_str(t, "projectId", ""), "project"))
+                    j.raw(",\"title\":")
+                    j.str_val(cursor_str(t, "title", ""))
+                    j.raw(",\"archivedAt\":")
+                    j.opt_str(cursor_opt_str(t, "archivedAt"))
+                    j.raw(",\"settled\":")
+                    j.bool_val(cursor_bool(t, "settled", false))
+                    j.byte('}')
+                }
+            },
+            .None => break,
+        }
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+priv fn thread_matches(t: std.json.Cursor, field: str, scope_or_repo: str, key: str, pr: bool) -> bool {
+    match field_cursor(t, field) {
+        .Some(links) => {
+            let links = links
+            loop {
+                let next: Option<std.json.Cursor> = try { links.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(link) => {
+                        if pr {
+                            let repo: str = ascii_lower(cursor_str(link, "repository", ""))
+                            let num: str = "${cursor_u64(link, "number", 0u64)}"
+                            if repo == scope_or_repo && num == key { return true }
+                        } else {
+                            let scope: str = ascii_lower(cursor_str(link, "scope", ""))
+                            let k: str = ascii_lower(cursor_str(link, "key", ""))
+                            if scope == scope_or_repo && k == ascii_lower(key.clone()) { return true }
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn invalidate(mut h: Hosts, payload: str) -> str fails { HostsError } {
+    let _ = payload
+    h.cache.clear()
+    bump(mut h)
+    "null"
+}

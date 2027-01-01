@@ -1,0 +1,89 @@
+/// Unit tests for Pull requests and issues parsing, formatting and state transitions.
+namespace window
+
+test "parse_pr_list and apply_pr_stats read entries, observedAt and stats" {
+    let json = "{\"viewers\":{\"github.com\":\"alice\"},\"providers\":[{\"configured\":true,\"detail\":null}],\"entries\":[{\"projectId\":\"p1\",\"projectTitle\":\"App\",\"repository\":\"acme/app\",\"number\":7,\"title\":\"Cache\",\"url\":\"https://github.com/acme/app/pull/7\",\"author\":{\"login\":\"alice\"},\"headBranch\":\"feat\",\"baseBranch\":\"master\",\"state\":\"open\",\"isDraft\":false,\"checksState\":\"passing\",\"reviewDecision\":\"review-required\",\"additions\":0,\"deletions\":0,\"createdAt\":\"2026-12-28T10:00:00Z\",\"updatedAt\":\"2026-12-30T10:00:00Z\",\"observedAt\":1798761600000,\"labels\":[{\"name\":\"bug\",\"color\":\"d73a4a\"}]}],\"errors\":[]}"
+    let (entries, obs, err) = parse_pr_list(json)
+    assert err.is_empty()
+    assert obs == 1798761600000i64
+    assert entries.len() == 1
+    assert entries[0].number == 7
+    assert entries[0].author == "alice"
+    assert entries[0].checks_state == "passing"
+    assert entries[0].labels.len() == 1
+    apply_pr_stats(mut entries, "{\"stats\":[{\"repository\":\"acme/app\",\"number\":7,\"additions\":42,\"deletions\":9}]}")
+    assert entries[0].adds == 42
+    assert entries[0].dels == 9
+}
+
+test "parse_pr_activity sorts comments, reviews and threads chronologically" {
+    provide { ui.WindowHost } {
+        let ruler = Ruler {}
+        ruler.aim(EVEN)
+        let json = "{\"comments\":[{\"id\":\"IC2\",\"kind\":\"issue-comment\",\"author\":{\"login\":\"alice\"},\"body\":\"third\",\"createdAt\":\"2026-12-30T10:00:00Z\"},{\"id\":\"IC1\",\"kind\":\"issue-comment\",\"author\":{\"login\":\"carol\"},\"body\":\"first\",\"createdAt\":\"2026-12-28T10:00:00Z\"},{\"id\":\"RV1\",\"kind\":\"review\",\"author\":{\"login\":\"bob\"},\"body\":\"second\",\"reviewState\":\"APPROVED\",\"createdAt\":\"2026-12-29T10:00:00Z\"}],\"reviewThreads\":[{\"id\":\"TH1\",\"path\":\"a.blood\",\"line\":5,\"isResolved\":false,\"isOutdated\":false,\"comments\":[{\"id\":\"RC1\",\"author\":{\"login\":\"bob\"},\"body\":\"nit\",\"createdAt\":\"2026-12-29T12:00:00Z\"}]}]}"
+        let items = parse_pr_activity(json, mut ruler, 600.0)
+        assert items.len() == 4
+        assert items[0].id == "IC1"
+        assert items[1].id == "RV1"
+        assert items[2].id == "TH1"
+        assert items[3].id == "IC2"
+    }
+}
+
+test "parse_pr_detail reads checks, merge methods and workspace root" {
+    provide { ui.WindowHost } {
+        let ruler = Ruler {}
+        ruler.aim(EVEN)
+        let json = "{\"projectId\":\"p1\",\"projectTitle\":\"App\",\"workspaceRoot\":\"/repo\",\"repository\":\"acme/app\",\"number\":7,\"title\":\"Cache\",\"body\":\"## Title\\nHello\",\"url\":\"https://github.com/acme/app/pull/7\",\"author\":{\"login\":\"alice\"},\"state\":\"open\",\"isDraft\":false,\"mergeable\":\"mergeable\",\"headBranch\":\"feat\",\"baseBranch\":\"master\",\"headSha\":\"abc123\",\"additions\":10,\"deletions\":2,\"changedFiles\":1,\"reviewers\":[{\"login\":\"bob\"}],\"labels\":[{\"name\":\"bug\",\"color\":\"d73a4a\"}],\"checks\":[{\"name\":\"ci\",\"status\":\"success\",\"url\":\"https://example.invalid/ci\"}],\"capabilities\":{\"mergeMethods\":[\"squash\",\"rebase\"]}}"
+        let d = parse_pr_detail(json, mut ruler, 600.0)
+        assert d.number == 7
+        assert d.workspace_root == "/repo"
+        assert d.head_sha == "abc123"
+        assert d.checks.len() == 1
+        assert d.checks[0].url == "https://example.invalid/ci"
+        assert d.merge_methods.len() == 2
+        assert d.merge_methods[0] == "squash"
+        assert d.reviewers[0] == "bob"
+        assert d.body_laid.h > 0.0
+    }
+}
+
+test "parse_pr_diff handles 300 changed files cleanly" {
+    let patch = ""
+    for i in 1..=300 {
+        patch.push("diff --git a/src/f$i.blood b/src/f$i.blood\n--- a/src/f$i.blood\n+++ b/src/f$i.blood\n@@ -1,2 +1,3 @@\n fn f$i() {}\n+let x = $i\n")
+    }
+    let raw = "{\"diff\":${std.json.encode(patch)}}"
+    let got = parse_pr_diff(raw)
+    let d = parse_patch(got)
+    assert d.files.len() == 300
+    assert d.rows.len() > 300
+}
+
+test "age_of and plain_work_error format readable text" {
+    let obs: i64 = 1798761600000
+    assert age_of("2026-12-30T00:00:00Z", obs) == "2d"
+    assert age_of("2026-12-30T00:00:00Z", 0) == "2026-12-30"
+    assert plain_work_error("gh: not logged in. Run gh auth login") == "Sign in with gh auth login first."
+    assert plain_work_error("API rate limit exceeded") == "GitHub rate-limited this request. Try again later."
+    assert csv_json_array(" bug, ui , ") == "[\"bug\",\"ui\"]"
+}
+
+test "parse_issue_list and parse_issue_detail read metadata and comments" {
+    let list = "{\"entries\":[{\"projectId\":\"p1\",\"projectTitle\":\"App\",\"scope\":\"acme/app\",\"key\":\"3\",\"displayKey\":\"#3\",\"title\":\"Bug\",\"url\":\"https://github.com/acme/app/issues/3\",\"author\":{\"login\":\"alice\"},\"state\":{\"category\":\"open\",\"name\":\"Open\"},\"createdAt\":\"2026-12-28T10:00:00Z\",\"updatedAt\":\"2026-12-29T10:00:00Z\",\"commentCount\":2,\"assignees\":[{\"login\":\"bob\"}],\"labels\":[{\"name\":\"bug\",\"color\":\"d73a4a\"}]}],\"errors\":[]}"
+    let (entries, err) = parse_issue_list(list)
+    assert err.is_empty()
+    assert entries.len() == 1
+    assert entries[0].key == "3"
+    assert entries[0].assignees[0] == "bob"
+    assert entries[0].comment_count == 2
+}
+
+test "parse_linked_chats and parse_prepare_pr decode links and worktree" {
+    let links = parse_linked_chats("{\"threads\":[{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Fix #7\",\"archivedAt\":null,\"settled\":false}]}")
+    assert links.len() == 1
+    assert links[0].id == "t1"
+    let (br, wt) = parse_prepare_pr("{\"branch\":\"feat/x\",\"worktreePath\":\"/tmp/wt\"}")
+    assert br == "feat/x"
+    assert wt == "/tmp/wt"
+}

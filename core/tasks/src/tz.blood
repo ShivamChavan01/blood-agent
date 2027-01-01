@@ -1,0 +1,592 @@
+/// Pure-Blood TZif (v1-v4) and POSIX TZ reader for local and named IANA time zones.
+/// Reads system zoneinfo files in `/usr/share/zoneinfo` without unsafe or FFI.
+namespace tasks
+
+/// Default POSIX zoneinfo directory.
+pub const ZONEINFO_DIR: str = "/usr/share/zoneinfo"
+
+/// Maximum TZif file size read from disk (1 MiB).
+const MAX_TZIF_BYTES: u64 = 1_048_576
+
+@derive(Show)
+pub struct TzError {
+    pub message: str,
+}
+
+priv fn tz_err(message: str) -> TzError {
+    TzError { message: message.clone() }
+}
+
+/// Resolution of a local wall-clock time in a time zone.
+@derive(Copy, Eq, Show)
+pub enum LocalTime {
+    /// One unique UTC instant (seconds since 1970-01-01T00:00:00Z).
+    Unique(i64),
+    /// Fall-back fold: two UTC instants map to this wall time (`earlier` < `later`).
+    Ambiguous { earlier: i64, later: i64 },
+    /// Spring-forward gap: no UTC instant maps to this wall time; `shifted` moves forward
+    /// by the gap duration (matching JS `Date` and Temporal `"compatible"`).
+    Gap { shifted: i64 },
+}
+
+@derive(Copy)
+enum DstRuleKind {
+    /// `Mm.w.d`: month 1..=12, week 1..=5 (5 = last weekday of month), weekday 0..=6 (0 = Sun).
+    MonthWeekDay { month: u8, week: u8, weekday: u8 },
+    /// `Jn`: 1-based day of year ignoring Feb 29 (1..=365).
+    JulianNoLeap { day: u16 },
+    /// `n`: 0-based day of year counting Feb 29 (0..=365).
+    ZeroJulian { day: u16 },
+}
+
+@derive(Copy)
+struct DstRule {
+    kind: DstRuleKind,
+    /// Transition time of day in local seconds (v3 allows signed -167h..+167h).
+    time_secs: i64,
+}
+
+@derive(Copy)
+struct PosixTz {
+    std_offset: i32,
+    has_dst: bool,
+    dst_offset: i32,
+    start: Option<DstRule>,
+    end: Option<DstRule>,
+}
+
+/// A parsed or fixed-offset time zone.
+pub struct Zone {
+    pub name: str,
+    transitions: Vec<i64>,
+    transition_types: Vec<u8>,
+    offsets: Vec<i32>,
+    footer: Option<PosixTz>,
+}
+
+pub fn Zone.utc() -> Zone {
+    Zone {
+        name: "UTC",
+        transitions: [],
+        transition_types: [],
+        offsets: [0i32],
+        footer: .None,
+    }
+}
+
+pub fn Zone.fixed(name: str, offset_secs: i32) -> Zone {
+    Zone {
+        name: name.clone(),
+        transitions: [],
+        transition_types: [],
+        offsets: [offset_secs],
+        footer: .None,
+    }
+}
+
+/// Returns true if `name` is a safe relative IANA zone name (no traversal or control bytes).
+pub fn is_valid_zone_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 255 { return false }
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        if i == n || name.byte(i) == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0 { return false }
+            if seg_len == 1 && name.byte(seg_start) == '.' { return false }
+            if seg_len == 2 && name.byte(seg_start) == '.' && name.byte(seg_start + 1) == '.' { return false }
+            seg_start = i + 1
+        } else {
+            let b = name.byte(i)
+            if b < 0x20 || b > 0x7e || b == '\\' || b == ':' { return false }
+        }
+    }
+    true
+}
+
+/// Load a named IANA time zone from `dir` (such as `/usr/share/zoneinfo`).
+pub fn Zone.load_from_dir(dir: str, name: str) -> Zone needs { std.sys.Fs } fails { TzError } {
+    if !is_valid_zone_name(name) { fail tz_err("Invalid time zone name: ${name}") }
+    let path = std.path.join(dir, name)
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => fail tz_err("Could not read time zone ${name}: ${std.text.show(e.kind)}"),
+    }
+    if raw.len() > MAX_TZIF_BYTES { fail tz_err("Time zone file ${name} exceeds size limit.") }
+    Zone.parse(name, raw.view_of())?
+}
+
+/// Load a named IANA time zone from `/usr/share/zoneinfo`.
+pub fn Zone.load(name: str) -> Zone needs { std.sys.Fs } fails { TzError } {
+    if name == "UTC" || name == "Etc/UTC" || name == "GMT" {
+        return Zone { name: name.clone(), transitions: [], transition_types: [], offsets: [0i32], footer: .None }
+    }
+    Zone.load_from_dir(ZONEINFO_DIR, name)?
+}
+
+/// Detect the host's local time zone from `TZ`, `/etc/localtime`, or `/etc/timezone`, falling back to UTC.
+pub fn Zone.local() -> Zone needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("TZ") is .Some(raw_tz) {
+        let trimmed = raw_tz.trim()
+        if trimmed.len() != 0 {
+            let spec = if trimmed.starts_with(":") { trimmed[1..trimmed.len()].clone() } else { trimmed }
+            if spec == "UTC" || spec == "Etc/UTC" { return Zone.utc() }
+            if is_valid_zone_name(spec) {
+                if (try Zone.load(spec)).ok() is .Some(z) { return z }
+            }
+            if (try parse_posix_tz(spec)).ok() is .Some(p) {
+                return Zone {
+                    name: spec.clone(),
+                    transitions: [],
+                    transition_types: [],
+                    offsets: [p.std_offset],
+                    footer: .Some(p),
+                }
+            }
+        }
+    }
+    let detected_name = detect_system_zone_name()
+    let raw_opt: Option<Vec<u8>> = (try std.sys.Fs.read("/etc/localtime")).ok()
+    if raw_opt is .Some(raw) {
+        if raw.len() <= MAX_TZIF_BYTES {
+            let name = if detected_name.len() != 0 { detected_name } else { "UTC" }
+            if (try Zone.parse(name, raw.view_of())).ok() is .Some(z) { return z }
+        }
+    }
+    if detected_name.len() != 0 {
+        if (try Zone.load(detected_name)).ok() is .Some(z) { return z }
+    }
+    Zone.utc()
+}
+
+priv fn detect_system_zone_name() -> str needs { std.sys.Fs } {
+    if (try std.path.resolve("/etc/localtime")).ok() is .Some(resolved) {
+        if (try resolved.find("/zoneinfo/")).ok() is .Some(idx) {
+            let candidate = resolved[idx + 10..resolved.len()].clone()
+            if is_valid_zone_name(candidate) { return candidate }
+        }
+    }
+    if (try std.sys.Fs.read_text("/etc/timezone")).ok() is .Some(text) {
+        let candidate = text.trim()
+        if is_valid_zone_name(candidate) { return candidate }
+    }
+    ""
+}
+
+/// Parse an RFC 8536 / 9636 TZif binary (v1-v4) with optional POSIX TZ footer.
+pub fn Zone.parse(name: str, bytes: [u8]) -> Zone fails { TzError } {
+    if bytes.len < 44 { fail tz_err("TZif file too short.") }
+    if bytes[0] != 0x54 || bytes[1] != 0x5A || bytes[2] != 0x69 || bytes[3] != 0x66 {
+        fail tz_err("Invalid TZif magic header.")
+    }
+    let ver = bytes[4]
+    let is_v1 = ver == 0u8
+    let is_v2plus = ver == 50u8 || ver == 51u8 || ver == 52u8
+    if !is_v1 && !is_v2plus { fail tz_err("Unsupported TZif version.") }
+
+    let isutcnt = read_u32_be(bytes, 20).to_u64()
+    let isstdcnt = read_u32_be(bytes, 24).to_u64()
+    let leapcnt = read_u32_be(bytes, 28).to_u64()
+    let timecnt = read_u32_be(bytes, 32).to_u64()
+    let typecnt = read_u32_be(bytes, 36).to_u64()
+    let charcnt = read_u32_be(bytes, 40).to_u64()
+    if typecnt == 0 || typecnt > 256 { fail tz_err("Invalid TZif typecnt.") }
+
+    if is_v1 {
+        return parse_data_block(name, bytes, 44, false, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt)?
+    }
+
+    // Skip v1 data block to locate the v2+ 64-bit header.
+    let v1_len = 44 + timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
+    if v1_len + 44 > bytes.len { fail tz_err("Truncated TZif v2 header.") }
+    if bytes[v1_len] != 0x54 || bytes[v1_len + 1] != 0x5A || bytes[v1_len + 2] != 0x69 || bytes[v1_len + 3] != 0x66 {
+        fail tz_err("Invalid TZif v2 magic header.")
+    }
+    let isut2 = read_u32_be(bytes, v1_len + 20).to_u64()
+    let isstd2 = read_u32_be(bytes, v1_len + 24).to_u64()
+    let leap2 = read_u32_be(bytes, v1_len + 28).to_u64()
+    let time2 = read_u32_be(bytes, v1_len + 32).to_u64()
+    let type2 = read_u32_be(bytes, v1_len + 36).to_u64()
+    let char2 = read_u32_be(bytes, v1_len + 40).to_u64()
+    if type2 == 0 || type2 > 256 { fail tz_err("Invalid TZif v2 typecnt.") }
+    parse_data_block(name, bytes, v1_len + 44, true, isut2, isstd2, leap2, time2, type2, char2)?
+}
+
+priv fn parse_data_block(
+    name: str,
+    bytes: [u8],
+    start: u64,
+    is_64: bool,
+    isutcnt: u64,
+    isstdcnt: u64,
+    leapcnt: u64,
+    timecnt: u64,
+    typecnt: u64,
+    charcnt: u64,
+) -> Zone fails { TzError } {
+    let time_size: u64 = if is_64 { 8 } else { 4 }
+    let leap_size: u64 = if is_64 { 12 } else { 8 }
+    let end = start + timecnt * time_size + timecnt + typecnt * 6 + charcnt + leapcnt * leap_size + isstdcnt + isutcnt
+    if end > bytes.len { fail tz_err("Truncated TZif data block.") }
+
+    let pos = start
+    let transitions: Vec<i64> = Vec.with_capacity(timecnt)
+    for _ in 0..timecnt {
+        let t = if is_64 { read_i64_be(bytes, pos) } else { read_i32_be(bytes, pos).to_i64() }
+        transitions.push(t)
+        pos += time_size
+    }
+
+    let transition_types: Vec<u8> = Vec.with_capacity(timecnt)
+    for _ in 0..timecnt {
+        let idx = bytes[pos]
+        if idx.to_u64() >= typecnt { fail tz_err("TZif transition type index out of range.") }
+        transition_types.push(idx)
+        pos += 1
+    }
+
+    let offsets: Vec<i32> = Vec.with_capacity(typecnt)
+    for _ in 0..typecnt {
+        offsets.push(read_i32_be(bytes, pos))
+        pos += 6
+    }
+
+    let footer: Option<PosixTz> = .None
+    if is_64 && end + 2 <= bytes.len && bytes[end] == 10u8 {
+        let f_start = end + 1
+        let f_end = f_start
+        while f_end < bytes.len && bytes[f_end] != 10u8 {
+            f_end += 1
+        }
+        if f_end > f_start {
+            let f_str = std.text.from_utf8_slice(bytes[f_start..f_end]) catch { _ => fail tz_err("Invalid UTF-8 in TZif footer.") }
+            footer = .Some(parse_posix_tz(f_str)?)
+        }
+    }
+
+    Zone {
+        name: name.clone(),
+        transitions,
+        transition_types,
+        offsets,
+        footer,
+    }
+}
+
+/// UTC offset in seconds east of UTC at `unix_secs`.
+pub fn Zone.offset_at(z: Zone, unix_secs: i64) -> i32 {
+    let n = z.transitions.len()
+    if n == 0 {
+        if z.footer is .Some(p) { return posix_offset_at(p, unix_secs) }
+        return if z.offsets.len() > 0 { z.offsets[0] } else { 0i32 }
+    }
+    if unix_secs < z.transitions[0] {
+        return if z.offsets.len() > 0 { z.offsets[0] } else { 0i32 }
+    }
+    if unix_secs >= z.transitions[n - 1] {
+        if z.footer is .Some(p) { return posix_offset_at(p, unix_secs) }
+        let idx = z.transition_types[n - 1].to_u64()
+        return z.offsets[idx]
+    }
+    // Binary search for largest i with transitions[i] <= unix_secs.
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if z.transitions[mid] <= unix_secs { lo = mid } else { hi = mid - 1 }
+    }
+    let idx = z.transition_types[lo].to_u64()
+    z.offsets[idx]
+}
+
+/// Resolve a local wall-clock timestamp (expressed as seconds since 1970-01-01 00:00:00)
+/// to Unique, Ambiguous (fall-back fold), or Gap (spring-forward skip).
+pub fn Zone.resolve_local(z: Zone, local_secs: i64) -> LocalTime {
+    let probes: Vec<i64> = [
+        local_secs - 90_000,
+        local_secs - 10_800,
+        local_secs,
+        local_secs + 10_800,
+        local_secs + 90_000,
+    ]
+    let u_mid = local_secs - z.offset_at(local_secs).to_i64()
+    probes.push(u_mid - 7_200)
+    probes.push(u_mid)
+    probes.push(u_mid + 7_200)
+
+    let valid: Vec<i64> = []
+    for probe in probes {
+        let off = z.offset_at(probe).to_i64()
+        let cand = local_secs - off
+        if cand + z.offset_at(cand).to_i64() == local_secs {
+            if !valid.contains(cand) { valid.push(cand) }
+        }
+    }
+    if valid.len() == 1 { return .Unique(valid[0]) }
+    if valid.len() >= 2 {
+        valid.sort()
+        return .Ambiguous { earlier: valid[0], later: valid[valid.len() - 1] }
+    }
+    // Spring-forward gap: binary search for the transition where local clock jumps past `local_secs`.
+    let lo = local_secs - 90_000
+    let hi = local_secs + 90_000
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mid + z.offset_at(mid).to_i64() > local_secs {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let off_before = z.offset_at(lo - 1).to_i64()
+    .Gap { shifted: local_secs - off_before }
+}
+
+/// Resolve a local wall-clock timestamp with JS / Temporal `"compatible"` disambiguation:
+/// earlier instant on fall-back fold, shifted forward across spring-forward gap.
+pub fn Zone.resolve_compatible(z: Zone, local_secs: i64) -> i64 {
+    match z.resolve_local(local_secs) {
+        .Unique(u) => u,
+        .Ambiguous { earlier, .. } => earlier,
+        .Gap { shifted } => shifted,
+    }
+}
+
+/// Local civil date `(Date, hour, minute)` for `utc_ms` in `z`.
+pub fn Zone.local_date(z: Zone, utc_ms: i64) -> (std.time.Date, u8, u8) {
+    let utc_secs = floor_div(utc_ms, 1000)
+    let local_secs = utc_secs + z.offset_at(utc_secs).to_i64()
+    let days = floor_div(local_secs, 86_400)
+    let rem = local_secs - days * 86_400
+    let d = std.time.civil_from_days(days)
+    let hour = (rem / 3600).to_u8()
+    let minute = ((rem % 3600) / 60).to_u8()
+    (d, hour, minute)
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+// --- Binary helpers ---
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24)
+        | (b[at + 1].to_u32() << 16)
+        | (b[at + 2].to_u32() << 8)
+        | b[at + 3].to_u32()
+}
+
+priv fn read_i32_be(b: [u8], at: u64) -> i32 {
+    let u = read_u32_be(b, at)
+    if u >= 0x8000_0000u32 {
+        (u.to_i64() - 0x1_0000_0000i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn read_i64_be(b: [u8], at: u64) -> i64 {
+    let hi = read_i32_be(b, at).to_i64()
+    let lo = read_u32_be(b, at + 4).to_i64()
+    (hi << 32) | lo
+}
+
+// --- POSIX TZ parser and evaluator ---
+
+priv fn parse_posix_tz(s: str) -> PosixTz fails { TzError } {
+    let pos: u64 = 0
+    skip_abbrev(s, mut pos)?
+    // POSIX sign is inverted from ISO: EST5 means UTC-5 (-18000s).
+    let std_raw = parse_hms_signed(s, mut pos, 24)?
+    let std_offset = (-std_raw).to_i32()
+    if pos >= s.len() {
+        return PosixTz { std_offset, has_dst: false, dst_offset: std_offset, start: .None, end: .None }
+    }
+    skip_abbrev(s, mut pos)?
+    let dst_offset = if pos < s.len() && s.byte(pos) != ',' {
+        (-parse_hms_signed(s, mut pos, 24)?).to_i32()
+    } else {
+        std_offset + 3600i32
+    }
+    if pos >= s.len() {
+        return PosixTz { std_offset, has_dst: true, dst_offset, start: .None, end: .None }
+    }
+    if s.byte(pos) != ',' { fail tz_err("Expected ',' in POSIX TZ rule.") }
+    pos += 1
+    let start_rule = parse_dst_rule(s, mut pos)?
+    if pos >= s.len() || s.byte(pos) != ',' { fail tz_err("Expected second ',' in POSIX TZ rule.") }
+    pos += 1
+    let end_rule = parse_dst_rule(s, mut pos)?
+    if pos != s.len() { fail tz_err("Trailing characters in POSIX TZ string.") }
+    PosixTz {
+        std_offset,
+        has_dst: true,
+        dst_offset,
+        start: .Some(start_rule),
+        end: .Some(end_rule),
+    }
+}
+
+priv fn skip_abbrev(s: str, mut pos: u64) fails { TzError } {
+    if pos >= s.len() { fail tz_err("Missing time zone abbreviation.") }
+    if s.byte(pos) == '<' {
+        pos += 1
+        let start = pos
+        while pos < s.len() && s.byte(pos) != '>' { pos += 1 }
+        if pos >= s.len() || pos == start { fail tz_err("Malformed quoted TZ abbreviation.") }
+        pos += 1
+        return
+    }
+    let start = pos
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start { fail tz_err("Empty TZ abbreviation.") }
+}
+
+priv fn parse_uint(s: str, mut pos: u64) -> i64 fails { TzError } {
+    let start = pos
+    let val: i64 = 0
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b >= '0' && b <= '9' {
+            val = val * 10 + (b - '0').to_i64()
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start { fail tz_err("Expected integer in POSIX TZ.") }
+    val
+}
+
+priv fn parse_hms_signed(s: str, mut pos: u64, max_hours: i64) -> i64 fails { TzError } {
+    let neg = false
+    if pos < s.len() && (s.byte(pos) == '+' || s.byte(pos) == '-') {
+        neg = s.byte(pos) == '-'
+        pos += 1
+    }
+    let hours = parse_uint(s, mut pos)?
+    if hours > max_hours { fail tz_err("POSIX TZ hours out of range.") }
+    let mins: i64 = 0
+    let secs: i64 = 0
+    if pos < s.len() && s.byte(pos) == ':' {
+        pos += 1
+        mins = parse_uint(s, mut pos)?
+        if mins > 59 { fail tz_err("POSIX TZ minutes out of range.") }
+        if pos < s.len() && s.byte(pos) == ':' {
+            pos += 1
+            secs = parse_uint(s, mut pos)?
+            if secs > 59 { fail tz_err("POSIX TZ seconds out of range.") }
+        }
+    }
+    let total = hours * 3600 + mins * 60 + secs
+    if neg { -total } else { total }
+}
+
+priv fn parse_dst_rule(s: str, mut pos: u64) -> DstRule fails { TzError } {
+    if pos >= s.len() { fail tz_err("Missing POSIX DST rule.") }
+    let kind = if s.byte(pos) == 'M' {
+        pos += 1
+        let m = parse_uint(s, mut pos)?
+        if pos >= s.len() || s.byte(pos) != '.' { fail tz_err("Expected '.' after month.") }
+        pos += 1
+        let w = parse_uint(s, mut pos)?
+        if pos >= s.len() || s.byte(pos) != '.' { fail tz_err("Expected '.' after week.") }
+        pos += 1
+        let d = parse_uint(s, mut pos)?
+        if m < 1 || m > 12 || w < 1 || w > 5 || d < 0 || d > 6 {
+            fail tz_err("Invalid Mm.w.d DST rule.")
+        }
+        DstRuleKind.MonthWeekDay { month: m.to_u8(), week: w.to_u8(), weekday: d.to_u8() }
+    } else if s.byte(pos) == 'J' {
+        pos += 1
+        let day = parse_uint(s, mut pos)?
+        if day < 1 || day > 365 { fail tz_err("Invalid Jn DST rule.") }
+        DstRuleKind.JulianNoLeap { day: day.to_u16() }
+    } else {
+        let day = parse_uint(s, mut pos)?
+        if day < 0 || day > 365 { fail tz_err("Invalid n DST rule.") }
+        DstRuleKind.ZeroJulian { day: day.to_u16() }
+    }
+    let time_secs: i64 = 7200
+    if pos < s.len() && s.byte(pos) == '/' {
+        pos += 1
+        time_secs = parse_hms_signed(s, mut pos, 167)?
+    }
+    DstRule { kind, time_secs }
+}
+
+priv fn weekday_num(w: std.time.Weekday) -> u8 {
+    match w {
+        .Sun => 0u8,
+        .Mon => 1u8,
+        .Tue => 2u8,
+        .Wed => 3u8,
+        .Thu => 4u8,
+        .Fri => 5u8,
+        .Sat => 6u8,
+    }
+}
+
+priv fn rule_day_of_year(rule: DstRuleKind, year: i32) -> i64 {
+    match rule {
+        .ZeroJulian { day } => {
+            let jan1 = std.time.days_from_civil(std.time.date(year, 1u8, 1u8) ?? std.time.civil_from_days(0))
+            jan1 + day.to_i64()
+        },
+        .JulianNoLeap { day } => {
+            let jan1 = std.time.days_from_civil(std.time.date(year, 1u8, 1u8) ?? std.time.civil_from_days(0))
+            let leap_extra: i64 = if std.time.is_leap(year) && day > 59u16 { 1 } else { 0 }
+            jan1 + (day.to_i64() - 1) + leap_extra
+        },
+        .MonthWeekDay { month, week, weekday } => {
+            let .Some(m_ref) = std.time.Month.check(month) else { return 0 }
+            let first = std.time.date(year, m_ref, 1u8) ?? std.time.civil_from_days(0)
+            let first_w = weekday_num(std.time.weekday(first)).to_i64()
+            let target_w = weekday.to_i64()
+            let delta = (target_w - first_w + 7) % 7
+            let dom = 1 + delta + (week.to_i64() - 1) * 7
+            let dim = std.time.days_in_month(year, m_ref).to_i64()
+            if dom > dim { dom -= 7 }
+            std.time.days_from_civil(first) + (dom - 1)
+        },
+    }
+}
+
+priv fn rule_to_utc(rule: DstRule, year: i32, current_offset: i32) -> i64 {
+    let day = rule_day_of_year(rule.kind, year)
+    day * 86_400 + rule.time_secs - current_offset.to_i64()
+}
+
+priv fn posix_offset_at(p: PosixTz, unix_secs: i64) -> i32 {
+    if !p.has_dst { return p.std_offset }
+    let .Some(start) = p.start else { return p.std_offset }
+    let .Some(end) = p.end else { return p.std_offset }
+
+    let approx_days = floor_div(unix_secs + p.std_offset.to_i64(), 86_400)
+    let year = std.time.civil_from_days(approx_days).year
+
+    // Collect transitions across year-1, year, year+1 to handle both hemispheres
+    // and v3 extended transition hours that cross year boundaries.
+    let pts: Vec<(i64, i32)> = []
+    for dy in 0..3 {
+        let y = year - 1 + dy.to_i32()
+        pts.push((rule_to_utc(start, y, p.std_offset), p.dst_offset))
+        pts.push((rule_to_utc(end, y, p.dst_offset), p.std_offset))
+    }
+    pts.sort_by { a, b => a.0.cmp(b.0) }
+
+    let result = p.std_offset
+    for pt in pts {
+        if pt.0 <= unix_secs { result = pt.1 } else { break }
+    }
+    result
+}

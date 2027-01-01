@@ -1,0 +1,141 @@
+/// Turns a reply's Markdown into parts that `lay` can place on lines. Blood's `md` package does the reading.
+namespace window
+
+/// How a piece of text looks.
+@derive(Copy, Eq)
+enum Ink { Body, Bold, Italic, Head, Link, Dim, Chip, Code, Key, Text, Number, Note, Name, Kind, Add, Cut, Warn }
+
+struct Piece { ink: Ink, text: str, link: str }
+
+@derive(Copy, Eq)
+enum PartKind { Text, Head, Code, Rule, Table, Gap }
+
+/// `mark` is the bullet or number in front, `depth` how far in the list it sits, `quote` how many quotes deep.
+struct Part {
+    kind: PartKind,
+    depth: u64 = 0,
+    quote: u64 = 0,
+    mark: str = "",
+    tight: bool = false,
+    pieces: Vec<Piece> = [],
+    lang: str = "",
+    code: str = "",
+    rows: Vec<Vec<Vec<Piece>>> = [],
+}
+
+/// Where the reader is in nested lists and quotes.
+priv struct Place { lists: u64 = 0, quote: u64 = 0, mark: str = "" }
+
+fn parts_of(text: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at = Place {}
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => at.quote += count
+                .EndQuote { count } => at.quote -= count
+                .EndList { count, .. } => at.lists -= count
+                .EndItem => {}
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { at.lists += 1 }
+                    at.mark = match task {
+                        .Checked => "☑",
+                        .Unchecked => "☐",
+                        .None => match kind { .Bullet => "•", .Ordered { start } => "$start." },
+                    }
+                }
+                .Heading { text, .. } => {
+                    let pieces: Vec<Piece> = []
+                    inlines.parse(text.slice(batch.text)) { e => add(mut pieces, e, .Head) }
+                    out.push(Part { kind: .Head, depth: at.lists, quote: at.quote, mark: std.mem.replace(mut at.mark, ""), pieces })
+                }
+                .Para { text, .. } => {
+                    let pieces: Vec<Piece> = []
+                    inlines.parse(text.slice(batch.text)) { e => add(mut pieces, e, .Body) }
+                    out.push(Part { kind: .Text, depth: at.lists, quote: at.quote, mark: std.mem.replace(mut at.mark, ""), tight: md.is_tight_para(batch.events, i), pieces })
+                }
+                .Rule => out.push(Part { kind: .Rule })
+                .Code { info, text } => out.push(Part {
+                    kind: .Code, depth: at.lists, quote: at.quote, mark: std.mem.replace(mut at.mark, ""),
+                    lang: first_word(std.text.from_utf8_lossy(info.slice(batch.text))),
+                    code: less_break(std.text.from_utf8_lossy(text.slice(batch.text))),
+                })
+                .Raw { text } => {
+                    let pieces: Vec<Piece> = [Piece { ink: .Dim, text: std.text.from_utf8_lossy(text.slice(batch.text)).trim(), link: "" }]
+                    out.push(Part { kind: .Text, depth: at.lists, quote: at.quote, pieces })
+                }
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let rows: Vec<Vec<Vec<Piece>>> = []
+                    let head: Vec<Vec<Piece>> = []
+                    for c in layout.start..layout.end {
+                        let cell: Vec<Piece> = []
+                        inlines.parse_cell(batch.columns[c].cell.slice(table)) { e => add(mut cell, e, .Bold) }
+                        head.push(move cell)
+                    }
+                    rows.push(move head)
+                    let from = layout.body
+                    let spans: Vec<md.Span> = []
+                    while from < table.len() {
+                        let end = std.bytes.find_byte(table, from, table.len(), '\n')
+                        let row = table[from..end]
+                        md.split_table_row(row, mut spans)
+                        let cells: Vec<Vec<Piece>> = []
+                        for span in spans {
+                            let cell: Vec<Piece> = []
+                            inlines.parse_cell(span.slice(row)) { e => add(mut cell, e, .Body) }
+                            cells.push(move cell)
+                        }
+                        rows.push(move cells)
+                        from = end + 1
+                    }
+                    out.push(Part { kind: .Table, depth: at.lists, quote: at.quote, rows })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn first_word(text: str) -> str {
+    for w in text.split(" ") { if !w.is_empty() { return w.clone() } }
+    ""
+}
+
+/// Adds one inline event. Nested marks keep the strongest look, which is the last one opened.
+priv fn add(mut out: Vec<Piece>, e: md.Inline, base: Ink) {
+    let (ink, link): (Ink, str) = if out.len() > 0 && out[out.len() - 1].text.is_empty() {
+        let last = try { out.pop()? } catch { NotFound {} => return }
+        (last.ink, last.link.clone())
+    } else if out.len() > 0 {
+        let last = out.len() - 1
+        (if out[last].ink == .Chip { base } else { out[last].ink }, out[last].link.clone())
+    } else { (base, "") }
+    match e {
+        .Text { text } => out.push(Piece { ink, text: std.text.from_utf8_lossy(text), link })
+        .Html { text } => out.push(Piece { ink, text: std.text.from_utf8_lossy(text), link })
+        .Autolink { text, kind, .. } => {
+            let t = std.text.from_utf8_lossy(text)
+            let to = match kind { .Www => "http://$t", .Email => "mailto:$t", _ => t.clone() }
+            out.push(Piece { ink: .Link, text: t, link: to })
+            out.push(Piece { ink, text: "", link })
+        }
+        .Code { text } => {
+            out.push(Piece { ink: .Chip, text: std.text.from_utf8_lossy(text), link: link.clone() })
+            out.push(Piece { ink, text: "", link })
+        }
+        .Open { tag } => out.push(Piece { ink: match tag { .Strong => if base == .Head { .Head } else { .Bold }, .Em => if ink == .Bold || ink == .Head { ink } else { .Italic }, .Del => .Dim }, text: "", link })
+        .Close => out.push(Piece { ink: base, text: "", link })
+        .Link { dest, .. } | .Image { dest, .. } => out.push(Piece { ink: .Link, text: "", link: std.text.from_utf8_lossy(dest) })
+        .EndLink | .EndImage => out.push(Piece { ink: base, text: "", link: "" })
+        .Break { kind } => {
+            out.push(Piece { ink, text: if kind == .Hard { "\n" } else { " " }, link: link.clone() })
+            out.push(Piece { ink, text: "", link })
+        }
+    }
+}
+
+/// A code block without the line break at its end.
+priv fn less_break(move code: str) -> str {
+    if code.ends_with("\n") { code[0..code.len() - 1].clone() } else { code }
+}

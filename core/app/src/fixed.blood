@@ -11,7 +11,8 @@ pub struct Place {
     pub environment_id: str,
     pub claude_version: str,
     pub codex_version: str,
-    pub antigravity_version: str,
+    /// The other agents on this machine, each with its version.
+    pub others: Vec<(str, str)>,
 }
 
 /// The templates with this machine's facts filled in. Only the time is added per answer.
@@ -23,13 +24,20 @@ pub struct Fixed {
     pub defaults: str,
     /// The entries of `claude` and `codex`, separated by commas.
     priv providers: str,
-    priv antigravity: str,
-    /// Whether we have its models, or are waiting for them.
-    priv antigravity_known: bool,
-    priv antigravity_version: str,
+    priv others: Vec<Other>,
     priv home: str,
     priv welcome: str,
     priv id: str,
+}
+
+/// An agent that only tells its models when it is asked.
+struct Other {
+    driver: str,
+    version: str,
+    /// Its entry in the list of agents.
+    entry: str,
+    /// Whether we have its models, or are waiting for them.
+    known: bool,
 }
 
 pub enum Reply {
@@ -72,40 +80,53 @@ pub fn Fixed.load(template_dir: str, p: Place) -> Fixed needs { std.sys.Fs } fai
     let providers = std.text.join(available, ",")
     let config: str = fill(std.sys.Fs.read_text(std.path.join(template_dir, "config.json"))?, p)
         .replace("\"@ENVIRONMENT@\"", environment)
-    // T3 Code keeps Antigravity off until someone turns it on. Here it is on when `agy` is installed.
-    if p.antigravity_version != "unknown" {
-        config = config.replace("\"providerInstances\":{}", "\"providerInstances\":{\"antigravity\":{\"driver\":\"antigravity\",\"enabled\":true}}")
+    // T3 Code keeps some agents off until someone turns them on. Here they are on when they are installed.
+    let extra: Vec<str> = []
+    let others: Vec<Other> = []
+    for (driver, version) in p.others {
+        extra.push("\"$driver\":{\"driver\":\"$driver\",\"enabled\":true}")
+        others.push(Other { driver: driver.clone(), version: version.clone(), entry: "", known: false })
     }
+    config = config.replace("\"providerInstances\":{}", "\"providerInstances\":{${std.text.join(extra, ",")}}")
     let defaults: str = config.clone()
     config = part(config, "config")
     config = config.replace(part(config, "settings"), "@SETTINGS@").replace(part(config, "keybindings"), "@KEYS@")
     let project: str = std.path.file_name(p.cwd) ?? p.cwd
     let welcome: str = "[{\"version\":1,\"sequence\":1,\"type\":\"welcome\",\"payload\":{\"environment\":$environment,\"cwd\":${quoted(p.cwd)},\"projectName\":${quoted(project)}}}]"
     Fixed {
-        environment, config, defaults, providers, antigravity: "", antigravity_known: false, antigravity_version: p.antigravity_version.clone(), home: p.home.clone(),
+        environment, config, defaults, providers, others, home: p.home.clone(),
         welcome, id: p.environment_id.clone(),
     }
 }
 
-/// Antigravity's models, as it last listed them. `options` is empty when it hasn't, and `problem` then
-/// says why, if we know.
-pub fn Fixed.set_antigravity(mut f: Fixed, options: str, problem: str) {
-    if f.antigravity_version == "unknown" { return }
-    f.antigravity_known = !options.is_empty()
-    f.antigravity = acp.antigravity_provider_entry(f.antigravity_version, "@NOW@", f.home, options, problem)
+/// The models of one of the other agents, as it last listed them. `options` is empty when it hasn't, and
+/// `problem` then says why, if we know.
+pub fn Fixed.set_models(mut f: Fixed, driver: str, options: str, problem: str) {
+    let .Some(profile) = acp.profile_of_driver(driver) else { return }
+    for i in 0u64..f.others.len() {
+        if f.others[i].driver != driver { continue }
+        f.others[i].known = !options.is_empty()
+        f.others[i].entry = acp.provider_entry(profile, true, f.others[i].version, "@NOW@", f.home, options, problem)
+    }
 }
 
-/// True when Antigravity is here and hasn't told its models. Then it is time to ask, once.
-pub fn Fixed.ask_antigravity(mut f: Fixed) -> bool {
-    if f.antigravity_version == "unknown" || f.antigravity_known { return false }
-    f.antigravity_known = true
-    true
+/// The agents that are here and haven't told their models. Then it is time to ask, once.
+pub fn Fixed.to_ask(mut f: Fixed) -> Vec<str> {
+    let drivers: Vec<str> = []
+    for i in 0u64..f.others.len() {
+        if f.others[i].known { continue }
+        f.others[i].known = true
+        drivers.push(f.others[i].driver.clone())
+    }
+    drivers
 }
 
 /// Every agent on this machine, as a JSON array.
 pub fn Fixed.available(f: Fixed, now: str) -> str {
-    let between = if f.providers.is_empty() || f.antigravity.is_empty() { "" } else { "," }
-    "[${f.providers}$between${f.antigravity}]".replace("@NOW@", now)
+    let all: Vec<str> = []
+    if !f.providers.is_empty() { all.push(f.providers.clone()) }
+    for i in 0u64..f.others.len() { if !f.others[i].entry.is_empty() { all.push(f.others[i].entry.clone()) } }
+    "[${std.text.join(all, ",")}]".replace("@NOW@", now)
 }
 
 /// The cookie's name is only known once the port is open.
@@ -135,12 +156,19 @@ pub fn Fixed.answer(f: Fixed, tag: str, payload: str, now: str) -> Reply {
         "server.refreshProviders" => .Value("{\"providers\":${f.available(now)}}"),
         "server.getProviderRuntimeModeLimits" => .Value("{\"limits\":[]}"),
         "server.reportClientActivity" | "preview.reportProfiles" => .Value("null"),
+        "server.probe" => .Value("{\"serverTime\":\"$now\"}"),
+        "server.reportClientError" => .Value("false"),
+        "server.getWrappedHistory" => .Value("{\"threads\":[],\"models\":[],\"prompts\":[],\"settled\":[],\"turns\":[],\"tasks\":[]}"),
+        "server.searchAcpRegistry" => .Value("{\"agents\":[]}"),
+        "server.listAcpRegistryProviders" => .Value("{\"providers\":[]}"),
+        "server.listAcpRegistrySessions" => .Value("{\"sessions\":[],\"nextCursor\":null,\"canLoad\":false,\"canResume\":false,\"canDelete\":false}"),
         "peerLinks.names" => .Value("{\"links\":[]}"),
         "preview.list" => .Value("{\"sessions\":[],\"serverEpoch\":\"${f.id}\",\"revision\":0}"),
         "subscribeProjectClones" => .Open("[[]]"),
         "subscribeHtmlPreviewTheme" => .Open("[true]"),
         "subscribeDiscoveredLocalServers" => .Open("[{\"servers\":[],\"scannedAt\":\"$now\",\"configuredUrlProbing\":false}]"),
-        "scheduledTasks.subscribe" => .Open("[{\"tasks\":[],\"timeZone\":\"UTC\"}]"),
+        "mcpGateway.servers" => .Value("{\"enabled\":false,\"servers\":[]}"),
+        "tools.agentMcpServers" => .Value("{\"servers\":[]}"),
         "orchestration.subscribePromptSuggestion" => .Open("[null]"),
         "subscribePreviewEvents" => .Quiet,
         "provider.install.subscribe" => .Open("[{\"driver\":${instance(payload)},\"operationId\":null,\"phase\":\"idle\",\"downloadedBytes\":0,\"totalBytes\":null,\"version\":null,\"installedVersion\":null,\"canRemove\":false,\"message\":null}]"),

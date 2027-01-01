@@ -1,0 +1,81 @@
+/// Short-lived read cache so a page that asks twice does not call GitHub twice.
+namespace hosts
+
+const CACHE_TTL_NS: u64 = 30_000_000_000u64
+const CACHE_CAP: u64 = 128u64
+
+pub struct CacheEntry {
+    pub key: str,
+    pub value: str,
+    pub at_ns: u64,
+}
+
+pub struct ReadCache {
+    pub entries: Vec<CacheEntry>,
+}
+
+pub fn ReadCache.new() -> ReadCache {
+    ReadCache { entries: [] }
+}
+
+pub fn ReadCache.get(c: ReadCache, key: str, now_ns: u64) -> Option<str> {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].key == key {
+            if now_ns >= c.entries[i].at_ns && now_ns - c.entries[i].at_ns <= CACHE_TTL_NS {
+                return .Some(c.entries[i].value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn ReadCache.put(mut c: ReadCache, key: str, value: str, now_ns: u64) {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].key == key {
+            c.entries[i].value = value.clone()
+            c.entries[i].at_ns = now_ns
+            return
+        }
+    }
+    if c.entries.len() >= CACHE_CAP {
+        let kept: Vec<CacheEntry> = []
+        for i in 1u64..c.entries.len() {
+            kept.push(CacheEntry {
+                key: c.entries[i].key.clone(),
+                value: c.entries[i].value.clone(),
+                at_ns: c.entries[i].at_ns,
+            })
+        }
+        c.entries = kept
+    }
+    c.entries.push(CacheEntry { key: key.clone(), value: value.clone(), at_ns: now_ns })
+}
+
+/// Takes over what `other` read and this one doesn't have yet.
+pub fn ReadCache.take_new(mut c: ReadCache, other: ReadCache) {
+    for i in 0u64..other.entries.len() {
+        let e: CacheEntry = other.entries[i]
+        let known: bool = false
+        for k in 0u64..c.entries.len() { if c.entries[k].key == e.key && c.entries[k].at_ns >= e.at_ns { known = true } }
+        if !known { c.put(e.key, e.value, e.at_ns) }
+    }
+}
+
+pub fn ReadCache.drop_prefix(mut c: ReadCache, prefix: str) {
+    let kept: Vec<CacheEntry> = []
+    for i in 0u64..c.entries.len() {
+        if !c.entries[i].key.starts_with(prefix) {
+            kept.push(CacheEntry {
+                key: c.entries[i].key.clone(),
+                value: c.entries[i].value.clone(),
+                at_ns: c.entries[i].at_ns,
+            })
+        }
+    }
+    c.entries = kept
+}
+
+pub fn ReadCache.clear(mut c: ReadCache) {
+    c.entries.clear()
+}

@@ -1,0 +1,172 @@
+/// Pull requests, issues and repositories on GitHub, through the gh program the user is signed in to.
+namespace hosts
+
+/// Workspace projects the lead fills in from chat. Each `cwd` is a checkout the screen named.
+pub struct Hosts {
+    pub gh: Vec<str>,
+    pub projects: Vec<Project>,
+    /// JSON array of threads, each with id, projectId, title, archivedAt, settled, pullRequests, issues.
+    pub threads_json: str,
+    pub cache: ReadCache,
+    pub revision: u64,
+    pub stream_id: str,
+}
+
+pub fn Hosts.new() -> Hosts {
+    Hosts {
+        gh: ["gh"],
+        projects: [],
+        threads_json: "[]",
+        cache: ReadCache.new(),
+        revision: 0u64,
+        stream_id: "hosts",
+    }
+}
+
+pub fn Hosts.with_gh(gh: Vec<str>) -> Hosts {
+    let h: Hosts = Hosts.new()
+    h.gh = gh.clone()
+    h
+}
+
+/// Whether this package answers `tag`. Streams stay with the lead.
+pub fn handles(tag: str) -> bool {
+    match tag {
+        "pullRequests.list" | "pullRequests.listStats" | "pullRequests.routing" | "pullRequests.routingIdentity" => true,
+        "pullRequests.filterOptions" | "pullRequests.summary" | "pullRequests.preview" | "pullRequests.detail" => true,
+        "pullRequests.activity" | "pullRequests.checks" | "pullRequests.changeBreakdown" | "pullRequests.diff" | "pullRequests.diffFileContents" => true,
+        "pullRequests.threadComments" | "pullRequests.linkedThreads" | "pullRequests.stack" => true,
+        "pullRequests.comment" | "pullRequests.replyToThread" | "pullRequests.setThreadResolution" | "pullRequests.submitReview" => true,
+        "pullRequests.runAction" | "pullRequests.update" | "pullRequests.updateComment" | "pullRequests.setLabels" => true,
+        "pullRequests.labelCandidates" | "pullRequests.reviewerCandidates" | "pullRequests.requestReviewers" => true,
+        "pullRequests.setReaction" | "pullRequests.filesViewed" | "pullRequests.setFilesViewed" | "pullRequests.invalidate" => true,
+        "pullRequests.artifacts" | "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" | "pullRequests.reportState" => true,
+        "issues.list" | "issues.summaries" | "issues.detail" | "issues.comments" | "issues.templates" => true,
+        "issues.candidates" | "issues.linkedThreads" | "issues.create" | "issues.comment" | "issues.update" => true,
+        "issues.setState" | "issues.react" | "issueTrackers.list" | "issueTrackers.connect" | "issueTrackers.bindProject" => true,
+        "server.discoverSourceControl" | "sourceControl.lookupRepository" | "sourceControl.cloneRepository" => true,
+        "sourceControl.publishRepository" | "sourceControl.publishHost" | "sourceControl.starred" | "sourceControl.star" => true,
+        "sourceControl.signInStart" | "sourceControl.signInWait" | "sourceControl.signInCancel" | "sourceControl.appAccess" => true,
+        _ => false,
+    }
+}
+
+/// JSON for one `pullRequests.subscribeRefreshes` chunk. `scoped` false sends a bare revision.
+pub fn refresh_event_json(revision: u64, stream_id: str, scoped: bool, reason: str, project_id: str, repository: str, host: str) -> str {
+    if !scoped {
+        return "$revision"
+    }
+    let j: JsonBuf = JsonBuf.new(256u64)
+    j.raw("{\"revision\":")
+    j.u64_val(revision)
+    j.raw(",\"streamId\":")
+    j.str_val(stream_id)
+    j.raw(",\"reason\":")
+    j.str_val(reason)
+    j.raw(",\"scope\":{")
+    let comma: bool = false
+    if !project_id.is_empty() {
+        j.key(comma, "projectId")
+        j.str_val(project_id)
+        comma = true
+    }
+    if !repository.is_empty() {
+        j.key(comma, "repositories")
+        j.raw("[{\"host\":")
+        j.str_val(if host.is_empty() { "github.com" } else { host.clone() })
+        j.raw(",\"repository\":")
+        j.str_val(repository)
+        j.raw("}]")
+    }
+    j.raw("}}")
+    j.into_str()
+}
+
+/// JSON for one `pullRequests.subscribeLinkedThreadRefreshes` chunk: a bare revision.
+pub fn linked_thread_refresh_json(revision: u64) -> str {
+    "$revision"
+}
+
+/// Answer one request. Slow work belongs on a worker; this function itself talks to gh.
+pub fn answer(mut h: Hosts, tag: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if !handles(tag) {
+        fail bad_input("'$tag' is not a hosts request")
+    }
+    let body: str = try {
+        dispatch(mut h, tag, payload)?
+    } catch {
+        e => fail e.with_tag(tag),
+    }
+    body
+}
+
+priv fn dispatch(mut h: Hosts, tag: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    match tag {
+        "server.discoverSourceControl" => discover(h)?,
+        "sourceControl.lookupRepository" => lookup_repository(h, payload)?,
+        "sourceControl.cloneRepository" => clone_repository(h, payload)?,
+        "sourceControl.publishRepository" => publish_repository(h, payload)?,
+        "sourceControl.publishHost" => publish_host(h, payload)?,
+        "sourceControl.starred" => starred(h, payload)?,
+        "sourceControl.star" => star_repo(h, payload)?,
+        "sourceControl.signInStart" | "sourceControl.signInWait" | "sourceControl.signInCancel" => {
+            fail sign_in_error("Sign-in is not offered here. Sign in with the gh program.")
+        },
+        "sourceControl.appAccess" => "{\"status\":\"signed-out\"}",
+        "issueTrackers.list" => "{\"trackers\":[],\"bindings\":{}}",
+        "issueTrackers.connect" | "issueTrackers.bindProject" => {
+            fail tracker_error("GitHub issues use the signed-in gh program. Other trackers are not offered.")
+        },
+        "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => {
+            fail operation(tag, "Review guides are not offered.")
+        },
+        "pullRequests.artifacts" => {
+            fail operation("artifacts", "Build artifacts are not offered.")
+        },
+        "pullRequests.invalidate" => invalidate(mut h, payload)?,
+        "pullRequests.reportState" => "null",
+        "pullRequests.list" => pr_list(mut h, payload)?,
+        "pullRequests.listStats" => pr_list_stats(mut h, payload)?,
+        "pullRequests.routing" => pr_routing(h, payload)?,
+        "pullRequests.routingIdentity" => pr_routing_identity(h, payload)?,
+        "pullRequests.filterOptions" => pr_filter_options(mut h, payload)?,
+        "pullRequests.summary" => pr_summary(mut h, payload)?,
+        "pullRequests.preview" => pr_preview(mut h, payload)?,
+        "pullRequests.detail" => pr_detail(mut h, payload)?,
+        "pullRequests.activity" => pr_activity(mut h, payload)?,
+        "pullRequests.checks" => pr_checks(mut h, payload)?,
+        "pullRequests.changeBreakdown" => pr_change_breakdown(mut h, payload)?,
+        "pullRequests.diff" => pr_diff(mut h, payload)?,
+        "pullRequests.diffFileContents" => pr_diff_file_contents(h, payload)?,
+        "pullRequests.threadComments" => pr_thread_comments(h, payload)?,
+        "pullRequests.linkedThreads" => pr_linked_threads(h, payload)?,
+        "pullRequests.stack" => "null",
+        "pullRequests.comment" => pr_comment(mut h, payload)?,
+        "pullRequests.replyToThread" => pr_reply_thread(mut h, payload)?,
+        "pullRequests.setThreadResolution" => pr_set_thread_resolution(mut h, payload)?,
+        "pullRequests.submitReview" => pr_submit_review(mut h, payload)?,
+        "pullRequests.runAction" => pr_run_action(mut h, payload)?,
+        "pullRequests.update" => pr_update(mut h, payload)?,
+        "pullRequests.updateComment" => pr_update_comment(mut h, payload)?,
+        "pullRequests.setLabels" => pr_set_labels(mut h, payload)?,
+        "pullRequests.labelCandidates" => pr_label_candidates(h, payload)?,
+        "pullRequests.reviewerCandidates" => pr_reviewer_candidates(h, payload)?,
+        "pullRequests.requestReviewers" => pr_request_reviewers(mut h, payload)?,
+        "pullRequests.setReaction" => pr_set_reaction(mut h, payload)?,
+        "pullRequests.filesViewed" => pr_files_viewed(h, payload)?,
+        "pullRequests.setFilesViewed" => pr_set_files_viewed(mut h, payload)?,
+        "issues.list" => issue_list(mut h, payload)?,
+        "issues.summaries" => issue_summaries(h, payload)?,
+        "issues.detail" => issue_detail(mut h, payload)?,
+        "issues.comments" => issue_comments(h, payload)?,
+        "issues.templates" => issue_templates(h, payload)?,
+        "issues.candidates" => issue_candidates(h, payload)?,
+        "issues.linkedThreads" => issue_linked_threads(h, payload)?,
+        "issues.create" => issue_create(mut h, payload)?,
+        "issues.comment" => issue_comment(mut h, payload)?,
+        "issues.update" => issue_update(mut h, payload)?,
+        "issues.setState" => issue_set_state(mut h, payload)?,
+        "issues.react" => issue_react(mut h, payload)?,
+        _ => fail bad_input("'$tag' is not a hosts request"),
+    }
+}

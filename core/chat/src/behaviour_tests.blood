@@ -309,3 +309,58 @@ test "an approval says why the agent asks" {
     assert tool_prompt("command", "{\"command\":\"ls\",\"reason\":\"\"}") == "ls"
     assert tool_prompt("command", "{\"command\":\"ls\",\"reason\":\"command failed; retry without sandbox?\"}") == "command failed; retry without sandbox?\n\nls"
 }
+
+test "a long chat opens with its newest part and gives the rest in parts" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/parts.db", 1000)?
+        defer chat.close()
+        let project = chat.add_project("/work", "work", 1000)?
+        assert send_to(mut chat, "c-create", "thread.create", ",\"projectId\":${quote(project)},\"modelSelection\":${SELECTION}", 1000)?.ok
+        // A person speaks every ten items.
+        for i in 0..700 {
+            let what = if i % 10 == 0 { "\"type\":\"user_message\",\"createdBy\":\"user\",\"inputIntent\":\"turn_start\",\"messageId\":\"m$i\"" } else { "\"type\":\"assistant_message\"" }
+            stage(mut chat, "t1", "item", "i$i", "{\"id\":\"i$i\",\"ordinal\":$i,$what}")
+        }
+        let first = chat.thread_window("t1", false)? ?? ""
+        assert raw_field(first, "hasMoreHistory") == "true"
+        let cursor = field(first, "historyCursor")
+        let held = part_ids(raw_field(raw_field(first, "projection"), "visibleTurnItems"))
+        assert held.len() == 100 && held[99] == "i699"
+        // Once is the same rows, without the second list.
+        let once = chat.thread_window("t1", true)? ?? ""
+        assert raw_field(raw_field(once, "projection"), "turnItems") == "[]"
+        assert raw_field(once, "turnItemsOmitLocalVisible") == "true"
+        let seen = held.len()
+        let newest = held[0].clone()
+        while !cursor.is_empty() {
+            let page = chat.thread_page("{\"threadId\":\"t1\",\"cursor\":\"$cursor\"}")? ?? ""
+            let ids = part_ids(raw_field(page, "items"))
+            assert ids.len() > 0
+            assert number_of(ids[ids.len() - 1]) + 1 == number_of(newest)
+            newest = ids[0].clone()
+            seen += ids.len()
+            cursor = field(page, "nextCursor")
+        }
+        assert seen == 700
+        // A jump goes back as far as the thing that was found, whether it is an item or a message.
+        let at = field(first, "historyCursor")
+        let jump = chat.thread_page("{\"threadId\":\"t1\",\"cursor\":\"$at\",\"throughEntryId\":\"m10\"}")? ?? ""
+        assert number_of(part_ids(raw_field(jump, "items"))[0]) == 10
+        let whole = chat.thread_page("{\"threadId\":\"t1\",\"cursor\":\"$at\",\"throughStart\":\"1\"}")? ?? ""
+        assert number_of(part_ids(raw_field(whole, "items"))[0]) == 0 && raw_field(whole, "hasMoreHistory") == "false"
+        assert chat.thread_page("{\"threadId\":\"t1\",\"cursor\":\"nonsense\"}")?.is_none()
+        assert chat.thread_page("{\"threadId\":\"nobody\",\"cursor\":\"$at\"}")?.is_none()
+    }
+}
+
+priv fn number_of(id: str) -> u64 { (try std.text.parse_u64(id[1..id.len()])).ok() ?? 999_999 }
+
+priv fn part_ids(rows: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(rows)
+    let _ = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        while c.next_elem()? is .Some(row) { out.push(row.str_or("sourceItemId", "")?) }
+    }
+    out
+}

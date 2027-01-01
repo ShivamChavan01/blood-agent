@@ -1,0 +1,747 @@
+#!/usr/bin/env node
+// Stand-in for `gh` used by window scenes and tests. Never touches the network.
+// Logs every call to FAKE_GH_LOG and optionally persists state in FAKE_GH_STATE.
+const fs = require("fs");
+
+const args = process.argv.slice(2);
+const logPath = process.env.FAKE_GH_LOG || "";
+const statePath = process.env.FAKE_GH_STATE || "";
+const mode = process.env.FAKE_GH_MODE || "ok";
+
+function readStdin() {
+  try {
+    if (process.stdin.isTTY) return "";
+    return fs.readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+const stdinText = args.includes("--input") || (args[0] === "api" && args[1] === "graphql") ? readStdin() : "";
+
+if (logPath) {
+  try {
+    fs.appendFileSync(logPath, JSON.stringify({ args, stdin: stdinText }) + "\n");
+  } catch {}
+}
+
+function fail(msg, code = 1) {
+  process.stderr.write(msg + "\n");
+  process.exit(code);
+}
+
+if (mode === "missing-auth") fail("gh: not logged in. Run gh auth login");
+if (mode === "rate") fail("API rate limit exceeded");
+
+const DEFAULT_PRS = [
+  {
+    number: 7,
+    title: "Add widget caching layer",
+    body: "## Summary\n\nCaches widget lookups in memory to cut latency.\n\n- Adds LRU eviction\n- Keeps **hit rate** metrics\n- Tested with `fake-gh`\n\n```blood\nfn lookup(key: str) -> Option<str> {\n    cache.get(key)\n}\n```\n\nSee [design doc](https://example.invalid/design).",
+    url: "https://github.com/acme/app/pull/7",
+    author: { login: "alice", name: "Alice", avatarUrl: null },
+    headRefName: "feat/widget-cache",
+    baseRefName: "master",
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    additions: 48,
+    deletions: 12,
+    changedFiles: 2,
+    createdAt: "2026-12-28T10:00:00Z",
+    updatedAt: "2027-01-01T09:30:00Z",
+    closedAt: null,
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [
+      { name: "enhancement", color: "0e8a16", description: "New feature" },
+      { name: "cache", color: "1d76db", description: "Caching" },
+    ],
+    reviewDecision: "REVIEW_REQUIRED",
+    statusCheckRollup: [
+      { name: "build", conclusion: "SUCCESS", detailsUrl: "https://example.invalid/checks/build" },
+      { name: "unit-tests", conclusion: "SUCCESS", detailsUrl: "https://example.invalid/checks/tests" },
+      { name: "lint", status: "IN_PROGRESS", conclusion: "", detailsUrl: "https://example.invalid/checks/lint" },
+    ],
+    reviewRequests: [{ login: "bob" }],
+    headRefOid: "abc123def456",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: true,
+    autoMergeRequest: null,
+    id: "PR_7",
+    comments: [
+      { id: "IC_1", author: { login: "carol", avatarUrl: null }, body: "First comment: looks clean so far.", createdAt: "2026-12-29T10:00:00Z", url: "https://github.com/acme/app/pull/7#issuecomment-1", viewerDidAuthor: false },
+      { id: "IC_2", author: { login: "alice", avatarUrl: null }, body: "Third item: pushed the requested cleanup.", createdAt: "2026-12-30T14:00:00Z", url: "https://github.com/acme/app/pull/7#issuecomment-2", viewerDidAuthor: true },
+    ],
+    reviews: [
+      { id: "RV_1", author: { login: "bob", avatarUrl: null }, body: "Second item: one nit on eviction order.", createdAt: "2026-12-29T18:00:00Z", url: "https://github.com/acme/app/pull/7#pullrequestreview-1", state: "COMMENTED" },
+    ],
+    reviewThreads: [
+      {
+        id: "TH_1",
+        isResolved: false,
+        isOutdated: false,
+        path: "src/cache.blood",
+        line: 12,
+        diffSide: "RIGHT",
+        comments: [
+          { id: "RC_1", author: { login: "bob", avatarUrl: null }, body: "Should `max_entries` be validated above 0?", createdAt: "2026-12-29T18:05:00Z", url: "https://github.com/acme/app/pull/7#discussion_r1" },
+        ],
+      },
+    ],
+  },
+  {
+    number: 8,
+    title: "Fix retry backoff under rate limits",
+    body: "Backs off exponentially when a host returns HTTP 429.",
+    url: "https://github.com/acme/app/pull/8",
+    author: { login: "bob", name: "Bob", avatarUrl: null },
+    headRefName: "fix/retry-backoff",
+    baseRefName: "master",
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    additions: 22,
+    deletions: 7,
+    changedFiles: 1,
+    createdAt: "2026-12-30T08:00:00Z",
+    updatedAt: "2027-01-01T10:15:00Z",
+    closedAt: null,
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [{ name: "bug", color: "d73a4a", description: "Bug fix" }],
+    reviewDecision: "CHANGES_REQUESTED",
+    statusCheckRollup: [
+      { name: "ci", conclusion: "FAILURE", detailsUrl: "https://example.invalid/checks/ci8" },
+    ],
+    reviewRequests: [{ login: "alice" }],
+    headRefOid: "bbb888ccc999",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: true,
+    autoMergeRequest: null,
+    id: "PR_8",
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  },
+  {
+    number: 12,
+    title: "Draft: rework sidebar keyboard nav",
+    body: "Work in progress for arrow-key focus inside project groups.",
+    url: "https://github.com/acme/app/pull/12",
+    author: { login: "alice", name: "Alice", avatarUrl: null },
+    headRefName: "feat/sidebar-keys",
+    baseRefName: "master",
+    state: "OPEN",
+    isDraft: true,
+    mergeable: "CONFLICTING",
+    additions: 94,
+    deletions: 31,
+    changedFiles: 3,
+    createdAt: "2026-12-31T12:00:00Z",
+    updatedAt: "2027-01-01T08:00:00Z",
+    closedAt: null,
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [{ name: "wip", color: "fbca04", description: "Work in progress" }],
+    reviewDecision: "",
+    statusCheckRollup: [],
+    reviewRequests: [],
+    headRefOid: "ddd1212eee12",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: true,
+    autoMergeRequest: null,
+    id: "PR_12",
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  },
+  {
+    number: 300,
+    title: "Large refactor across 300 files",
+    body: "Renames helper symbols across 300 generated module files for memory testing.",
+    url: "https://github.com/acme/app/pull/300",
+    author: { login: "carol", name: "Carol", avatarUrl: null },
+    headRefName: "chore/big-refactor",
+    baseRefName: "master",
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    additions: 900,
+    deletions: 300,
+    changedFiles: 300,
+    createdAt: "2026-12-27T09:00:00Z",
+    updatedAt: "2027-01-01T11:00:00Z",
+    closedAt: null,
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [{ name: "refactor", color: "5319e7", description: "Large refactor" }],
+    reviewDecision: "APPROVED",
+    statusCheckRollup: [{ name: "ci", conclusion: "SUCCESS", detailsUrl: "https://example.invalid/checks/300" }],
+    reviewRequests: [],
+    headRefOid: "fff300300300",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: true,
+    autoMergeRequest: null,
+    id: "PR_300",
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  },
+  {
+    number: 5,
+    title: "Ship faster startup",
+    body: "Deferred optional index warmup until first query.",
+    url: "https://github.com/acme/app/pull/5",
+    author: { login: "alice", name: "Alice", avatarUrl: null },
+    headRefName: "perf/startup",
+    baseRefName: "master",
+    state: "MERGED",
+    isDraft: false,
+    mergeable: "UNKNOWN",
+    additions: 34,
+    deletions: 19,
+    changedFiles: 2,
+    createdAt: "2026-12-20T09:00:00Z",
+    updatedAt: "2026-12-21T16:00:00Z",
+    closedAt: "2026-12-21T16:00:00Z",
+    mergedAt: "2026-12-21T16:00:00Z",
+    mergeCommit: { oid: "999888777" },
+    mergedBy: { login: "bob", name: "Bob", avatarUrl: null },
+    labels: [{ name: "perf", color: "0052cc", description: "Performance" }],
+    reviewDecision: "APPROVED",
+    statusCheckRollup: [{ name: "ci", conclusion: "SUCCESS", detailsUrl: "https://example.invalid/checks/5" }],
+    reviewRequests: [],
+    headRefOid: "aaa555bbb555",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: false,
+    autoMergeRequest: null,
+    id: "PR_5",
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  },
+  {
+    number: 4,
+    title: "Old experiment (closed)",
+    body: "Superseded by PR #7.",
+    url: "https://github.com/acme/app/pull/4",
+    author: { login: "bob", name: "Bob", avatarUrl: null },
+    headRefName: "exp/old-cache",
+    baseRefName: "master",
+    state: "CLOSED",
+    isDraft: false,
+    mergeable: "UNKNOWN",
+    additions: 15,
+    deletions: 4,
+    changedFiles: 1,
+    createdAt: "2026-12-18T09:00:00Z",
+    updatedAt: "2026-12-19T12:00:00Z",
+    closedAt: "2026-12-19T12:00:00Z",
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [],
+    reviewDecision: "",
+    statusCheckRollup: [],
+    reviewRequests: [],
+    headRefOid: "aaa444bbb444",
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: false,
+    autoMergeRequest: null,
+    id: "PR_4",
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  },
+];
+
+// Add extra open PRs so scrolling past 50 loads more rows.
+for (let n = 101; n <= 160; n++) {
+  DEFAULT_PRS.push({
+    number: n,
+    title: `Polish item ${n} in workspace`,
+    body: `Small automated cleanup #${n}.`,
+    url: `https://github.com/acme/app/pull/${n}`,
+    author: { login: n % 3 === 0 ? "alice" : "bob", name: null, avatarUrl: null },
+    headRefName: `cleanup/item-${n}`,
+    baseRefName: "master",
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    additions: (n % 20) + 1,
+    deletions: n % 7,
+    changedFiles: 1,
+    createdAt: "2026-12-25T10:00:00Z",
+    updatedAt: "2026-12-30T10:00:00Z",
+    closedAt: null,
+    mergedAt: null,
+    mergeCommit: null,
+    mergedBy: null,
+    labels: [{ name: "chore", color: "6a737d", description: "Maintenance" }],
+    reviewDecision: n % 2 === 0 ? "APPROVED" : "REVIEW_REQUIRED",
+    statusCheckRollup: [{ name: "ci", conclusion: "SUCCESS", detailsUrl: null }],
+    reviewRequests: n % 11 === 0 ? [{ login: "alice" }] : [],
+    headRefOid: `sha${n}`,
+    baseRefOid: "def456abc123",
+    headRepository: { nameWithOwner: "acme/app" },
+    maintainerCanModify: true,
+    autoMergeRequest: null,
+    id: `PR_${n}`,
+    comments: [],
+    reviews: [],
+    reviewThreads: [],
+  });
+}
+
+const DEFAULT_ISSUES = [
+  {
+    number: 3,
+    title: "Broken widget refresh after reconnect",
+    body: "## Problem\n\nWhen the socket reconnects, the widget list stays stale.\n\nSteps to reproduce:\n1. Open the page\n2. Drop the connection\n3. Reconnect",
+    url: "https://github.com/acme/app/issues/3",
+    author: { login: "alice", name: "Alice", avatarUrl: null },
+    state: "OPEN",
+    createdAt: "2026-12-28T11:00:00Z",
+    updatedAt: "2027-01-01T07:00:00Z",
+    closedAt: null,
+    assignees: [{ login: "bob", name: "Bob", avatarUrl: null }],
+    labels: [
+      { name: "bug", color: "d73a4a", description: "Something isn't working" },
+      { name: "priority", color: "e99695", description: "High priority" },
+    ],
+    comments: [
+      { id: "I_C1", author: { login: "bob", avatarUrl: null }, body: "Reproduced locally on Linux.", createdAt: "2026-12-29T09:00:00Z", url: null },
+    ],
+    id: "I_3",
+  },
+  {
+    number: 9,
+    title: "Add keyboard shortcuts help",
+    body: "Document shortcuts on a quick sheet.",
+    url: "https://github.com/acme/app/issues/9",
+    author: { login: "bob", name: "Bob", avatarUrl: null },
+    state: "OPEN",
+    createdAt: "2026-12-29T12:00:00Z",
+    updatedAt: "2026-12-30T15:00:00Z",
+    closedAt: null,
+    assignees: [{ login: "alice", name: "Alice", avatarUrl: null }],
+    labels: [{ name: "docs", color: "0075ca", description: "Documentation" }],
+    comments: [],
+    id: "I_9",
+  },
+  {
+    number: 2,
+    title: "Completed onboarding note",
+    body: "Done in PR #5.",
+    url: "https://github.com/acme/app/issues/2",
+    author: { login: "alice", name: "Alice", avatarUrl: null },
+    state: "CLOSED",
+    createdAt: "2026-12-10T09:00:00Z",
+    updatedAt: "2026-12-15T10:00:00Z",
+    closedAt: "2026-12-15T10:00:00Z",
+    assignees: [],
+    labels: [],
+    comments: [],
+    id: "I_2",
+  },
+];
+
+for (let n = 201; n <= 260; n++) {
+  DEFAULT_ISSUES.push({
+    number: n,
+    title: `Tracked issue ${n} in backlog`,
+    body: `Details for issue #${n}.`,
+    url: `https://github.com/acme/app/issues/${n}`,
+    author: { login: n % 2 === 0 ? "alice" : "bob", name: null, avatarUrl: null },
+    state: "OPEN",
+    createdAt: "2026-12-20T09:00:00Z",
+    updatedAt: "2026-12-28T09:00:00Z",
+    closedAt: null,
+    assignees: [],
+    labels: [{ name: "triage", color: "cfd3d7", description: "Needs triage" }],
+    comments: [],
+    id: `I_${n}`,
+  });
+}
+
+function loadState() {
+  if (statePath && fs.existsSync(statePath)) {
+    try {
+      return JSON.parse(fs.readFileSync(statePath, "utf8"));
+    } catch {}
+  }
+  return { prs: DEFAULT_PRS, issues: DEFAULT_ISSUES, nextIssue: 300 };
+}
+
+function saveState(st) {
+  if (!statePath) return;
+  try {
+    fs.writeFileSync(statePath, JSON.stringify(st));
+  } catch {}
+}
+
+function argAfter(flag, fallback = "") {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
+}
+
+function smallDiff(num) {
+  if (num === 300) {
+    const parts = [];
+    for (let i = 1; i <= 300; i++) {
+      parts.push(
+        `diff --git a/src/mod_${i}.blood b/src/mod_${i}.blood\n` +
+        `index 1111111..2222222 100644\n` +
+        `--- a/src/mod_${i}.blood\n` +
+        `+++ b/src/mod_${i}.blood\n` +
+        `@@ -1,5 +1,7 @@\n` +
+        ` /// Module ${i}\n` +
+        ` namespace app\n` +
+        `-fn old_fn_${i}() -> u64 { ${i} }\n` +
+        `+fn new_fn_${i}(scale: u64) -> u64 {\n` +
+        `+    ${i} * scale\n` +
+        `+}\n` +
+        ` \n`
+      );
+    }
+    return parts.join("");
+  }
+  if (num === 8) {
+    return (
+      `diff --git a/src/retry.blood b/src/retry.blood\n` +
+      `--- a/src/retry.blood\n` +
+      `+++ b/src/retry.blood\n` +
+      `@@ -10,4 +10,7 @@\n` +
+      ` fn backoff_ms(attempt: u64) -> u64 {\n` +
+      `-    200\n` +
+      `+    let base: u64 = 200\n` +
+      `+    if attempt > 6 { return 12_800 }\n` +
+      `+    base << attempt\n` +
+      ` }\n`
+    );
+  }
+  return (
+    `diff --git a/src/cache.blood b/src/cache.blood\n` +
+    `--- a/src/cache.blood\n` +
+    `+++ b/src/cache.blood\n` +
+    `@@ -1,6 +1,11 @@\n` +
+    ` /// Widget cache.\n` +
+    ` namespace app\n` +
+    ` \n` +
+    `+const MAX_ENTRIES: u64 = 256\n` +
+    `+\n` +
+    ` fn lookup(key: str) -> Option<str> {\n` +
+    `-    None\n` +
+    `+    // Check local cache first\n` +
+    `+    if key.is_empty() { return .None }\n` +
+    `+    cache_get(key)\n` +
+    ` }\n` +
+    `diff --git a/README.md b/README.md\n` +
+    `--- a/README.md\n` +
+    `+++ b/README.md\n` +
+    `@@ -1,2 +1,4 @@\n` +
+    ` # App\n` +
+    ` Widget server.\n` +
+    `+\n` +
+    `+Caching is enabled by default.\n`
+  );
+}
+
+const st = loadState();
+const viewer = "alice";
+
+if (args[0] === "--version") {
+  console.log("gh version 2.80.0 (fake)");
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "user") {
+  console.log(viewer);
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "graphql") {
+  let req = {};
+  try { req = JSON.parse(stdinText || "{}"); } catch {}
+  const q = String(req.query || "");
+  const vars = req.variables || {};
+  if (q.includes("reviewThreads")) {
+    const num = Number(vars.number || 7);
+    const pr = st.prs.find((p) => p.number === num) || st.prs[0];
+    console.log(JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            author: pr.author,
+            comments: { totalCount: (pr.comments || []).length, nodes: pr.comments || [] },
+            reviews: { nodes: pr.reviews || [] },
+            reviewThreads: {
+              nodes: (pr.reviewThreads || []).map((t) => ({
+                id: t.id, isResolved: t.isResolved, isOutdated: t.isOutdated,
+                path: t.path, line: t.line, diffSide: t.diffSide,
+                comments: { nodes: t.comments || [] },
+              })),
+            },
+            commits: {
+              nodes: [{ commit: { oid: pr.headRefOid, messageHeadline: pr.title, committedDate: pr.createdAt, additions: pr.additions, deletions: pr.deletions, changedFilesIfAvailable: pr.changedFiles } }],
+            },
+            reactionGroups: [],
+          },
+        },
+      },
+    }));
+    process.exit(0);
+  }
+  if (q.includes("addPullRequestReviewThreadReply")) {
+    const tid = vars.id;
+    const body = vars.body || "";
+    for (const pr of st.prs) {
+      const th = (pr.reviewThreads || []).find((t) => t.id === tid);
+      if (th) {
+        th.comments.push({ id: `RC_${Date.now()}`, author: { login: viewer, avatarUrl: null }, body, createdAt: "2027-01-01T12:00:00Z", url: null });
+        saveState(st);
+        break;
+      }
+    }
+    console.log('{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_NEW"}}}}');
+    process.exit(0);
+  }
+  if (q.includes("resolveReviewThread") || q.includes("unresolveReviewThread")) {
+    const tid = vars.id;
+    const resolved = q.includes("resolveReviewThread") && !q.includes("unresolveReviewThread");
+    for (const pr of st.prs) {
+      const th = (pr.reviewThreads || []).find((t) => t.id === tid);
+      if (th) { th.isResolved = resolved; saveState(st); break; }
+    }
+    console.log('{"data":{}}');
+    process.exit(0);
+  }
+  if (q.includes("viewerViewedState")) {
+    console.log('{"data":{"repository":{"pullRequest":{"files":{"nodes":[{"path":"src/cache.blood","viewerViewedState":"VIEWED"}]}}}}}');
+    process.exit(0);
+  }
+  console.log('{"data":{}}');
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "--method") process.exit(0);
+
+if (args[0] === "api") {
+  const path = args[1] || "";
+  if (path.startsWith("user/starred/")) process.exit(0);
+  if (path.includes("/collaborators")) {
+    console.log(JSON.stringify([{ login: "alice", avatar_url: null }, { login: "bob", avatar_url: null }, { login: "carol", avatar_url: null }]));
+    process.exit(0);
+  }
+  if (path.includes("/contents/")) {
+    console.log('{"encoding":"base64","content":"aGVsbG8K"}');
+    process.exit(0);
+  }
+  if (path.includes("/comments")) {
+    console.log("[]");
+    process.exit(0);
+  }
+  console.log("{}");
+  process.exit(0);
+}
+
+if (args[0] === "pr") {
+  const sub = args[1];
+  if (sub === "list") {
+    const state = argAfter("--state", "open").toUpperCase();
+    const author = argAfter("--author", "").toLowerCase();
+    const search = argAfter("--search", "").toLowerCase();
+    const limit = Number(argAfter("--limit", "50"));
+    let list = st.prs.slice();
+    if (state !== "ALL") list = list.filter((p) => p.state === state);
+    if (author) list = list.filter((p) => (p.author?.login || "").toLowerCase() === author);
+    if (search) list = list.filter((p) => p.title.toLowerCase().includes(search) || String(p.number).includes(search) || (p.headRefName || "").toLowerCase().includes(search));
+    console.log(JSON.stringify(list.slice(0, limit)));
+    process.exit(0);
+  }
+  if (sub === "view") {
+    const num = Number(String(args[2] || "7").replace(/^#/, ""));
+    const pr = st.prs.find((p) => p.number === num);
+    if (!pr) fail(`GraphQL: Could not resolve to a PullRequest with the number of ${num}`);
+    console.log(JSON.stringify(pr));
+    process.exit(0);
+  }
+  if (sub === "diff") {
+    const num = Number(String(args[2] || "7").replace(/^#/, ""));
+    fs.writeSync(1, smallDiff(num));
+    process.exit(0);
+  }
+  if (sub === "comment") {
+    if (mode === "refuse-comment") fail("You do not have permission to comment on this pull request.");
+    const num = Number(args[2]);
+    const body = argAfter("--body", "");
+    const pr = st.prs.find((p) => p.number === num);
+    if (pr) {
+      pr.comments = pr.comments || [];
+      pr.comments.push({ id: `IC_${Date.now()}`, author: { login: viewer, avatarUrl: null }, body, createdAt: "2027-01-01T12:00:00Z", url: null, viewerDidAuthor: true });
+      saveState(st);
+    }
+    console.log(`https://github.com/acme/app/pull/${num}#issuecomment-new`);
+    process.exit(0);
+  }
+  if (sub === "review") {
+    if (mode === "refuse-review") fail("Cannot approve your own pull request.");
+    const num = Number(args[2]);
+    const body = argAfter("--body", "");
+    const pr = st.prs.find((p) => p.number === num);
+    let rstate = "COMMENTED";
+    if (args.includes("--approve")) rstate = "APPROVED";
+    if (args.includes("--request-changes")) rstate = "CHANGES_REQUESTED";
+    if (pr) {
+      pr.reviews = pr.reviews || [];
+      pr.reviews.push({ id: `RV_${Date.now()}`, author: { login: viewer, avatarUrl: null }, body, createdAt: "2027-01-01T12:01:00Z", url: null, state: rstate });
+      if (rstate === "APPROVED") pr.reviewDecision = "APPROVED";
+      if (rstate === "CHANGES_REQUESTED") pr.reviewDecision = "CHANGES_REQUESTED";
+      saveState(st);
+    }
+    process.exit(0);
+  }
+  if (sub === "ready") {
+    const num = Number(args[2]);
+    const pr = st.prs.find((p) => p.number === num);
+    if (pr) { pr.isDraft = args.includes("--undo"); saveState(st); }
+    process.exit(0);
+  }
+  if (sub === "merge") {
+    if (mode === "refuse-merge") fail("Pull request is blocked by required status checks.");
+    const num = Number(args[2]);
+    const pr = st.prs.find((p) => p.number === num);
+    if (pr) { pr.state = "MERGED"; pr.mergedAt = "2027-01-01T12:05:00Z"; pr.closedAt = pr.mergedAt; saveState(st); }
+    process.exit(0);
+  }
+  if (sub === "close") {
+    const num = Number(args[2]);
+    const pr = st.prs.find((p) => p.number === num);
+    if (pr) { pr.state = "CLOSED"; pr.closedAt = "2027-01-01T12:05:00Z"; saveState(st); }
+    process.exit(0);
+  }
+  if (sub === "reopen") {
+    const num = Number(args[2]);
+    const pr = st.prs.find((p) => p.number === num);
+    if (pr) { pr.state = "OPEN"; pr.closedAt = null; saveState(st); }
+    process.exit(0);
+  }
+  if (sub === "checkout") {
+    process.exit(0);
+  }
+  console.log("https://github.com/acme/app/pull/7");
+  process.exit(0);
+}
+
+if (args[0] === "issue") {
+  const sub = args[1];
+  if (sub === "list") {
+    const state = argAfter("--state", "open").toUpperCase();
+    const author = argAfter("--author", "").toLowerCase();
+    const assignee = argAfter("--assignee", "").toLowerCase();
+    const search = argAfter("--search", "").toLowerCase();
+    const limit = Number(argAfter("--limit", "50"));
+    let list = st.issues.slice();
+    if (state !== "ALL") list = list.filter((i) => i.state === state);
+    if (author) list = list.filter((i) => (i.author?.login || "").toLowerCase() === author);
+    if (assignee) list = list.filter((i) => (i.assignees || []).some((a) => (a.login || "").toLowerCase() === assignee));
+    if (search) list = list.filter((i) => i.title.toLowerCase().includes(search) || String(i.number).includes(search));
+    console.log(JSON.stringify(list.slice(0, limit)));
+    process.exit(0);
+  }
+  if (sub === "view") {
+    const num = Number(String(args[2] || "3").replace(/^#/, ""));
+    const iss = st.issues.find((i) => i.number === num);
+    if (!iss) fail(`Could not resolve to an Issue with the number of ${num}`);
+    console.log(JSON.stringify(iss));
+    process.exit(0);
+  }
+  if (sub === "create") {
+    const title = argAfter("--title", "Untitled");
+    const body = argAfter("--body", "");
+    const num = st.nextIssue++;
+    const labels = [];
+    const assignees = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === "--label") labels.push({ name: args[i + 1], color: "0e8a16", description: null });
+      if (args[i] === "--assignee") assignees.push({ login: args[i + 1], name: null, avatarUrl: null });
+    }
+    st.issues.unshift({
+      number: num, title, body, url: `https://github.com/acme/app/issues/${num}`,
+      author: { login: viewer, name: "Alice", avatarUrl: null },
+      state: "OPEN", createdAt: "2027-01-01T12:00:00Z", updatedAt: "2027-01-01T12:00:00Z",
+      closedAt: null, assignees, labels, comments: [], id: `I_${num}`,
+    });
+    saveState(st);
+    console.log(`https://github.com/acme/app/issues/${num}`);
+    process.exit(0);
+  }
+  if (sub === "comment") {
+    const num = Number(args[2]);
+    const body = argAfter("--body", "");
+    const iss = st.issues.find((i) => i.number === num);
+    if (iss) {
+      iss.comments = iss.comments || [];
+      iss.comments.push({ id: `I_C${Date.now()}`, author: { login: viewer, avatarUrl: null }, body, createdAt: "2027-01-01T12:02:00Z", url: null });
+      saveState(st);
+    }
+    process.exit(0);
+  }
+  if (sub === "edit") {
+    const num = Number(args[2]);
+    const iss = st.issues.find((i) => i.number === num);
+    if (iss) {
+      const t = argAfter("--title", "");
+      if (t) iss.title = t;
+      const b = argAfter("--body", "");
+      if (b) iss.body = b;
+      saveState(st);
+    }
+    process.exit(0);
+  }
+  if (sub === "close") {
+    const num = Number(args[2]);
+    const iss = st.issues.find((i) => i.number === num);
+    if (iss) { iss.state = "CLOSED"; iss.closedAt = "2027-01-01T12:05:00Z"; saveState(st); }
+    process.exit(0);
+  }
+  if (sub === "reopen") {
+    const num = Number(args[2]);
+    const iss = st.issues.find((i) => i.number === num);
+    if (iss) { iss.state = "OPEN"; iss.closedAt = null; saveState(st); }
+    process.exit(0);
+  }
+  process.exit(0);
+}
+
+if (args[0] === "label" && args[1] === "list") {
+  console.log(JSON.stringify([
+    { name: "bug", color: "d73a4a", description: "Bug fix" },
+    { name: "enhancement", color: "0e8a16", description: "New feature" },
+    { name: "docs", color: "0075ca", description: "Documentation" },
+  ]));
+  process.exit(0);
+}
+
+if (args[0] === "repo" && args[1] === "view") {
+  console.log('{"nameWithOwner":"acme/app","url":"https://github.com/acme/app","sshUrl":"git@github.com:acme/app.git"}');
+  process.exit(0);
+}
+
+if (args[0] === "repo" && args[1] === "create") {
+  console.log("https://github.com/acme/app");
+  process.exit(0);
+}
+
+fail(`fake-gh: unexpected ${args.join(" ")}`);

@@ -1,0 +1,79 @@
+/// Tests for settling unused chats, renamed branches and replies shown only when they are finished.
+namespace chat;
+
+priv const WITH: str = ",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}"
+priv const A_DAY: i64 = 86_400_000
+
+priv fn tell(mut chat: Chat, command: str, kind: str, thread: str, rest: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    chat.command("orchestration.dispatchCommand", "{\"commandId\":${quote(command)},\"type\":\"${kind}\",\"threadId\":${quote(thread)}${rest}}", now)?
+}
+
+priv fn is_settled(chat: Chat, thread: str) -> bool {
+    let .Some(row) = chat.rows.get_view(thread) else { return false }
+    row.thread.settled_override == .Some("settled")
+}
+
+test "only chats nobody needs are settled" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/idle.db", A_DAY)?
+        defer chat.close()
+        let p = chat.add_project("/w", "w", A_DAY)?
+        for id in ["old", "pinned", "kept", "linked", "busy", "back"] {
+            assert tell(mut chat, "mk-${id}", "thread.create", id, ",\"projectId\":${quote(p)}${WITH}", A_DAY)?.ok
+        }
+        assert tell(mut chat, "c1", "thread.pin", "pinned", "", A_DAY)?.ok
+        assert tell(mut chat, "c2", "thread.auto-settle.set", "kept", ",\"enabled\":false", A_DAY)?.ok
+        assert tell(mut chat, "c3", "message.dispatch", "busy", ",\"messageId\":\"m\",\"text\":\"go\"", A_DAY)?.ok
+        assert tell(mut chat, "c4", "thread.settle", "back", "", A_DAY)?.ok
+        assert tell(mut chat, "c5", "thread.unsettle", "back", "", A_DAY)?.ok
+        assert tell(mut chat, "c6", "thread.pull-request.link", "linked", ",\"host\":\"github.com\",\"repository\":\"a/b\",\"number\":1,\"url\":\"https://github.com/a/b/pull/1\",\"source\":\"manual\"", A_DAY)?.ok
+
+        assert chat.settle_idle(7, true, A_DAY * 8)? == 0
+        assert chat.settle_idle(7, true, A_DAY * 9)? == 1
+        assert is_settled(chat, "old")
+        for id in ["pinned", "kept", "linked", "busy", "back"] { assert !is_settled(chat, id) }
+        assert chat.settle_idle(7, false, A_DAY * 9)? == 1
+        assert is_settled(chat, "linked")
+    }
+}
+
+test "every chat in a worktree gets the new name of its branch" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/names.db", 1000)?
+        defer chat.close()
+        let p = chat.add_project("/w", "w", 1000)?
+        let there = ",\"projectId\":${quote(p)}${WITH},\"branch\":\"t3/0a1b2c3d\",\"worktreePath\":\"/trees/a\""
+        assert tell(mut chat, "a", "thread.create", "one", there, 1001)?.ok
+        assert tell(mut chat, "b", "thread.create", "two", there, 1002)?.ok
+        assert tell(mut chat, "c", "thread.create", "else", ",\"projectId\":${quote(p)}${WITH},\"branch\":\"t3/0a1b2c3d\",\"worktreePath\":\"/trees/b\"", 1003)?.ok
+        chat.branch_renamed("/trees/a", "t3/0a1b2c3d", "t3/fix-login", 1004)?
+        for (id, name) in [("one", "t3/fix-login"), ("two", "t3/fix-login"), ("else", "t3/0a1b2c3d")] {
+            let .Some(row) = chat.rows.get_view(id) else { assert false; return }
+            assert (row.thread.branch ?? "") == name
+        }
+        assert chat.project_of("one") == p
+    }
+}
+
+test "a reply can be held back until it is finished" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/whole.db", 1000)?
+        defer chat.close()
+        chat.whole_replies = true
+        let p = chat.add_project("/w", "w", 1000)?
+        assert tell(mut chat, "a", "thread.create", "t", ",\"projectId\":${quote(p)}${WITH}", 1001)?.ok
+        assert tell(mut chat, "b", "message.dispatch", "t", ",\"messageId\":\"m\",\"text\":\"go\"", 1002)?.ok
+        let _ = chat.agent_event("t", .Started { session: "s" }, 1003)?
+        let _ = chat.take_changes()
+        let _ = chat.agent_event("t", .Text { item: "x", delta: "Half " }, 1004)?
+        let _ = chat.agent_event("t", .Text { item: "x", delta: "done" }, 1005)?
+        for change in chat.take_changes() {
+            assert !change.thread.contains("Half")
+            assert !change.thread.contains("text-delta")
+        }
+        let _ = chat.agent_event("t", .TextDone { item: "x", text: "" }, 1006)?
+        let whole = false
+        for change in chat.take_changes() { if change.thread.contains("Half done") { whole = true } }
+        assert whole
+    }
+}

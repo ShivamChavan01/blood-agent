@@ -93,6 +93,8 @@ priv struct Pending { id: u64, what: What, thread: str, message: str = "", by: u
 priv struct Server {
     /// Names this process, 0 for none. Messages from an older one are dropped.
     id: u64 = 0,
+    /// Settings name another program or other variables now, so it goes once it is idle.
+    outdated: bool = false,
     pid: u32 = 0,
     mark: str = "",
     ready: bool = false,

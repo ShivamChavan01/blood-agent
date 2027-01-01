@@ -1,0 +1,146 @@
+/// What the agents used, per day and per model.
+namespace window
+
+enum UsageMsg { Again, Range(u64) }
+
+struct DayUse { day: str, tokens: u64, cost: f64 }
+struct ModelUse { name: str, tokens: u64, cost: f64 }
+
+struct UsagePage {
+    waiting: bool = false,
+    why: str = "",
+    days: u64 = 7,
+    of: u64 = 0,
+    by_day: Vec<DayUse> = [],
+    by_model: Vec<ModelUse> = [],
+    tokens: u64 = 0,
+    cost: f64 = 0.0,
+    since: str = "",
+    until: str = "",
+}
+
+fn State.open_usage(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    s.pages.usage.waiting = true
+    s.pages.usage.why = ""
+    s.ask_usage()
+}
+
+fn State.ask_usage(mut s: State) {
+    let until = day_ahead(s.wall, 0)
+    let since = day_ahead(s.wall, s.pages.usage.days.to_i64())
+    s.pages.usage.since = since.clone()
+    s.pages.usage.until = until.clone()
+    s.pages.usage.of = s.page_ask(.Usage, "server.getUsageSummary", "{\"sinceDay\":${std.json.encode(since)},\"untilDay\":${std.json.encode(until)},\"timeZone\":\"UTC\"}")
+}
+
+fn State.take_usage(mut s: State, of: u64, came: Came, value: str) needs { ui.WindowHost, std.sys.Fs } {
+    if came == .Refused {
+        s.pages.usage.why = plain_refusal(value)
+        s.pages.usage.waiting = false
+        return
+    }
+    if of != s.pages.usage.of { return }
+    s.read_usage(value)
+    s.pages.usage.waiting = false
+}
+
+fn State.on_usage(mut s: State, move msg: UsageMsg, mut _cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    match move msg {
+        .Again => s.open_usage(),
+        .Range(days) => { s.pages.usage.days = days; s.pages.usage.waiting = true; s.ask_usage() }
+    }
+}
+
+fn State.read_usage(mut s: State, value: str) {
+    s.pages.usage.by_day = []
+    s.pages.usage.by_model = []
+    s.pages.usage.tokens = 0
+    s.pages.usage.cost = 0.0
+    let days: Map<str, DayUse> = Map.new()
+    let models: Map<str, ModelUse> = Map.new()
+    let bytes = std.bytes.of_str(value)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        if c.get_field("buckets")? is .Some(list) {
+            let arr = list
+            while arr.next_elem()? is .Some(b) {
+                let day = json_text(b, "day")
+                let model = json_text(b, "model")
+                let totals = json_raw(b, "totals")
+                let tokens = ju64(totals.clone(), "uncachedInputTokens", 0) + ju64(totals.clone(), "cachedInputTokens", 0) + ju64(totals.clone(), "cacheCreationTokens", 0) + ju64(totals, "outputTokens", 0)
+                let cost = json_f64(b, "costUsd", 0.0)
+                s.pages.usage.tokens += tokens
+                s.pages.usage.cost += cost
+                if days.lookup(day) is .Some(old) {
+                    days.insert(day.clone(), DayUse { day: day.clone(), tokens: old.tokens + tokens, cost: old.cost + cost })
+                } else {
+                    days.insert(day.clone(), DayUse { day: day.clone(), tokens, cost })
+                }
+                let key = if model.is_empty() { json_text(b, "provider") } else { model }
+                if models.lookup(key) is .Some(old) {
+                    models.insert(key.clone(), ModelUse { name: key.clone(), tokens: old.tokens + tokens, cost: old.cost + cost })
+                } else {
+                    models.insert(key.clone(), ModelUse { name: key, tokens, cost })
+                }
+            }
+        }
+    } catch { _ => {} }
+    for day in days.keys() {
+        if days.lookup(day) is .Some(row) { s.pages.usage.by_day.push(row) }
+    }
+    s.pages.usage.by_day.sort_by { a, b => std.text.cmp(a.day, b.day) }
+    for name in models.keys() {
+        if models.lookup(name) is .Some(row) { s.pages.usage.by_model.push(row) }
+    }
+}
+
+fn draw_usage(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(20.0), gap: 10.0 }) { mut v =>
+        v.row("range", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            part_choice("d7", "7 days", s.pages.usage.days == 7, .UsageAct(.Range(7)), l, mut v)
+            part_choice("d30", "30 days", s.pages.usage.days == 30, .UsageAct(.Range(30)), l, mut v)
+            part_choice("d90", "90 days", s.pages.usage.days == 90, .UsageAct(.Range(90)), l, mut v)
+            v.space()
+            v.text("win", "${s.pages.usage.since} to ${s.pages.usage.until}", l.small)
+        }
+        part_why(s.pages.usage.why, mut v)
+        if s.pages.usage.waiting { v.text("w", "Reading usage.", l.small) }
+        let cost = s.pages.usage.cost
+        v.text("sum", "${show_tokens(s.pages.usage.tokens)} tokens, about $cost dollars", l.body)
+        v.scroll("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            part_head("Per day", "", l, mut v)
+            let most_day = most_tokens_day(s.pages.usage.by_day)
+            if s.pages.usage.by_day.len() == 0 && !s.pages.usage.waiting { v.text("nd", "Nothing in this range.", l.small) }
+            for i in 0..s.pages.usage.by_day.len() {
+                let d = s.pages.usage.by_day[i]
+                v.row_ix(i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("d", d.day, .Fixed(100.0), .Fixed(18.0), l.small)
+                    part_bar("b", d.tokens.to_f64(), most_day.to_f64(), 280.0, mut v)
+                    v.text("n", show_tokens(d.tokens), l.small)
+                }
+            }
+            part_head("Per model", "", l, mut v)
+            let most_model = most_tokens_model(s.pages.usage.by_model)
+            for i in 0..s.pages.usage.by_model.len() {
+                let m = s.pages.usage.by_model[i]
+                v.row_at("m", i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("n", m.name, .Fixed(180.0), .Fixed(18.0), l.body)
+                    part_bar("b", m.tokens.to_f64(), most_model.to_f64(), 280.0, mut v)
+                    v.text("t", show_tokens(m.tokens), l.small)
+                }
+            }
+        }
+    }
+}
+
+fn most_tokens_day(rows: Vec<DayUse>) -> u64 {
+    let most: u64 = 0
+    for r in rows { if r.tokens > most { most = r.tokens } }
+    most
+}
+
+fn most_tokens_model(rows: Vec<ModelUse>) -> u64 {
+    let most: u64 = 0
+    for r in rows { if r.tokens > most { most = r.tokens } }
+    most
+}

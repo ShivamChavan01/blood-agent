@@ -1,0 +1,282 @@
+/// Draws the settings page: a short list of sections, and the open section beside it.
+namespace window
+
+fn draw_settings(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        v.col("nav", ui.Box { w: .Fixed(168.0), h: .Fill, pad: ui.Insets.xy(10.0, 12.0), gap: 2.0 }) { mut v =>
+            part_nav("g", "General", s.pages.settings.section == .General, .SettingsAct(.Section(.General)), l, mut v)
+            part_nav("a", "Agents", s.pages.settings.section == .Agents, .SettingsAct(.Section(.Agents)), l, mut v)
+            part_nav("git", "Git", s.pages.settings.section == .Git, .SettingsAct(.Section(.Git)), l, mut v)
+            part_nav("c", "Cleanup", s.pages.settings.section == .Cleanup, .SettingsAct(.Section(.Cleanup)), l, mut v)
+            part_nav("m", "MCP servers", s.pages.settings.section == .Mcp, .SettingsAct(.Section(.Mcp)), l, mut v)
+            part_nav("k", "Shortcuts", s.pages.settings.section == .Keys, .SettingsAct(.Section(.Keys)), l, mut v)
+            part_nav("l", "Connections", s.pages.settings.section == .Links, .SettingsAct(.Section(.Links)), l, mut v)
+            part_nav("mon", "Monitor", s.pages.settings.section == .Monitor, .SettingsAct(.Section(.Monitor)), l, mut v)
+        }
+        let edge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2a2a31, 1.0)) })
+        v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+        v.scroll("page", ui.Box { h: .Fill, pad: ui.Insets.xy(22.0, 12.0), gap: 8.0 }) { mut v =>
+            if s.pages.settings.waiting { v.text("wait", "Loading settings.", l.small) }
+            part_why(s.pages.settings.why, mut v)
+            match s.pages.settings.section {
+                .General => draw_set_general(s, l, mut v),
+                .Agents => draw_set_agents(s, l, mut v),
+                .Git => draw_set_git(s, l, mut v),
+                .Cleanup => draw_set_cleanup(s, l, mut v),
+                .Mcp => draw_set_mcp(s, l, mut v),
+                .Keys => draw_set_keys(l, mut v),
+                .Links => draw_set_links(s, l, mut v),
+                .Monitor => draw_set_monitor(s, l, mut v),
+            }
+        }
+    }
+}
+
+fn draw_set_general(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("New chats", "How a chat starts before the first message.", l, mut v)
+    part_label("Place", l, mut v)
+    v.row("place", ui.Box { gap: 8.0 }) { mut v =>
+        part_choice("loc", "Project folder", s.pages.settings.place != "worktree", .SettingsAct(.Place("local")), l, mut v)
+        part_choice("wt", "New worktree", s.pages.settings.place == "worktree", .SettingsAct(.Place("worktree")), l, mut v)
+    }
+    part_label("Access", l, mut v)
+    v.row("acc", ui.Box { gap: 8.0 }) { mut v =>
+        part_choice("full", "Full access", s.pages.settings.access_mode == "full-access", .SettingsAct(.Access("full-access")), l, mut v)
+        part_choice("edit", "Edits allowed", s.pages.settings.access_mode == "auto-accept-edits", .SettingsAct(.Access("auto-accept-edits")), l, mut v)
+        part_choice("ask", "Ask first", s.pages.settings.access_mode == "approval-required", .SettingsAct(.Access("approval-required")), l, mut v)
+    }
+    part_label("Model", l, mut v)
+    draw_model_picks(s, "defaultModelSelection", s.pages.settings.model_driver, s.pages.settings.model_slug, false, l, mut v)
+    part_head("Asks", "", l, mut v)
+    part_switch("ca", "Confirm before archive", "Asks before a chat is put away.", s.pages.settings.confirm_archive, .SettingsAct(.Flag { key: "confirmThreadArchive", on: !s.pages.settings.confirm_archive }), l, mut v)
+    part_switch("cd", "Confirm before delete", "Asks before a chat is removed.", s.pages.settings.confirm_delete, .SettingsAct(.Flag { key: "confirmThreadDelete", on: !s.pages.settings.confirm_delete }), l, mut v)
+    part_head("Auto settle", "A quiet chat is settled after this many days. Type never to leave them.", l, mut v)
+    let settle_look = part_field_look(s.pages.settings.settle, mut v)
+    v.field("settle", "Days, or never", s.pages.settings.settle, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: settle_look }, { move t => Msg.SettingsAct(.Text { key: "settle", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("settle")))
+    part_switch("sm", "Settle when a pull request merges", "", s.pages.settings.settle_merge, .SettingsAct(.Flag { key: "sidebarAutoSettleOnMerge", on: !s.pages.settings.settle_merge }), l, mut v)
+    part_switch("sp", "Keep chats with a pull request", "", s.pages.settings.settle_pr, .SettingsAct(.Flag { key: "sidebarAutoSettleKeepPullRequests", on: !s.pages.settings.settle_pr }), l, mut v)
+    part_head("Replies", "", l, mut v)
+    v.row("st", ui.Box { gap: 8.0 }) { mut v =>
+        part_choice("para", "As they come", s.pages.settings.stream != "turn", .SettingsAct(.Stream("paragraph")), l, mut v)
+        part_choice("turn", "When the turn ends", s.pages.settings.stream == "turn", .SettingsAct(.Stream("turn")), l, mut v)
+    }
+    part_switch("aw", "Keep the computer awake while agents work", "", s.pages.settings.awake, .SettingsAct(.Flag { key: "keepAwakeWhileAgentsWork", on: !s.pages.settings.awake }), l, mut v)
+}
+
+fn draw_set_agents(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("Agents", "Each program on this computer, and the models it offers.", l, mut v)
+    if s.pages.settings.agents.len() == 0 { v.text("none", "No agents yet.", l.small) }
+    for i in 0..s.pages.settings.agents.len() {
+        let a = s.pages.settings.agents[i]
+        v.col_ix(i, ui.Box { gap: 6.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("n", if a.name.is_empty() { a.id.clone() } else { a.name.clone() }, l.title)
+                v.text("v", if a.version.is_empty() { "version unknown" } else { a.version.clone() }, l.small)
+                v.space()
+                v.button_styled("on", if a.on { "On" } else { "Off" }, if a.on { l.button } else { l.chip }, .SettingsAct(.AgentOn { id: a.id.clone(), on: !a.on }))
+            }
+            let signed = if a.auth == "authenticated" { "Signed in" } else if a.auth == "unauthenticated" { "Not signed in" } else { "Sign-in unknown" }
+            v.text("au", signed, l.small)
+            part_label("Program path", l, mut v)
+            let path_look = part_field_look(a.path, mut v)
+            v.field("path", "Leave empty for the usual program", a.path, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: path_look }, { move t => Msg.SettingsAct(.AgentPath { id: a.id.clone(), value: move t }) })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.SavePath(a.id.clone())))
+            part_label("Models", l, mut v)
+            for k in 0..a.models.len() {
+                if k >= 12 { break }
+                let slug = a.models[k].0.clone()
+                let name = a.models[k].1.clone()
+                let hidden = a.models[k].2
+                v.row_ix(k, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("mn", if name.is_empty() { slug.clone() } else { name }, l.body)
+                    v.space()
+                    v.button_styled("hd", if hidden { "Hidden" } else { "Shown" }, l.chip, .SettingsAct(.HideModel { driver: a.id.clone(), slug, hide: !hidden }))
+                }
+            }
+        }
+    }
+}
+
+fn draw_set_git(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("Branch names", "", l, mut v)
+    v.row("bm", ui.Box { gap: 8.0 }) { mut v =>
+        part_choice("st", "Fixed prefix", s.pages.settings.branch_mode == "static", .SettingsAct(.Branch("static")), l, mut v)
+        part_choice("se", "From the work", s.pages.settings.branch_mode == "semantic", .SettingsAct(.Branch("semantic")), l, mut v)
+        part_choice("cu", "Custom rules", s.pages.settings.branch_mode == "custom", .SettingsAct(.Branch("custom")), l, mut v)
+    }
+    part_label("Prefix", l, mut v)
+    let pref_look = part_field_look(s.pages.settings.branch_prefix, mut v)
+    v.field("pref", "Prefix", s.pages.settings.branch_prefix, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: pref_look }, { move t => Msg.SettingsAct(.Text { key: "branch_prefix", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("branch_prefix")))
+    part_label("Rules", l, mut v)
+    let rules_look = part_field_look(s.pages.settings.branch_rules, mut v)
+    v.field("rules", "How to name a branch", s.pages.settings.branch_rules, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: rules_look }, { move t => Msg.SettingsAct(.Text { key: "branch_rules", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("branch_rules")))
+    part_switch("ap", "Pull the default branch by itself", "", s.pages.settings.auto_pull, .SettingsAct(.Flag { key: "defaultAutoPull", on: !s.pages.settings.auto_pull }), l, mut v)
+    part_label("Worktree folder", l, mut v)
+    let wt_look = part_field_look(s.pages.settings.worktrees, mut v)
+    v.field("wt", "Folder for new worktrees", s.pages.settings.worktrees, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: wt_look }, { move t => Msg.SettingsAct(.Text { key: "worktrees", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("worktrees")))
+    part_label("Chat titles", l, mut v)
+    let ti_look = part_field_look(s.pages.settings.title_rules, mut v)
+    v.field("ti", "How titles are written", s.pages.settings.title_rules, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: ti_look }, { move t => Msg.SettingsAct(.Text { key: "title_rules", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("title_rules")))
+    part_head("Writing", "The model that writes titles, commits and pull requests.", l, mut v)
+    part_label("Titles and branch names", l, mut v)
+    draw_model_picks(s, "textGenerationModelSelection", s.pages.settings.write_driver, s.pages.settings.write_slug, true, l, mut v)
+    part_label("Commits and titles of pull requests", l, mut v)
+    draw_model_picks(s, "sourceControlWriterModelSelection", s.pages.settings.commit_driver, s.pages.settings.commit_slug, true, l, mut v)
+    part_label("Writing style", l, mut v)
+    v.row("sty", ui.Box { gap: 8.0 }) { mut v =>
+        part_choice("rc", "Repo conventions", s.pages.settings.style == "repo_conventions", .SettingsAct(.Style("repo_conventions")), l, mut v)
+        part_choice("cc", "Conventional commits", s.pages.settings.style == "conventional_commits", .SettingsAct(.Style("conventional_commits")), l, mut v)
+        part_choice("cs", "Custom", s.pages.settings.style == "custom", .SettingsAct(.Style("custom")), l, mut v)
+    }
+    if s.pages.settings.style == "custom" {
+        let sc_look = part_field_look(s.pages.settings.style_custom, mut v)
+        v.field("sc", "Custom writing rules", s.pages.settings.style_custom, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: sc_look }, { move t => Msg.SettingsAct(.Text { key: "style_custom", value: move t }) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("style_custom")))
+    }
+}
+
+priv const PICKS_A_ROW: u64 = 4
+priv const MOST_PICKS: u64 = 24
+
+/// The models to choose from, a few to a row so their names stay whole. `writers` leaves only the agents that can
+/// write titles and commit messages.
+fn draw_model_picks(s: State, key: str, driver: str, slug: str, writers: bool, l: Looks, mut v: ui.View<Msg>) {
+    let shown: Vec<u64> = []
+    for i in 0..s.models.len() {
+        let can_write = s.models[i].driver == "claudeAgent" || s.models[i].driver == "codex"
+        if shown.len() < MOST_PICKS && (!writers || can_write) && !model_hidden(s, s.models[i].driver, s.models[i].slug) { shown.push(i) }
+    }
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        let at: u64 = 0
+        while at < shown.len() {
+            v.row("r$at", ui.Box { gap: 6.0 }) { mut v =>
+                for k in at..std.num.min(at + PICKS_A_ROW, shown.len()) {
+                    let m = s.models[shown[k]]
+                    let on = slug == m.slug && (driver.is_empty() || driver == m.driver)
+                    part_choice("p$k", m.name, on, .SettingsAct(.Model { key: key.clone(), driver: m.driver.clone(), slug: m.slug.clone() }), l, mut v)
+                }
+            }
+            at += PICKS_A_ROW
+        }
+    }
+}
+
+fn draw_set_cleanup(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("Worktrees", "A folder is removed only when no open chat uses it and Git shows no leftover work.", l, mut v)
+    part_label("After this many days", l, mut v)
+    let ad_look = part_field_look(s.pages.settings.after_days, mut v)
+    v.field("ad", "Days, or empty for never", s.pages.settings.after_days, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: ad_look }, { move t => Msg.SettingsAct(.Days { key: "after_days", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("after_days")))
+    part_label("After a chat is settled, days", l, mut v)
+    let sd_look = part_field_look(s.pages.settings.settled_days, mut v)
+    v.field("sd", "Days, or empty for never", s.pages.settings.settled_days, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: sd_look }, { move t => Msg.SettingsAct(.Days { key: "settled_days", value: move t }) })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.Save("settled_days")))
+    part_switch("om", "When a pull request merges", "", s.pages.settings.on_merge, .SettingsAct(.Flag { key: "worktreeOnMerge", on: !s.pages.settings.on_merge }), l, mut v)
+    part_switch("od", "When a chat is deleted", "", s.pages.settings.on_delete, .SettingsAct(.Flag { key: "worktreeOnDelete", on: !s.pages.settings.on_delete }), l, mut v)
+    part_switch("ou", "When nothing changed", "", s.pages.settings.unchanged, .SettingsAct(.Flag { key: "worktreeUnchanged", on: !s.pages.settings.unchanged }), l, mut v)
+    v.button_styled("run", "Run now", l.main_button, .SettingsAct(.CleanRun))
+    if s.pages.settings.report.is_empty() || s.pages.settings.report == "null" {
+        v.text("nr", "No cleanup has run yet.", l.small)
+    } else {
+        let counts = jraw(s.pages.settings.report.clone(), "counts")
+        let removed = ju64(counts.clone(), "removed", 0)
+        let kept = ju64(counts.clone(), "kept", 0)
+        let failed = ju64(counts, "failed", 0)
+        v.text("rp", "Last run: $removed removed, $kept kept, $failed failed.", l.body)
+        v.text("at", jtext(s.pages.settings.report.clone(), "finishedAt"), l.small)
+    }
+}
+
+fn draw_set_mcp(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("MCP servers", "Saved with the other settings. Secrets stay hidden.", l, mut v)
+    v.button_styled("add", "Add a server", l.button, .SettingsAct(.McpAdd))
+    if s.pages.settings.mcp_adding {
+        part_label("Name", l, mut v)
+        let mn_look = part_field_look(s.pages.settings.mcp_name, mut v)
+        v.field("mcp_name", "name", s.pages.settings.mcp_name, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: mn_look }, { move t => Msg.SettingsAct(.Text { key: "mcp_name", value: move t }) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.McpSave))
+        v.row("kind", ui.Box { gap: 8.0 }) { mut v =>
+            part_choice("stdio", "Command", s.pages.settings.mcp_kind != "http", .SettingsAct(.Pick { key: "mcp_kind", value: "stdio" }), l, mut v)
+            part_choice("http", "Address", s.pages.settings.mcp_kind == "http", .SettingsAct(.Pick { key: "mcp_kind", value: "http" }), l, mut v)
+        }
+        let mt_look = part_field_look(s.pages.settings.mcp_target, mut v)
+        v.field("mcp_target", if s.pages.settings.mcp_kind == "http" { "https://..." } else { "program" }, s.pages.settings.mcp_target, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: mt_look }, { move t => Msg.SettingsAct(.Text { key: "mcp_target", value: move t }) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SettingsAct(.McpSave))
+        v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("ok", "Save", l.main_button, .SettingsAct(.McpSave))
+            v.button_styled("no", "Cancel", l.chip, .SettingsAct(.McpCancel))
+        }
+    }
+    for i in 0..s.pages.settings.mcp.len() {
+        let m = s.pages.settings.mcp[i]
+        v.row_ix(i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("n", m.name, l.body)
+                v.text("d", "${m.kind} ${m.target}${if m.secret { "  secret saved" } else { "" }}", l.small)
+            }
+            v.button_styled("on", if m.on { "On" } else { "Off" }, l.chip, .SettingsAct(.McpOn { name: m.name.clone(), on: !m.on }))
+            v.button_styled("ed", "Edit", l.chip, .SettingsAct(.McpEdit(m.name.clone())))
+            v.button_styled("rm", "Remove", l.chip, .SettingsAct(.McpDrop(m.name.clone())))
+        }
+    }
+}
+
+fn draw_set_keys(l: Looks, mut v: ui.View<Msg>) {
+    part_head("Keyboard shortcuts", "What this window uses.", l, mut v)
+    part_keys_row("n", "Ctrl+N", "New chat", l, mut v)
+    part_keys_row("k", "Ctrl+K", "Search chats", l, mut v)
+    part_keys_row("f", "Ctrl+F", "Find in the open chat", l, mut v)
+    part_keys_row("j", "Ctrl+J", "Show or hide the terminal", l, mut v)
+    part_keys_row("d", "Ctrl+Shift+D", "Show or hide changes", l, mut v)
+    part_keys_row("e", "Enter", "Send the message", l, mut v)
+    part_keys_row("s", "Shift+Enter", "New line in the message", l, mut v)
+    part_keys_row("esc", "Escape", "Close a menu or a find", l, mut v)
+    part_keys_row("tn", "Ctrl+N in the terminal", "New terminal", l, mut v)
+    part_keys_row("tw", "Ctrl+W in the terminal", "Close the terminal", l, mut v)
+}
+
+fn draw_set_links(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("Pairing links", "A link lets another device sign in once.", l, mut v)
+    v.button_styled("pair", "Make a link", l.main_button, .SettingsAct(.Pair))
+    if !s.pages.settings.pair_text.is_empty() {
+        v.text("cred", "Give this code to the other device. It is shown once.", l.small)
+        v.text("code", s.pages.settings.pair_text, l.body)
+    }
+    for i in 0..s.pages.settings.links.len() {
+        let one = s.pages.settings.links[i]
+        v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("n", one.label, l.body)
+            v.text("e", one.expires, l.small)
+            v.space()
+            v.button_styled("rv", "Revoke", l.chip, .SettingsAct(.RevokeLink(one.id.clone())))
+        }
+    }
+    part_head("Signed-in devices", "", l, mut v)
+    v.button_styled("oth", "Sign out the others", l.button, .SettingsAct(.RevokeOthers))
+    for i in 0..s.pages.settings.clients.len() {
+        let one = s.pages.settings.clients[i]
+        v.row_at("cl", i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("n", one.label, l.body)
+            v.text("s", if one.current { "This window" } else if one.connected { "Connected" } else { "Away" }, l.small)
+            v.space()
+            if !one.current { v.button_styled("rv", "Sign out", l.chip, .SettingsAct(.RevokeClient(one.id.clone()))) }
+        }
+    }
+}
+
+fn draw_set_monitor(s: State, l: Looks, mut v: ui.View<Msg>) {
+    part_head("This computer", "Live use of the core and its agents. Updates only while this section is open.", l, mut v)
+    if s.pages.settings.live_at.is_empty() { v.text("wait", "Waiting for the first sample.", l.small) }
+    else {
+        v.text("cpu", "Processor ${s.pages.settings.cpu}%", l.body)
+        part_bar("cpu", s.pages.settings.cpu, 100.0, 280.0, mut v)
+        v.text("mem", "Memory ${show_bytes(s.pages.settings.rss)}", l.body)
+        v.text("pr", "${s.pages.settings.procs} processes", l.small)
+        v.text("at", s.pages.settings.live_at, l.small)
+    }
+}

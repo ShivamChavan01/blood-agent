@@ -1,0 +1,7 @@
+/// Scheduled tasks: when each one is due, and what the screen sees of them.
+Package {
+    name: "tasks"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [Dep { name: "shape", caps: [] }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

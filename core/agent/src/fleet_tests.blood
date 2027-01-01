@@ -566,6 +566,20 @@ priv fn ask_id(lines: Vec<str>) -> str {
     parts[1].clone()
 }
 
+test "full access still asks the person a question" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let fleet = open(config(false)?, events)?
+        say(fleet, "f", "full-access", "ask_question")
+        let asked = until(events, "asked")
+        fleet.answer("f", ask_id(asked), true, "{\"Color?\":\"Red\"}")
+        let answered = turn(events)
+        assert answered.contains("\"answers\":{\"Color?\":\"Red\"}")
+        Fleet.close(move fleet)
+    }
+}
+
 test "allow_for_session filters suggestions safely and preserves ordinary approvals and questions" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
         let events = std.sync.Channel.new<shape.Event>(0)

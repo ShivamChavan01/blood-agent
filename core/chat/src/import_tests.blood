@@ -1,0 +1,184 @@
+namespace chat
+
+priv const HISTORY: str = r#"PRAGMA journal_mode=WAL;
+CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+INSERT INTO projection_projects VALUES('p','Demo','/demo','2026-11-01T00:00:00Z','2026-11-02T00:00:00Z',NULL);
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, ordinal INTEGER, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_threads(thread_id TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, created_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, ordinal INTEGER, payload_json TEXT);
+INSERT INTO orchestration_v2_projection_threads VALUES('t','{
+  "id":"t","createdBy":"user","creationSource":"web","projectId":"p","title":"Night sky",
+  "providerInstanceId":"codex","modelSelection":{"instanceId":"codex","model":"gpt-test"},
+  "runtimeMode":"approval-required","interactionMode":"default","branch":"topic","worktreePath":"/demo-topic",
+  "activeProviderThreadId":"pt","lineage":{"rootThreadId":"t","parentThreadId":null,"relationshipToParent":null},
+  "pullRequests":[],"forkedFrom":null,"createdAt":"2026-11-01T00:00:00Z","updatedAt":"2026-11-02T00:00:00Z",
+  "archivedAt":null,"deletedAt":null,"settledOverride":null,"settledAt":null,"snoozedUntil":null,
+  "snoozedAt":null,"lastVisitedAt":null,"titleRegeneration":{"requestId":"old"}
+}');
+INSERT INTO orchestration_v2_projection_runs VALUES('t',1,'{
+  "id":"r","threadId":"t","ordinal":1,"providerInstanceId":"codex","providerThreadId":"pt",
+  "modelSelection":{"instanceId":"codex","model":"gpt-test"},"userMessageId":"u","rootNodeId":"n",
+  "activeAttemptId":"a","status":"waiting","queuePosition":null,"requestedAt":"2026-11-01T00:00:00Z",
+  "startedAt":"2026-11-01T00:00:00Z","completedAt":null,"checkpointId":null,"contextHandoffId":null
+}');
+INSERT INTO orchestration_v2_projection_provider_threads VALUES('t','{
+  "id":"pt","driver":"codex","providerInstanceId":"codex","providerSessionId":"internal",
+  "appThreadId":"t","ownerNodeId":null,"nativeThreadRef":{"driver":"codex","nativeId":"native","strength":"strong"},
+  "nativeConversationHeadRef":null,"status":"active","firstRunOrdinal":1,"lastRunOrdinal":1,"handoffIds":[],
+  "forkedFrom":null,"pendingBackgroundTasks":[{"id":"old"}],"contextUsage":null,"nativeMetadata":{},"goal":null,
+  "createdAt":"2026-11-01T00:00:00Z","updatedAt":"2026-11-02T00:00:00Z"
+}');
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES('t','{
+  "id":"q","nodeId":"n","providerTurnId":null,"nativeRequestRef":null,"kind":"command","status":"pending",
+  "responseCapability":{"type":"live","providerSessionId":"internal"},"createdAt":"2026-11-01T00:00:00Z","resolvedAt":null
+}');
+INSERT INTO orchestration_v2_projection_messages VALUES('t','2026-11-02T00:00:00Z','{
+  "id":"a","threadId":"t","nodeId":"n","runId":"r","role":"assistant","createdBy":"assistant","creationSource":"web",
+  "text":"Partial answer","attachments":[],"streaming":true,"createdAt":"2026-11-02T00:00:00Z","updatedAt":"2026-11-02T00:00:00Z"
+}');
+INSERT INTO orchestration_v2_projection_messages VALUES('t','2026-11-01T00:00:00Z','{
+  "id":"u","threadId":"t","nodeId":"n","runId":"r","role":"user","createdBy":"user","creationSource":"web",
+  "text":"Telescope","streaming":false,"createdAt":"2026-11-01T00:00:00Z","updatedAt":"2026-11-01T00:00:00Z",
+  "attachments":[{"type":"image","id":"t-10000000-1000-4000-8000-100000000000-png","name":"photo.png","mimeType":"image/png","sizeBytes":3}]
+}');"#
+
+priv fn history_item(mut db: bsqlite.Database, id: str, ordinal: u64, details: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let json = "{\"id\":${quote(id)},\"threadId\":\"t\",\"ordinal\":$ordinal,\"runId\":\"r\",\"nodeId\":\"n\",
+        \"providerThreadId\":\"pt\",\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"title\":null,
+        \"startedAt\":null,\"completedAt\":null,\"updatedAt\":\"2026-11-02T00:00:00Z\",$details}"
+    run(mut db, "INSERT INTO orchestration_v2_projection_turn_items VALUES('t',?,?)", [number(ordinal), text(json)])?
+}
+
+priv fn check_history(path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let chat = Chat.open(path, 5000)?
+    defer chat.close()
+    let shell = raw_field(chat.shell_snapshot(), "snapshot")
+    let entry = elements(raw_field(shell, "threads"))[0].clone()
+    assert field(entry, "title") == "Night sky"
+    assert field(entry, "projectId") == "p"
+    assert field(entry, "status") == "interrupted"
+    assert field(entry, "branch") == "topic"
+    assert field(entry, "worktreePath") == "/demo-topic"
+    assert field(entry, "runtimeMode") == "approval-required"
+    assert raw_field(entry, "pendingRuntimeRequest") == "null"
+    assert raw_field(entry, "activeRunId") == "null"
+    assert raw_field(entry, "titleRegeneration") == "null"
+    assert raw_field(entry, "itemCount") == "3"
+    assert field(elements(raw_field(shell, "projects"))[0], "workspaceRoot") == "/demo"
+    let projection = raw_field(chat.thread_snapshot("t")? ?? "", "projection")
+    let messages = elements(raw_field(projection, "messages"))
+    assert messages.len() == 2 && field(messages[0], "text") == "Telescope"
+    assert raw_field(messages[1], "streaming") == "false"
+    let items = elements(raw_field(projection, "turnItems"))
+    assert items.len() == 3 && field(items[0], "id") == "one"
+    assert field(items[2], "status") == "interrupted"
+    assert raw_field(items[1], "outputOmitted") == "true"
+    let full = chat.turn_item(r#"{"threadId":"t","itemId":"two"}"#)?
+    assert raw_field(raw_field(full, "item"), "output") == r#"{"saved":"result"}"#
+    assert field(elements(raw_field(projection, "runtimeRequests"))[0], "status") == "expired"
+    assert raw_field(elements(raw_field(projection, "providerThreads"))[0], "pendingBackgroundTasks") == "[]"
+    assert chat.take_changes().is_empty()
+    let (ok, search) = chat.search_threads(r#"{"query":"telescope"}"#)?
+    assert ok && search.contains("Telescope")
+    let sent = chat.command("orchestration.dispatchCommand", r#"{"commandId":"continue","type":"message.dispatch","threadId":"t","messageId":"new","text":"Continue here"}"#, 6000)?
+    assert sent.ok
+    let resumed = false
+    for e in sent.effects {
+        if e is .StartTurn { resume_session, driver, .. } {
+            resumed = driver == "codex" && resume_session == "native"
+        }
+    }
+    assert resumed
+}
+
+test "import a live WAL, reopen the shell and chat, then skip a continued chat" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chat-import")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/userdata/attachments")?
+        let id = "t-10000000-1000-4000-8000-100000000000-png"
+        let file = "$dir/userdata/attachments/$id.png"
+        std.sys.write_text(file, "png")?
+        let path = "$dir/core.db"
+        let source = "$dir/userdata/statev2.sqlite"
+        let db = bsqlite.Database.open_rw(source)?
+        defer db.close()
+        let _ = db.exec(HISTORY)?
+        history_item(mut db, "three", 1000003, r#""type":"assistant_message","messageId":"a","text":"Partial answer","status":"running","streaming":true"#)?
+        history_item(mut db, "two", 1000002, r#""type":"dynamic_tool","toolName":"inspect","input":{},"output":{"saved":"result"},"status":"completed""#)?
+        history_item(mut db, "one", 1000001, r#""type":"user_message","createdBy":"user","creationSource":"web","inputIntent":"turn_start","text":"Telescope","attachments":[],"messageId":"u","status":"completed""#)?
+        let before = std.sys.Fs.read(source)?
+        let wal = std.sys.Fs.read("$source-wal")?
+        let shm = std.sys.Fs.read("$source-shm")?
+        let report = import_chats(source, path)?
+        assert report.projects == 1 && report.chats == 1 && report.messages == 2 && report.skipped == 0
+        assert report.attachments == [(file.clone(), id.clone())]
+        check_history(path)?
+        let again = import_chats(source, path)?
+        assert again.attachments == report.attachments
+        assert again.projects == 0 && again.chats == 0 && again.messages == 0 && again.skipped == 1
+        assert before == std.sys.Fs.read(source)?
+        assert wal == std.sys.Fs.read("$source-wal")?
+        assert shm == std.sys.Fs.read("$source-shm")?
+        assert std.sys.Fs.list(dir)?.len() == 2
+        let chat = Chat.open(path, 7000)?
+        defer chat.close()
+        assert (chat.thread_snapshot("t")? ?? "").contains("Continue here")
+    }
+}
+
+test "import refuses legacy or incomplete layouts and rolls a malformed chat back" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/history")?
+        defer db.close()
+        let _ = db.exec("CREATE TABLE projection_threads(thread_id TEXT PRIMARY KEY)")?
+        let .Err(err) = try import_chats("/history", "/core.db") else { fail std.NotFound {} }
+        assert err.message.contains("statev2.sqlite")
+        assert !std.sys.Fs.exists("/core.db")?
+        let _ = db.exec(HISTORY)?
+        let _ = db.exec("INSERT INTO orchestration_v2_projection_turn_items VALUES('t',1,'{broken')")?
+        assert (try import_chats("/history", "/core.db")).is_err()
+        let target = bsqlite.Database.open("/core.db")?
+        defer target.close()
+        assert column(mut target, "SELECT id FROM thread", [])?.is_empty()
+        assert column(mut target, "SELECT key FROM entity", [])?.is_empty()
+        assert column(mut target, "SELECT attachment FROM attachment_ref", [])?.is_empty()
+        assert column(mut target, "SELECT doc_key FROM search_doc", [])?.is_empty()
+    }
+}
+
+test "import keeps archived chats out of the active list and ends queued runs without attempts" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/statev2.sqlite")?
+        defer db.close()
+        let _ = db.exec(HISTORY)?
+        let _ = db.exec(r#"UPDATE orchestration_v2_projection_threads
+          SET payload_json=replace(payload_json, '"archivedAt":null', '"archivedAt":"2026-11-03T00:00:00Z"');
+          INSERT INTO orchestration_v2_projection_runs VALUES('t',2,'{
+            "id":"queued","threadId":"t","ordinal":2,"providerInstanceId":"codex",
+            "modelSelection":{"instanceId":"codex","model":"gpt-test"},"providerThreadId":null,
+            "userMessageId":"u","rootNodeId":null,"activeAttemptId":null,"status":"queued","queueHeld":true,
+            "queuePosition":1,"requestedAt":"2026-11-02T00:00:00Z","startedAt":null,
+            "completedAt":null,"checkpointId":null,"contextHandoffId":null
+          }')"#)?
+        let r = import_chats("/statev2.sqlite", "/core.db")?
+        assert r.chats == 1
+        let chat = Chat.open("/core.db", 8000)?
+        defer chat.close()
+        assert !chat.shell_snapshot().contains("Night sky")
+        let archived = elements(raw_field(chat.archived_snapshot(), "threads"))
+        assert archived.len() == 1
+        assert field(archived[0], "archivedAt") == "2026-11-03T00:00:00Z"
+        assert field(archived[0], "status") == "interrupted"
+        let p = raw_field(chat.thread_snapshot("t")? ?? "", "projection")
+        let runs = elements(raw_field(p, "runs"))
+        assert runs.len() == 2 && field(runs[1], "status") == "interrupted"
+        assert raw_field(runs[1], "queuePosition") == "null"
+        assert !runs[1].contains("queueHeld")
+        assert chat.take_changes().is_empty()
+    }
+}

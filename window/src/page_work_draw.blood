@@ -1,0 +1,327 @@
+/// Drawing for the Pull requests and issues list, shared badges and markdown helper.
+namespace window
+
+const WORK_ROW_H: f32 = 58.0
+const WORK_FILTERS_H: f32 = 122.0
+
+fn wrgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn work_main_w(s: State) -> f32 { std.num.max(s.w - SIDE - 1.0, 400.0) }
+fn work_body_w(s: State) -> f32 { std.num.clamp(work_main_w(s) - 48.0, 320.0, 960.0) }
+fn work_list_h(s: State) -> f32 { std.num.max(s.h - HEAD - s.note_h() - WORK_FILTERS_H, 120.0) }
+fn work_diff_h(s: State) -> f32 { std.num.max(s.h - HEAD - s.note_h() - 196.0, 140.0) }
+
+fn draw_work(s: State, l: Looks, mut v: ui.View<Msg>) {
+    v.col("work", ui.Box { h: .Fill }) { mut v =>
+        match s.pages.work.view {
+            .List => draw_work_list(s, l, mut v)
+            .PrDetail => draw_pr_detail(s, l, mut v)
+            .IssueDetail => draw_issue_detail(s, l, mut v)
+            .NewIssue => draw_new_issue(s, l, mut v)
+        }
+    }
+}
+
+priv fn draw_work_list(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    let edge = v.style(ui.Style { bg: .Some(wrgb(0x2a2a31)) })
+    let field_look = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        color: .Some(wrgb(0xfafafa)),
+        caret_ink: .Some(wrgb(0xfafafa)),
+        bg: .Some(wrgb(0x121216)),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(wrgb(0x3a3a43)),
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    // Row 1: tabs, projects, refresh, new issue
+    v.row("tabs", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 6.0 }) { mut v =>
+        v.button_styled("tab_pr", "Pull requests", if w.tab == .Prs { l.button } else { l.chip }, .WorkAct(.Tab(.Prs)))
+        v.button_styled("tab_iss", "Issues", if w.tab == .Issues { l.button } else { l.chip }, .WorkAct(.Tab(.Issues)))
+        v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: edge })
+        v.button_styled("proj_all", "All projects", if w.project.is_empty() { l.button } else { l.chip }, .WorkAct(.Project("")))
+        for p in 0..std.num.min(s.projects.len(), 5) {
+            let pid = s.projects[p].id.clone()
+            let on = w.project == pid
+            v.button_styled("proj_$p", s.projects[p].title.clone(), if on { l.button } else { l.chip }, .WorkAct(.Project(pid)))
+        }
+        v.space()
+        if w.tab == .Issues {
+            v.button_styled("new_iss", "New issue", l.main_button, .WorkAct(.OpenNewIssue))
+        }
+        v.button_styled("refresh", if w.loading_list { "Loading..." } else { "Refresh" }, l.chip, .WorkAct(.Refresh))
+    }
+    // Row 2: state and involvement filters
+    v.row("filters", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 4.0 }) { mut v =>
+        if w.tab == .Prs {
+            v.button_styled("st_open", "Open", if w.pr_state == .Open { l.button } else { l.chip }, .WorkAct(.PrState(.Open)))
+            v.button_styled("st_closed", "Closed", if w.pr_state == .Closed { l.button } else { l.chip }, .WorkAct(.PrState(.Closed)))
+            v.button_styled("st_merged", "Merged", if w.pr_state == .Merged { l.button } else { l.chip }, .WorkAct(.PrState(.Merged)))
+            v.button_styled("st_all", "All", if w.pr_state == .All { l.button } else { l.chip }, .WorkAct(.PrState(.All)))
+            v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: edge })
+            v.button_styled("who_all", "Anyone", if w.pr_who == .All { l.button } else { l.chip }, .WorkAct(.PrWho(.All)))
+            v.button_styled("who_mine", "Mine", if w.pr_who == .Mine { l.button } else { l.chip }, .WorkAct(.PrWho(.Mine)))
+            v.button_styled("who_rev", "Asked to review", if w.pr_who == .Review { l.button } else { l.chip }, .WorkAct(.PrWho(.Review)))
+        } else {
+            v.button_styled("ist_open", "Open", if w.issue_state == .Open { l.button } else { l.chip }, .WorkAct(.IssueState(.Open)))
+            v.button_styled("ist_closed", "Closed", if w.issue_state == .Closed { l.button } else { l.chip }, .WorkAct(.IssueState(.Closed)))
+            v.button_styled("ist_all", "All", if w.issue_state == .All { l.button } else { l.chip }, .WorkAct(.IssueState(.All)))
+            v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: edge })
+            v.button_styled("iwho_all", "Anyone", if w.issue_who == .All { l.button } else { l.chip }, .WorkAct(.IssueWho(.All)))
+            v.button_styled("iwho_mine", "Mine", if w.issue_who == .Mine { l.button } else { l.chip }, .WorkAct(.IssueWho(.Mine)))
+            v.button_styled("iwho_asgn", "Assigned", if w.issue_who == .Assigned { l.button } else { l.chip }, .WorkAct(.IssueWho(.Assigned)))
+        }
+    }
+    // Row 3: search box
+    v.row("search", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), gap: 6.0 }) { mut v =>
+        v.field("q", if w.tab == .Prs { "Search pull requests" } else { "Search issues" }, w.search, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look }, { move t => Msg.WorkAct(.SearchText(move t)) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .WorkAct(.RunSearch))
+        v.button_styled("go", "Search", l.button, .WorkAct(.RunSearch))
+        if !w.search.is_empty() || !w.search_applied.is_empty() {
+            v.button_styled("clr", "Clear", l.chip, .WorkAct(.ClearSearch))
+        }
+    }
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+    if !w.list_err.is_empty() {
+        let err_box = v.style(ui.Style { bg: .Some(wrgb(0x3a1d1f)), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+        v.row("err", ui.Box { pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            v.row("box", ui.Box { h: .Fixed(34.0), align: .Center, style: err_box, w: .Fill }) { mut v =>
+                v.text_box("t", w.list_err.clone(), .Fill, .Fixed(18.0), l.body)
+            }
+        }
+    }
+    let count = if w.tab == .Prs { w.prs.len() } else { w.issues.len() }
+    if count == 0 {
+        v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), gap: 6.0 }) { mut v =>
+            let msg = if w.loading_list { "Loading..." }
+                else if w.tab == .Prs { "No pull requests match these filters." }
+                else { "No issues match these filters." }
+            v.text("t", msg, l.small)
+        }
+        return
+    }
+    let high = work_list_h(s)
+    let first: u64 = (w.list_scroll / WORK_ROW_H).to_u64()
+    if first > count { first = count }
+    let vis: u64 = (high / WORK_ROW_H).to_u64() + 2
+    let end = std.num.min(first + vis, count)
+    let top = first.to_f32() * WORK_ROW_H - w.list_scroll
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("see", ui.Box { h: .Fixed(high), style: clip }) { mut v =>
+        let at = ui.ListAt { first, end, anchor: first, top, sticky: .None, count }
+        v.list("rows", ui.Box { h: .Fixed(high) }, at) { mut v =>
+            if w.tab == .Prs {
+                for i in first..end { draw_pr_row(s, i, l, mut v) }
+            } else {
+                for i in first..end { draw_issue_row(s, i, l, mut v) }
+            }
+        }
+        let tall = count.to_f32() * WORK_ROW_H
+        if tall > high + 1.0 {
+            let long = std.num.max(high * high / tall, 30.0)
+            let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.28)), radius: 3.0 })
+            v.col("bar", ui.Box { pad: ui.Insets { left: work_main_w(s) - 9.0, top: w.list_scroll / (tall - high) * (high - long) } }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(long), style: thumb })
+            }
+        }
+        v.rect("floor", ui.Box { h: .Fixed(0.0) })
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.WorkAct(.PressList { y: e.y }))
+            .Wheel { dy, .. } => .Send(.WorkAct(.RollList(dy)))
+            _ => .Pass
+        }
+    }
+    if w.loading_more {
+        v.row("more", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+            v.text("t", "Loading more...", l.small)
+        }
+    }
+}
+
+priv fn draw_pr_row(s: State, i: u64, l: Looks, mut v: ui.View<Msg>) {
+    let p = s.pages.work.prs[i]
+    let narrow = work_main_w(s) < 820.0
+    let row_look = v.style(ui.Style { bg: .Some(wrgb(0x0e0e11)), hover_bg: .Some(wrgb(0x18181f)), pad: ui.Insets.xy(16.0, 6.0) })
+    let line = v.style(ui.Style { bg: .Some(wrgb(0x1e1e25)) })
+    v.col_ix(i, ui.Box { h: .Fixed(WORK_ROW_H) }) { mut v =>
+        v.col("item", ui.Box { h: .Fixed(WORK_ROW_H - 1.0), style: row_look, justify: .Center, gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                draw_state_badge(p.state, p.draft, mut v)
+                v.text("num", "#${p.number}", l.small)
+                v.text_box("title", p.title.clone(), .Fill, .Fixed(18.0), l.title)
+                if !p.checks_state.is_empty() { draw_checks_badge(p.checks_state, mut v) }
+                if !p.review_decision.is_empty() && !narrow { draw_review_badge(p.review_decision, mut v) }
+                if p.adds > 0 || p.dels > 0 {
+                    let add_look = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(ink_color(.Add)) })
+                    let del_look = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(ink_color(.Cut)) })
+                    v.text("adds", "+${p.adds}", add_look)
+                    v.text("dels", "-${p.dels}", del_look)
+                }
+            }
+            v.row("meta", ui.Box { h: .Fixed(18.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("repo", p.repository.clone(), l.small)
+                if !p.author.is_empty() { v.text("auth", "by ${p.author}", l.small) }
+                let age = age_of(p.updated_at, s.pages.work.observed_ms)
+                if !age.is_empty() { v.text("age", age, l.small) }
+                if narrow && !p.review_decision.is_empty() { draw_review_badge(p.review_decision, mut v) }
+                let show_labels = std.num.min(p.labels.len(), if narrow { 2 } else { 4 })
+                for k in 0..show_labels { draw_label_pill(p.labels[k], k, mut v) }
+            }
+        }
+        v.rect("sep", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+priv fn draw_issue_row(s: State, i: u64, l: Looks, mut v: ui.View<Msg>) {
+    let iss = s.pages.work.issues[i]
+    let narrow = work_main_w(s) < 820.0
+    let row_look = v.style(ui.Style { bg: .Some(wrgb(0x0e0e11)), hover_bg: .Some(wrgb(0x18181f)), pad: ui.Insets.xy(16.0, 6.0) })
+    let line = v.style(ui.Style { bg: .Some(wrgb(0x1e1e25)) })
+    v.col_ix(i, ui.Box { h: .Fixed(WORK_ROW_H) }) { mut v =>
+        v.col("item", ui.Box { h: .Fixed(WORK_ROW_H - 1.0), style: row_look, justify: .Center, gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                draw_state_badge(iss.state_cat, false, mut v)
+                v.text("num", iss.display_key.clone(), l.small)
+                v.text_box("title", iss.title.clone(), .Fill, .Fixed(18.0), l.title)
+                if iss.comment_count > 0 { v.text("cm", if iss.comment_count == 1 { "1 comment" } else { "${iss.comment_count} comments" }, l.small) }
+            }
+            v.row("meta", ui.Box { h: .Fixed(18.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("repo", iss.scope.clone(), l.small)
+                if !iss.author.is_empty() { v.text("auth", "by ${iss.author}", l.small) }
+                if iss.assignees.len() > 0 && !narrow { v.text("asgn", "assigned ${std.text.join(iss.assignees, ", ")}", l.small) }
+                let age = age_of(iss.updated_at, s.pages.work.observed_ms)
+                if !age.is_empty() { v.text("age", age, l.small) }
+                let show_labels = std.num.min(iss.labels.len(), if narrow { 2 } else { 4 })
+                for k in 0..show_labels { draw_label_pill(iss.labels[k], k, mut v) }
+            }
+        }
+        v.rect("sep", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+fn draw_state_badge(state: view str, draft: bool, mut v: ui.View<Msg>) {
+    let (label, bg, fg) = if draft && state == "open" { ("Draft", 0x2a2a31u32, 0xa1a1aau32) }
+        else if state == "merged" { ("Merged", 0x3b2458u32, 0xc4b5fdu32) }
+        else if state == "closed" { ("Closed", 0x3a1d1fu32, 0xf87171u32) }
+        else { ("Open", 0x163222u32, 0x4ade80u32) }
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(wrgb(fg)), bg: .Some(wrgb(bg)), radius: 6.0, pad: ui.Insets.xy(7.0, 2.0) })
+    v.text("st", label, st)
+}
+
+fn draw_checks_badge(state: view str, mut v: ui.View<Msg>) {
+    let (label, bg, fg) = match state {
+        "passing" | "success" => ("Checks pass", 0x163222u32, 0x4ade80u32)
+        "failing" | "failure" | "cancelled" | "action-required" => ("Checks fail", 0x3a1d1fu32, 0xf87171u32)
+        "skipped" | "neutral" => ("Skipped", 0x25252cu32, 0xa1a1aau32)
+        _ => ("Pending", 0x3a2f15u32, 0xfbbf24u32)
+    }
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(wrgb(fg)), bg: .Some(wrgb(bg)), radius: 6.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.text("ck", label, st)
+}
+
+fn draw_review_badge(decision: view str, mut v: ui.View<Msg>) {
+    let (label, fg) = match decision {
+        "approved" | "APPROVED" => ("Approved", 0x4ade80u32)
+        "changes-requested" | "CHANGES_REQUESTED" => ("Changes requested", 0xf87171u32)
+        "review-required" | "REVIEW_REQUIRED" => ("Review needed", 0xfbbf24u32)
+        "COMMENTED" => ("Commented", 0xa1a1aau32)
+        _ => (decision.to_owned(), 0xa1a1aau32)
+    }
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(wrgb(fg)), bg: .Some(wrgb(0x22222a)), radius: 6.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.text("rv", label, st)
+}
+
+fn draw_label_pill(lbl: WorkLabel, idx: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(label_fg(lbl.color)), bg: .Some(label_color(lbl.color)), radius: 6.0, pad: ui.Insets.xy(6.0, 1.0) })
+    v.text("lbl_$idx", lbl.name.clone(), st)
+}
+
+fn draw_work_feedback(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let w = s.pages.work
+    if !w.action_busy.is_empty() {
+        let box = v.style(ui.Style { bg: .Some(wrgb(0x1f2a40)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
+        v.row("busy", ui.Box { h: .Fixed(30.0), align: .Center, style: box }) { mut v =>
+            v.text("t", w.action_busy.clone(), l.body)
+        }
+    } else if !w.action_err.is_empty() {
+        let box = v.style(ui.Style { bg: .Some(wrgb(0x3a1d1f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
+        v.row("err", ui.Box { h: .Fixed(30.0), align: .Center, style: box }) { mut v =>
+            v.text_box("t", w.action_err.clone(), .Fill, .Fixed(18.0), l.body)
+        }
+    } else if !w.action_ok.is_empty() {
+        let box = v.style(ui.Style { bg: .Some(wrgb(0x163222)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
+        v.row("ok", ui.Box { h: .Fixed(30.0), align: .Center, style: box }) { mut v =>
+            v.text("t", w.action_ok.clone(), l.body)
+        }
+    }
+}
+
+fn draw_work_confirm(confirm: WorkConfirm, pr_num: u64, iss_key: view str, l: Looks, mut v: ui.View<Msg>) {
+    let prompt = match confirm {
+        .Merge(method) => "Merge PR #$pr_num using $method?"
+        .ClosePr => "Close pull request #$pr_num?"
+        .ReopenPr => "Reopen pull request #$pr_num?"
+        .CloseIssue => "Close issue $iss_key?"
+        .ReopenIssue => "Reopen issue $iss_key?"
+        .None => return
+    }
+    let box = v.style(ui.Style { bg: .Some(wrgb(0x2a2415)), border_w: 1.0, border: .Some(wrgb(0x806520)), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.row("confirm", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+        v.text_box("t", prompt, .Fill, .Fixed(18.0), l.body)
+        v.button_styled("yes", "Confirm", l.main_button, .WorkAct(.DoConfirm))
+        v.button_styled("no", "Cancel", l.button, .WorkAct(.CancelConfirm))
+    }
+}
+
+fn draw_linked_chats(linked: Vec<LinkedChat>, l: Looks, mut v: ui.View<Msg>) {
+    if linked.len() == 0 { return }
+    v.col("linked", ui.Box { gap: 6.0 }) { mut v =>
+        v.text("h", "Linked chats", l.small)
+        v.row("list", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..linked.len() {
+                let title = if linked[i].title.is_empty() { linked[i].id.clone() } else { linked[i].title.clone() }
+                let id = linked[i].id.clone()
+                v.button_styled("chat_$i", title, l.button, .WorkAct(.OpenChat(id)))
+            }
+        }
+    }
+}
+
+/// Paints a `Laid` block produced by `lay_reply` (markdown description or comment).
+fn draw_laid_block(id: view str, laid: Laid, width: f32, mut v: ui.View<Msg>) {
+    if laid.h <= 0.0 { return }
+    v.stack(id, ui.Box { w: .Fixed(width), h: .Fixed(laid.h) }) { mut v =>
+        for p in laid.plates {
+            let at = ui.Rect.new(p.x, p.y, p.w, p.h)
+            let _ = v.paint_rect(match p.kind {
+                .Code => ui.PaintRect { at, fill: wrgb(0x16161b), radius: 10.0, border_w: 1.0, border_color: wrgb(0x2a2a31) }
+                .Bubble => ui.PaintRect { at, fill: wrgb(0x26262d), radius: 16.0 }
+                .Chip => ui.PaintRect { at, fill: wrgb(0x26262d), radius: 5.0 }
+                .Bar => ui.PaintRect { at, fill: wrgb(0x3a3a43), radius: 1.5 }
+                .Row => ui.PaintRect { at, fill: wrgb(0x52525b) }
+                .Rule => ui.PaintRect { at, fill: wrgb(0x2a2a31) }
+            })
+        }
+        for line in laid.lines {
+            for run in line.runs {
+                let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(run.x, line.y, run.w + 12.0, line.h), color: ink_color(run.ink), font: font_of(run.ink) })
+            }
+        }
+        v.on_input { move e =>
+            if e.kind is .Down { .. } {
+                for l in laid.lines {
+                    if e.y < l.y || e.y > l.y + l.h { continue }
+                    for run in l.runs {
+                        if e.x >= run.x && e.x <= run.x + run.w && (run.link.starts_with("http://") || run.link.starts_with("https://")) {
+                            return .Send(.WorkAct(.OpenUrl(run.link.clone())))
+                        }
+                    }
+                }
+            }
+            .Pass
+        }
+    }
+}

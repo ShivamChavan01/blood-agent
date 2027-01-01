@@ -1,0 +1,508 @@
+/// Terminals of each chat: tabs, the emulator pane, and the requests that keep a shell alive
+/// in the core. Drawing lives in `term_draw`. The emulator is Blood's `ui.terminal` pane.
+namespace window
+
+const META: u64 = 2
+const TERM_MIN: f32 = 140.0
+const TERM_DEFAULT: f32 = 280.0
+const TERM_TAB: f32 = 32.0
+const TERM_GRIP: f32 = 5.0
+const TERM_FONT: f32 = 13.0
+const TERM_SCROLLBACK: u64 = 4_000
+const TERM_WRITE_MAX: u64 = 65_536
+/// How long the loop may rest when nothing in the terminal blinks, in milliseconds.
+const TERM_REST: u64 = 1_000
+
+/// One shell, kept while the window lives. The core keeps the process after we leave.
+struct Pane {
+    thread: str,
+    id: str,
+    attach: u64 = 0,
+    pane: ui.terminal.PaneState,
+    cols: u64 = 80,
+    rows: u64 = 24,
+    ready: bool = false,
+    label: str = "",
+    running: bool = false,
+}
+
+/// Drawer state of one chat: whether it is open, how tall, and which tabs it has.
+struct ChatTerm {
+    thread: str,
+    open: bool = false,
+    height: f32 = TERM_DEFAULT,
+    ids: Vec<str> = [],
+    active: str = "",
+}
+
+fn pane_key(thread: view str, id: view str) -> str { "$thread/$id" }
+
+fn fresh_pane(rows: u64, cols: u64) -> ui.terminal.PaneState {
+    ui.terminal.PaneState.with_scrollback(rows, cols, .Dark, TERM_SCROLLBACK, ui.terminal.HostPlatform.current())
+}
+
+fn State.metrics_of(s: State) -> ui.terminal.CellMetrics {
+    let m = ui.terminal.CellMetrics.default_mono()
+    if s.ruler.mono > 0.0 { m.cell_w = s.ruler.mono }
+    m.cell_h = 18.0
+    m
+}
+
+fn State.drawer_open(s: State) -> bool {
+    if s.chat_term() is .Some(i) { return s.terms[i].open }
+    false
+}
+
+fn State.term_h(s: State) -> f32 {
+    if !s.drawer_open() { return 0.0 }
+    if s.chat_term() is .Some(i) { return s.terms[i].height }
+    0.0
+}
+
+fn State.chat_term(s: State) -> Option<u64> {
+    if s.open.is_empty() { return .None }
+    for i in 0..s.terms.len() { if s.terms[i].thread == s.open { return .Some(i) } }
+    .None
+}
+
+fn State.ensure_term(mut s: State) -> u64 {
+    if s.chat_term() is .Some(i) { return i }
+    s.terms.push(ChatTerm { thread: s.open.clone() })
+    s.terms.len() - 1
+}
+
+fn State.pane_at(s: State, thread: view str, id: view str) -> Option<u64> {
+    for i in 0..s.panes.len() { if s.panes[i].thread == thread && s.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn State.active_pane(s: State) -> Option<u64> {
+    let .Some(t) = s.chat_term() else { return .None }
+    if s.terms[t].active.is_empty() { return .None }
+    s.pane_at(s.open, s.terms[t].active)
+}
+
+fn State.term_running(s: State, thread: view str) -> bool {
+    for p in s.panes { if p.thread == thread && p.running { return true } }
+    false
+}
+
+fn real_dir(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return path.clone() }
+    (try { std.path.resolve(path)? }).ok() ?? path
+}
+
+fn State.cwd_of(s: State) -> (str, str) needs { std.sys.Fs } {
+    let worktree = ""
+    let project = ""
+    if s.current() is .Some(i) {
+        worktree = s.chats[i].worktree.clone()
+        project = s.chats[i].project.clone()
+    }
+    let root = ""
+    for p in s.projects { if p.id == project { root = p.root.clone() } }
+    if !worktree.is_empty() { (real_dir(worktree.clone()), real_dir(worktree)) } else { (real_dir(root), "") }
+}
+
+fn State.grid_of(s: State) -> (u64, u64) {
+    let m = s.metrics_of()
+    let w = s.main_w()
+    let h = std.num.max(s.term_h() - TERM_TAB - TERM_GRIP, 18.0)
+    let g = m.grid_for(w, h)
+    (g.rows, g.cols)
+}
+
+priv fn State.ensure_pane(mut s: State, thread: str, id: str) -> u64 {
+    if s.pane_at(thread, id) is .Some(i) { return i }
+    let (rows, cols) = s.grid_of()
+    let pane = fresh_pane(rows, cols)
+    pane.set_metrics(s.metrics_of(), TERM_FONT)
+    s.panes.push(Pane { thread: thread.clone(), id: id.clone(), pane, cols, rows, label: id.clone() })
+    s.panes.len() - 1
+}
+
+priv fn State.attach_pane(mut s: State, i: u64) needs { std.sys.Fs } {
+    if s.lost || s.panes[i].attach != 0 { return }
+    let (cwd, worktree) = s.cwd_of()
+    if cwd.is_empty() { return }
+    // A pane made while the drawer was closed still has the size of a closed drawer.
+    let (rows, cols) = s.grid_of()
+    s.panes[i].rows = rows
+    s.panes[i].cols = cols
+    let wt = if worktree.is_empty() { "" } else { ",\"worktreePath\":${std.json.encode(worktree)}" }
+    let payload = "{\"threadId\":${std.json.encode(s.panes[i].thread)},\"terminalId\":${std.json.encode(s.panes[i].id)},\"cwd\":${std.json.encode(cwd)}$wt,\"cols\":$cols,\"rows\":$rows,\"restartIfNotRunning\":true}"
+    s.panes[i].attach = s.order("terminal.attach", payload)
+}
+
+priv fn State.detach_pane(mut s: State, i: u64) {
+    if s.panes[i].attach != 0 {
+        s.out.push("{\"_tag\":\"Interrupt\",\"requestId\":${s.panes[i].attach}}")
+        s.panes[i].attach = 0
+    }
+}
+
+/// Opens the drawer of the current chat, starting a shell if it has none.
+fn State.show_term(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.open.is_empty() { s.note = "Open a chat to use a terminal."; return }
+    let t = s.ensure_term()
+    s.terms[t].open = true
+    if s.terms[t].ids.len() == 0 { s.add_term() } else { s.attach_open() }
+    s.term_focus = true
+    s.ready = false
+    s.fit_term()
+    s.settle()
+}
+
+fn State.hide_term(mut s: State) {
+    if s.chat_term() is .Some(i) { s.terms[i].open = false }
+    s.term_focus = false
+    s.term_drag = false
+    s.ready = true
+    s.settle()
+}
+
+fn State.toggle_term(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.drawer_open() { s.hide_term() } else { s.show_term() }
+}
+
+fn State.attach_open(mut s: State) needs { std.sys.Fs } {
+    let .Some(t) = s.chat_term() else { return }
+    let ids = s.terms[t].ids.clone()
+    if s.terms[t].active.is_empty() && ids.len() > 0 { s.terms[t].active = ids[0].clone() }
+    for id in ids {
+        let i = s.ensure_pane(s.open.clone(), id)
+        s.attach_pane(i)
+    }
+}
+
+fn State.add_term(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.open.is_empty() { return }
+    let t = s.ensure_term()
+    s.terms[t].open = true
+    let id = next_term_id(s.terms[t].ids)
+    s.terms[t].ids.push(id.clone())
+    s.terms[t].active = id.clone()
+    let i = s.ensure_pane(s.open.clone(), id)
+    s.attach_pane(i)
+    s.term_focus = true
+    s.fit_term()
+}
+
+fn next_term_id(ids: Vec<str>) -> str {
+    let n: u64 = 1
+    loop {
+        let id = "term-$n"
+        if !ids.contains(id) { return id }
+        n += 1
+    }
+}
+
+fn State.pick_term(mut s: State, id: str) {
+    let t = s.ensure_term()
+    if !s.terms[t].ids.contains(id) { return }
+    s.terms[t].active = id.clone()
+    s.term_focus = true
+}
+
+fn State.cycle_term(mut s: State, dir: i64) {
+    let .Some(t) = s.chat_term() else { return }
+    let n = s.terms[t].ids.len()
+    if n == 0 { return }
+    let at: u64 = 0
+    for i in 0..n { if s.terms[t].ids[i] == s.terms[t].active { at = i } }
+    let next = if dir < 0 { if at == 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
+    s.terms[t].active = s.terms[t].ids[next].clone()
+}
+
+/// Closes one tab and asks the core to drop the shell and its history.
+fn State.close_term(mut s: State, id: str) {
+    let .Some(t) = s.chat_term() else { return }
+    if s.pane_at(s.open, id) is .Some(i) {
+        s.detach_pane(i)
+        let _ = try s.panes.remove(i)
+    }
+    s.terms[t].ids.retain { x => x != id }
+    let payload = "{\"threadId\":${std.json.encode(s.open)},\"terminalId\":${std.json.encode(id)},\"deleteHistory\":true}"
+    let _ = s.order("terminal.close", payload)
+    if s.terms[t].ids.len() == 0 {
+        s.terms[t].active = ""
+        s.hide_term()
+        return
+    }
+    if s.terms[t].active == id { s.terms[t].active = s.terms[t].ids[0].clone() }
+}
+
+/// Gives every terminal of the open chat the size of the drawer.
+fn State.fit_term(mut s: State) needs { ui.WindowHost } {
+    if !s.drawer_open() { return }
+    let (rows, cols) = s.grid_of()
+    for i in 0..s.panes.len() {
+        if s.panes[i].thread != s.open || (s.panes[i].rows == rows && s.panes[i].cols == cols) { continue }
+        s.panes[i].rows = rows
+        s.panes[i].cols = cols
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.panes[i].pane.set_metrics(s.metrics_of(), TERM_FONT)
+        s.panes[i].pane.handle_input(.Resize { width_pt: s.main_w(), height_pt: std.num.max(s.term_h() - TERM_TAB - TERM_GRIP, 18.0) }, s.now, mut actions)
+        s.take_actions(i, move actions)
+    }
+}
+
+/// Moves the cursor's blink on. Says whether the screen changed, and how long it can rest now.
+fn State.tick_term(mut s: State) -> (bool, u64) needs { ui.WindowHost } {
+    if !s.drawer_open() { return (false, TERM_REST) }
+    let .Some(i) = s.active_pane() else { return (false, TERM_REST) }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let changed = s.panes[i].pane.next_tick_deadline_ns(s.now) is .Some(at) && at <= s.now
+    s.panes[i].pane.tick(s.now, mut actions)
+    if s.panes[i].pane.has_pending_snapshot() { s.panes[i].pane.flush_snapshot() }
+    s.take_actions(i, move actions)
+    let rest = if s.panes[i].pane.next_tick_deadline_ns(s.now) is .Some(at) { if at > s.now { (at - s.now) / 1_000_000 + 1 } else { 1 } } else { TERM_REST }
+    (changed, std.num.min(std.num.max(rest, 16), TERM_REST))
+}
+
+priv fn State.take_actions(mut s: State, i: u64, move actions: Vec<ui.terminal.PaneAction>) needs { ui.WindowHost } {
+    for a in move actions {
+        match move a {
+            .SendBytes(bytes) => s.write_term(i, std.text.from_utf8_lossy(bytes.view_of()), false)
+            .ResizePty { size, .. } => {
+                s.panes[i].rows = size.rows
+                s.panes[i].cols = size.cols
+                if s.panes[i].attach != 0 {
+                    let payload = "{\"threadId\":${std.json.encode(s.panes[i].thread)},\"terminalId\":${std.json.encode(s.panes[i].id)},\"cols\":${size.cols},\"rows\":${size.rows}}"
+                    let _ = s.order("terminal.resize", payload)
+                }
+            }
+            .CopyText(text) => { if !text.is_empty() { let _ = ui.engine.host_clipboard_write(s.ruler.host, text) } }
+            .OpenLink(target) => match target {
+                .Url(url) => s.out.push("$OPEN$url")
+                .File { path, .. } => s.out.push("$OPEN$path")
+            }
+            .RequestPaste => {
+                if ui.engine.host_clipboard_read(s.ruler.host) is .Some(text) {
+                    let more: Vec<ui.terminal.PaneAction> = []
+                    s.panes[i].pane.handle_input(.Paste(text), s.now, mut more)
+                    s.take_actions(i, move more)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn State.write_term(mut s: State, i: u64, data: str, reply: bool) {
+    if data.is_empty() || s.panes[i].attach == 0 { return }
+    let from: u64 = 0
+    while from < data.len() {
+        let to = std.num.min(from + TERM_WRITE_MAX, data.len())
+        while to < data.len() && !data.is_char_boundary(to) { to -= 1 }
+        if to <= from { to = data.len() }
+        let chunk = data[from..to]
+        let extra = if reply { ",\"reply\":true" } else { "" }
+        let payload = "{\"threadId\":${std.json.encode(s.panes[i].thread)},\"terminalId\":${std.json.encode(s.panes[i].id)},\"data\":${std.json.encode(chunk)}$extra}"
+        let _ = s.order("terminal.write", payload)
+        from = to
+    }
+}
+
+fn State.feed_term(mut s: State, of: u64, data: str) needs { ui.WindowHost } {
+    for i in 0..s.panes.len() {
+        if s.panes[i].attach != of { continue }
+        let bytes = std.bytes.of_str(data)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.panes[i].pane.feed_deferred(bytes.view_of(), s.now, mut actions)
+        s.panes[i].pane.flush_snapshot()
+        s.take_actions(i, move actions)
+        return
+    }
+}
+
+fn State.reset_pane(mut s: State, i: u64, history: str, rows: u64, cols: u64) needs { ui.WindowHost } {
+    let r = if rows == 0 { s.panes[i].rows } else { rows }
+    let c = if cols == 0 { s.panes[i].cols } else { cols }
+    s.panes[i].rows = r
+    s.panes[i].cols = c
+    s.panes[i].pane = fresh_pane(r, c)
+    s.panes[i].pane.set_metrics(s.metrics_of(), TERM_FONT)
+    s.panes[i].ready = true
+    if !history.is_empty() {
+        let bytes = std.bytes.of_str(history)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.panes[i].pane.feed(bytes.view_of(), s.now, mut actions)
+        s.take_actions(i, move actions)
+    }
+}
+
+fn State.take_term(mut s: State, move n: News) -> bool needs { ui.WindowHost } {
+    match move n {
+        .TermMeta { list } => {
+            for t in list { s.note_meta(t) }
+            true
+        }
+        .TermGone { thread, id } => {
+            if s.pane_at(thread, id) is .Some(i) {
+                s.panes[i].attach = 0
+                s.panes[i].running = false
+            }
+            for t in 0..s.terms.len() {
+                if s.terms[t].thread != thread { continue }
+                s.terms[t].ids.retain { x => x != id }
+                if s.terms[t].active == id { s.terms[t].active = if s.terms[t].ids.len() > 0 { s.terms[t].ids[0].clone() } else { "" } }
+            }
+            s.tidy()
+            true
+        }
+        .TermSnap { of, thread, id, history, rows, cols, label, running } => {
+            let i = s.ensure_pane(thread.clone(), id.clone())
+            s.panes[i].attach = of
+            s.panes[i].label = if label.is_empty() { id.clone() } else { label }
+            s.panes[i].running = running
+            s.reset_pane(i, history, rows, cols)
+            s.fit_term()
+            s.remember_tab(thread, id)
+            s.tidy()
+            true
+        }
+        .TermOut { of, data } => { s.feed_term(of, data); true }
+        .TermLive { of, label, running, .. } => {
+            for i in 0..s.panes.len() {
+                if s.panes[i].attach != of { continue }
+                if !label.is_empty() { s.panes[i].label = label }
+                s.panes[i].running = running
+                s.tidy()
+                return true
+            }
+            true
+        }
+        .TermErr { of, why } => {
+            for i in 0..s.panes.len() {
+                if s.panes[i].attach != of { continue }
+                let note = "\r\n[terminal] $why\r\n"
+                let bytes = std.bytes.of_str(note)
+                let actions: Vec<ui.terminal.PaneAction> = []
+                s.panes[i].pane.feed(bytes.view_of(), s.now, mut actions)
+                s.take_actions(i, move actions)
+                return true
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn State.note_meta(mut s: State, t: TermNote) needs { ui.WindowHost } {
+    s.remember_tab(t.thread.clone(), t.id.clone())
+    let i = s.ensure_pane(t.thread, t.id)
+    s.panes[i].running = t.running
+    if !t.label.is_empty() { s.panes[i].label = t.label.clone() }
+    s.tidy()
+}
+
+priv fn State.remember_tab(mut s: State, thread: str, id: str) {
+    let at = s.terms.len()
+    for i in 0..s.terms.len() { if s.terms[i].thread == thread { at = i; break } }
+    if at == s.terms.len() { s.terms.push(ChatTerm { thread: thread.clone() }) }
+    if !s.terms[at].ids.contains(id) { s.terms[at].ids.push(id.clone()) }
+    if s.terms[at].active.is_empty() { s.terms[at].active = id.clone() }
+}
+
+fn State.term_input(mut s: State, input: ui.terminal.PaneInput) needs { ui.WindowHost } {
+    let .Some(i) = s.active_pane() else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.panes[i].pane.handle_input(input, s.now, mut actions)
+    s.take_actions(i, move actions)
+}
+
+fn key_mods(mods: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods { shift: mods.shift, alt: mods.opt, ctrl: mods.ctrl || mods.cmd, super_key: false }
+}
+
+fn key_of(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32))
+        .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        _ => .None,
+    }
+}
+
+/// Keys that close or switch the drawer. Everything else goes to the shell.
+fn State.term_chord(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let ctrl = mods.ctrl || mods.cmd
+    if ctrl && key is .Char { ch } && (ch == 106 || ch == 74) { s.toggle_term(); return true }
+    if !s.term_focus { return false }
+    if ctrl && key is .Char { ch } && (ch == 110 || ch == 78) { s.add_term(); return true }
+    if ctrl && key is .Char { ch } && (ch == 119 || ch == 87) {
+        if s.chat_term() is .Some(t) { let id = s.terms[t].active.clone(); if !id.is_empty() { s.close_term(id) } }
+        return true
+    }
+    if mods.ctrl && mods.opt && (key is .Char { ch: 91 } || key is .Left) { s.cycle_term(-1); return true }
+    if mods.ctrl && mods.opt && (key is .Char { ch: 93 } || key is .Right) { s.cycle_term(1); return true }
+    if mods.shift && ctrl && key is .Char { ch } && (ch == 99 || ch == 67) { s.term_input(.Copy); return true }
+    if mods.shift && ctrl && key is .Char { ch } && (ch == 118 || ch == 86) { s.term_input(.Paste("")); return true }
+    false
+}
+
+fn State.term_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost, std.sys.Fs } {
+    if s.term_chord(key, mods) { return }
+    let .Some(k) = key_of(key) else { return }
+    // Printable letters arrive as Text. Space is a named key, so it is sent here.
+    if key is .Char { .. } && !mods.ctrl && !mods.cmd && !mods.opt { return }
+    if key is .Space && !mods.ctrl && !mods.cmd && !mods.opt {
+        s.term_input(.Commit { text: " ", composed: false })
+        return
+    }
+    s.term_input(.Key(vt.KeyEvent { key: k, mods: key_mods(mods) }))
+}
+
+fn State.term_text(mut s: State, text: str) needs { ui.WindowHost } {
+    if text.is_empty() { return }
+    s.term_input(.Commit { text: text.clone(), composed: false })
+}
+
+fn mouse_of(button: ui.Button) -> vt.MouseButton {
+    match button { .Right => .Right, .Middle => .Middle, _ => .Left }
+}
+
+fn click_of(clicks: u32) -> ui.terminal.ClickKind {
+    if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }
+}
+
+fn State.term_pointer(mut s: State, x: f32, y: f32, kind: ui.InputKind, mods: ui.Mods) needs { ui.WindowHost } {
+    let m = s.metrics_of()
+    let .Some(i) = s.active_pane() else { return }
+    let size = vt.GridSize.new(s.panes[i].rows, s.panes[i].cols)
+    let (col, row) = m.hit_cell(x, y, size)
+    let km = key_mods(mods)
+    match kind {
+        .Down { button, clicks } => {
+            s.term_focus = true
+            s.term_input(.PointerDown { button: mouse_of(button), col, row, x_pt: x, y_pt: y, clicks: click_of(clicks), mods: km })
+        }
+        .Move => s.term_input(.PointerMove { col, row, x_pt: x, y_pt: y, mods: km })
+        .Up { button } => s.term_input(.PointerUp { button: mouse_of(button), col, row, x_pt: x, y_pt: y, mods: km })
+        .Wheel { dy, .. } => {
+            // UI wheel `+dy` is down; the pane treats positive lines as wheel-up into history.
+            let lines = if dy > 0.0 { -3i64 } else if dy < 0.0 { 3i64 } else { 0i64 }
+            if lines != 0 { s.term_input(.Scroll { delta_lines: lines, mods: km, col, row, x_pt: x, y_pt: y }) }
+        }
+        _ => {}
+    }
+}
+
+fn State.term_box(s: State) -> ui.Id {
+    ui.key("root").child("main").child("chat").child("term").child("pane")
+}

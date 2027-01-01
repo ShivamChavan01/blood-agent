@@ -74,6 +74,11 @@ pub fn Settings.json(s: Settings) -> str {
     jval_encode(redact_settings(s.current))
 }
 
+/// The saved settings with secrets still in them. Only for starting agents, never for the screen.
+pub fn Settings.raw(s: Settings) -> str {
+    jval_encode(jval_clone(s.current))
+}
+
 /// Returns the backup path if `settings.json` was damaged on open and moved aside.
 pub fn Settings.damaged_backup(s: Settings) -> Option<str> {
     s.damaged_backup_path.clone()

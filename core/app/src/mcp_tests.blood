@@ -1,0 +1,99 @@
+/// Tests for MCP servers from settings and from made-up agent config files.
+namespace coreapp
+
+priv fn tools() -> Tools {
+    Tools { claude: "claude", codex: "codex", data: "/data", env: [("HOME", "/home/me")] }
+}
+
+test "enabled servers become Claude, Codex and ACP configs" {
+    let json = r#"{"mcpServers":{"standin":{"enabled":true,"transport":{"type":"stdio","command":"node","args":["s.mjs"],"env":[{"name":"TOKEN","value":"secret"}]}},"off":{"enabled":false,"transport":{"type":"stdio","command":"x"}},"web":{"transport":{"type":"http","url":"https://example.test/mcp","headers":[{"name":"Authorization","value":"Bearer x"}]}}}}"#
+    let servers = enabled_mcp(json, "")
+    assert(servers.len() == 2)
+    let claude = claude_mcp_json(servers)
+    assert(claude.contains("\"standin\"") && claude.contains("\"secret\"") && !claude.contains("\"off\""))
+    let codex = codex_mcp_config(servers)
+    assert(codex.contains("mcp_servers.standin") && codex.contains("mcp_servers.web"))
+    let acp = acp_mcp_json(servers)
+    assert(acp.contains("\"name\":\"standin\"") && acp.contains("\"type\":\"http\""))
+}
+
+test "a project can turn a server off" {
+    let json = r#"{"mcpServers":{"standin":{"transport":{"type":"stdio","command":"node"}}},"projectSettingsOverrides":{"p1":{"mcpServers":{"standin":{"enabled":false}}}}}"#
+    assert(enabled_mcp(json, "p1").len() == 0)
+    assert(enabled_mcp(json, "").len() == 1)
+}
+
+test "the gateway lists servers without a sign-in" {
+    let json = r#"{"mcpServers":{"standin":{"transport":{"type":"stdio","command":"node","args":["s.mjs"]}}}}"#
+    let body = gateway_json(json, "{}")
+    assert(body.contains("\"enabled\":false"))
+    assert(body.contains("\"signIn\":\"no-sign-in\""))
+    assert(body.contains("runs-locally"))
+    assert(!body.contains("secret"))
+}
+
+test "launch settings pick the program, folder and arguments" {
+    let json = r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":true,"environment":[{"name":"FOO","value":"bar"}],"config":{"binaryPath":"/opt/claude","homePath":"/tmp/claude-home","launchArgs":"--verbose --chrome"}}}}"#
+    let launch = launch_of(json, "claudeAgent", tools())
+    assert(launch.command[0] == "/opt/claude")
+    assert(launch.command.contains("--verbose") && launch.command.contains("--chrome"))
+    assert(launch.env.contains("FOO=bar"))
+    assert(launch.env.contains("CLAUDE_CONFIG_DIR=/tmp/claude-home"))
+    assert(launch.enabled)
+    let off = launch_of(r#"{"providerInstances":{"codex":{"driver":"codex","enabled":false}}}"#, "codex", tools())
+    assert(!off.enabled)
+}
+
+test "agent MCP listing reads made-up files, never a real home" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("agent-mcp")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let home: str = tmp.path()
+        std.sys.Fs.write(std.path.join(home, ".claude.json"), std.bytes.of_str(r#"{"mcpServers":{"notes":{"command":"echo","args":["hi"],"env":{"TOKEN":"hidden"}}}}"#))?
+        let codex: str = std.path.join(home, "codex")
+        std.sys.Fs.make_dir_all(codex)?
+        std.sys.Fs.write(std.path.join(codex, "config.toml"), std.bytes.of_str("[mcp_servers.docs]\ncommand = \"docs-mcp\"\nargs = [\"--stdio\"]\n"))?
+        let listed: str = agent_mcp_json(home, "", codex, "{}")
+        assert(listed.contains("\"notes\""))
+        assert(listed.contains("\"docs\""))
+        assert(listed.contains("TOKEN"))
+        assert(!listed.contains("hidden"))
+        assert(listed.contains("valuesToEnter"))
+    }
+}
+
+test "a Codex file with lists over more lines, inline tables and odd names is read whole" {
+    let text = "model = \"x\"\n[mcp_servers.\"my.docs\"]\ncommand = \"npx\" # runs it\nargs = [\n  \"-y\", # don't ask\n  \"--flag=a,b\",\n]\nenv = { TOKEN = \"hidden\", HOME_DIR = \"\" }\nenv_vars = [\"GH_TOKEN\"]\nstartup_timeout_sec = 20\n\n[mcp_servers.web]\nurl = \"https://example.test/mcp\"\nbearer_token_env_var = \"WEB_KEY\"\nenabled = false\n[other]\ncommand = \"no\"\n"
+    let found = parse_codex_toml(text)
+    assert(found.len() == 2)
+    assert(found[0].name == "my.docs")
+    assert(found[0].transport.contains("\"args\":[\"-y\",\"--flag=a,b\"]"))
+    assert(found[0].transport.contains("GH_TOKEN") && !found[0].transport.contains("hidden"))
+    assert(found[0].values == ["TOKEN"] && found[0].dropped == ["startup_timeout_sec"])
+    assert(found[1].disabled && found[1].transport.contains("WEB_KEY") && found[1].values.is_empty())
+    assert(parse_codex_toml("[mcp_servers.a]\ncommand = \"x\"\nargs = [\n").len() == 1)
+}
+
+test "launch arguments keep quotes together and letters whole" {
+    assert(split_args("--add-dir \"/home/me/caf\u{e9} one\"  --x=''  ") == ["--add-dir", "/home/me/caf\u{e9} one", "--x="])
+    assert(split_args("").is_empty())
+}
+
+test "an agent that speaks ACP keeps its own program" {
+    let t = Tools { claude: "claude", codex: "codex", data: "/data", env: [("HOME", "/home/me")], others: [("antigravity", "agy"), ("cursor", "/opt/cursor-agent")] }
+    assert(launch_of("{}", "antigravity", t).command == ["agy"])
+    assert(launch_of("{}", "cursor", t).command == ["/opt/cursor-agent"])
+}
+
+test "another list of servers is another private file" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mcp-file")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } catch { _ => () } }
+        let dir: str = tmp.path()
+        let one = mcp_file(dir, "{\"a\":1}")
+        assert(one.len() > 0 && one == mcp_file(dir, "{\"a\":1}") && one != mcp_file(dir, "{\"a\":2}"))
+        assert(std.sys.Fs.read_text(one)? == "{\"a\":1}")
+        clear_mcp_files(dir)
+        assert(!std.sys.Fs.exists(one)?)
+    }
+}

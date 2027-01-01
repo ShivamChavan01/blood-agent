@@ -1,0 +1,299 @@
+/// Message actions: fork, side chat, rollback with/without restoring files,
+/// queued message edit/reorder/remove, retry after error, and expandable tool output.
+namespace window
+
+enum TurnMsg {
+    Fork(u64),
+    SideChat(u64),
+    AskRewind(u64),
+    DoRewind(bool),
+    CloseRewind,
+    Retry,
+    ToggleStep(u64),
+    StartEditWait(str),
+    EditWaitText(str),
+    CommitEditWait,
+    CancelEditWait,
+    MoveWait { idx: u64, delta: i64 },
+}
+
+struct PendingRewind {
+    scope_id: str,
+    checkpoint_id: str,
+    can_restore: bool,
+    preview: str,
+}
+
+struct TurnState {
+    runs: Vec<RunInfo> = [],
+    checkpoints: Vec<CheckpointInfo> = [],
+    rewind: Option<PendingRewind> = .None,
+    pending_fork_id: str = "",
+    editing_run: str = "",
+    editing_text: str = "",
+    /// Maps `orchestration.getTurnItem` request id to item id.
+    item_reqs: Map<u64, str> = Map.new(),
+}
+
+fn TurnState.clear(mut t: TurnState) {
+    t.runs = []
+    t.checkpoints = []
+    t.rewind = .None
+    t.editing_run = ""
+    t.editing_text = ""
+    t.item_reqs = Map.new()
+}
+
+fn is_forkable_status(status: view str) -> bool {
+    status == "completed" || status == "waiting" || status == "failed" || status == "interrupted" || status == "cancelled"
+}
+
+fn State.run_of(s: State, run_id: view str) -> Option<RunInfo> {
+    if run_id.is_empty() { return .None }
+    for r in s.turns.runs { if r.id == run_id { return .Some(r.clone()) } }
+    .None
+}
+
+fn State.can_fork_item(s: State, i: u64) -> bool {
+    if s.busy() || s.open.is_empty() || i >= s.items.len() { return false }
+    let .Some(r) = s.run_of(s.items[i].run_id) else { return false }
+    is_forkable_status(r.status)
+}
+
+fn State.checkpoint_of_item(s: State, i: u64) -> Option<CheckpointInfo> {
+    if s.busy() || s.open.is_empty() || i >= s.items.len() { return .None }
+    let .Some(r) = s.run_of(s.items[i].run_id) else { return .None }
+    // Prefer an exact checkpoint for this run or ordinal that isn't stale.
+    for cp in s.turns.checkpoints {
+        if cp.status == "stale" { continue }
+        if !r.checkpoint_id.is_empty() && cp.id == r.checkpoint_id { return .Some(cp.clone()) }
+    }
+    for cp in s.turns.checkpoints {
+        if cp.status == "stale" { continue }
+        if (!cp.run_id.is_empty() && cp.run_id == r.id) || (r.ordinal > 0 && cp.ordinal == r.ordinal) {
+            return .Some(cp.clone())
+        }
+    }
+    .None
+}
+
+fn State.can_rewind_item(s: State, i: u64) -> bool {
+    s.checkpoint_of_item(i).is_some()
+}
+
+fn State.last_user_text(s: State) -> str {
+    for k in 0..s.items.len() {
+        let i = s.items.len() - 1 - k
+        if s.items[i].who == .User && !s.items[i].text.trim().is_empty() {
+            return s.items[i].text.clone()
+        }
+    }
+    ""
+}
+
+fn State.can_retry(s: State) -> bool {
+    if s.busy() || s.open.is_empty() { return false }
+    let failed = s.current() is .Some(i) && s.chats[i].status == "failed"
+    (failed || !s.note.is_empty()) && !s.last_user_text().is_empty()
+}
+
+fn State.take_run_changed(mut s: State, move r: RunInfo) {
+    for i in 0..s.turns.runs.len() {
+        if s.turns.runs[i].id == r.id { s.turns.runs[i] = move r; return }
+    }
+    s.turns.runs.push(move r)
+}
+
+fn State.take_cp_changed(mut s: State, move cp: CheckpointInfo) {
+    for i in 0..s.turns.checkpoints.len() {
+        if s.turns.checkpoints[i].id == cp.id { s.turns.checkpoints[i] = move cp; return }
+    }
+    s.turns.checkpoints.push(move cp)
+}
+
+fn State.take_turn_item(mut s: State, of: u64, value: str) needs { ui.WindowHost } {
+    let .Some(item_id) = s.turns.item_reqs.remove(of) else { return }
+    let out = ""
+    let bytes = std.bytes.of_str(value)
+    let _ = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let item = if cur.get_field("item")? is .Some(it) { it } else { cur }
+        out = text_of(item, "output")
+    }
+    for i in 0..s.items.len() {
+        if s.items[i].id == item_id {
+            s.items[i].output = if out.is_empty() { "(no output)" } else { out }
+            s.items[i].output_omitted = false
+            s.items[i].loading_output = false
+            s.items[i].rev += 1
+            s.lay(i)
+            s.stack(i)
+            return
+        }
+    }
+}
+
+fn State.toggle_step(mut s: State, i: u64) needs { ui.WindowHost } {
+    if i >= s.items.len() || s.items[i].who != .Step { return }
+    if s.items[i].output.is_empty() && !s.items[i].output_omitted { return }
+    s.items[i].expanded = !s.items[i].expanded
+    if s.items[i].expanded && s.items[i].output_omitted && !s.items[i].loading_output {
+        s.items[i].loading_output = true
+        let payload = "{\"threadId\":${std.json.encode(s.open)},\"itemId\":${std.json.encode(s.items[i].id)}}"
+        let of = s.order("orchestration.getTurnItem", payload)
+        s.turns.item_reqs.insert(of, s.items[i].id.clone())
+        s.jobs.insert(of, .TurnItem)
+    }
+    s.items[i].rev += 1
+    s.lay(i)
+    s.stack(i)
+}
+
+fn State.on_turn(mut s: State, move msg: TurnMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let box = ui.key("root").child("main").child("chat").child("foot").child("box").child("type")
+    match move msg {
+        .Fork(i) => {
+            if !s.can_fork_item(i) { return }
+            let run_id = s.items[i].run_id.clone()
+            let target = s.fresh_id()
+            let cmd = s.fresh_id()
+            let title = if s.current() is .Some(c) { "${s.chats[c].title} (fork)" } else { "Fork" }
+            let payload = "{\"type\":\"thread.fork\",\"commandId\":\"$cmd\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${std.json.encode(s.open)},\"targetThreadId\":${std.json.encode(target)},\"sourcePoint\":{\"type\":\"run\",\"runId\":${std.json.encode(run_id)}},\"title\":${std.json.encode(title)}}"
+            s.turns.pending_fork_id = target
+            let of = s.order("orchestration.dispatchCommand", payload)
+            s.jobs.insert(of, .Fork)
+        }
+        .SideChat(i) => {
+            if !s.can_fork_item(i) { return }
+            let target = s.fresh_id()
+            let cmd = s.fresh_id()
+            let payload = "{\"type\":\"thread.fork\",\"commandId\":\"$cmd\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${std.json.encode(s.open)},\"targetThreadId\":${std.json.encode(target)},\"sourcePoint\":{\"type\":\"latest_stable\"},\"sideChat\":true}"
+            s.turns.pending_fork_id = target
+            let of = s.order("orchestration.dispatchCommand", payload)
+            s.jobs.insert(of, .Fork)
+        }
+        .AskRewind(i) => {
+            let .Some(cp) = s.checkpoint_of_item(i) else { return }
+            let preview = cut(s.items[i].text.replace("\n", " "), 360.0, mut s.ruler)
+            s.turns.rewind = .Some(PendingRewind {
+                scope_id: cp.scope_id.clone(),
+                checkpoint_id: cp.id.clone(),
+                can_restore: cp.status == "ready",
+                preview,
+            })
+        }
+        .DoRewind(restore) => {
+            let .Some(r) = s.turns.rewind.clone() else { return }
+            s.turns.rewind = .None
+            let flag = if restore && r.can_restore { "true" } else { "false" }
+            s.tell("checkpoint.rollback", ",\"scopeId\":${std.json.encode(r.scope_id)},\"checkpointId\":${std.json.encode(r.checkpoint_id)},\"restoreFiles\":$flag")
+            cmds.focus(box)
+        }
+        .CloseRewind => {
+            s.turns.rewind = .None
+            cmds.focus(box)
+        }
+        .Retry => {
+            let text = s.last_user_text()
+            if text.is_empty() || s.open.is_empty() { return }
+            s.note = ""
+            s.stuck = true
+            let message = s.fresh_id()
+            s.tell("message.dispatch", ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"$message\",\"text\":${std.json.encode(text)},\"attachments\":[],\"modelSelection\":${s.selection()},\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+            cmds.focus(box)
+        }
+        .ToggleStep(i) => s.toggle_step(i)
+        .StartEditWait(run) => {
+            for i in 0..s.waits.len() {
+                if s.waits[i].run == run {
+                    s.turns.editing_run = run
+                    s.turns.editing_text = s.waits[i].text.clone()
+                    cmds.focus(ui.key("root").child("main").child("chat").child("waits").index(i).child("edit_wait"))
+                    return
+                }
+            }
+        }
+        .EditWaitText(text) => { s.turns.editing_text = text }
+        .CommitEditWait => {
+            let run = s.turns.editing_run.clone()
+            let text = s.turns.editing_text.trim()
+            s.turns.editing_run = ""
+            s.turns.editing_text = ""
+            if !run.is_empty() && !text.is_empty() {
+                for w in mut s.waits { if w.run == run { w.text = text.clone() } }
+                s.tell("queued-run.edit", ",\"runId\":${std.json.encode(run)},\"text\":${std.json.encode(text)}")
+            }
+            cmds.focus(box)
+        }
+        .CancelEditWait => {
+            s.turns.editing_run = ""
+            s.turns.editing_text = ""
+            cmds.focus(box)
+        }
+        .MoveWait { idx, delta } => {
+            let n = s.waits.len()
+            if idx >= n || delta == 0 { return }
+            let target_i = idx.to_i64() + delta
+            if target_i < 0 || target_i >= n.to_i64() { return }
+            let target = target_i.to_u64()
+            let run = s.waits[idx].run.clone()
+            let before_part = if delta < 0 {
+                ",\"beforeRunId\":${std.json.encode(s.waits[target].run)}"
+            } else if target + 1 < n {
+                ",\"beforeRunId\":${std.json.encode(s.waits[target + 1].run)}"
+            } else {
+                ""
+            }
+            // Optimistically reorder in place so the UI reacts immediately.
+            let moved = s.waits.remove(idx) ?? return
+            let _ = try s.waits.insert(target, moved)
+            s.tell("queued-run.reorder", ",\"runId\":${std.json.encode(run)}$before_part")
+        }
+    }
+}
+
+/// Draws the rollback confirmation dialog.
+fn draw_rewind_modal(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let .Some(r) = s.turns.rewind else { return }
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5)), overlay: true })
+    v.stack("rewind_over", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.on_click(.TurnAct(.CloseRewind))
+        v.col("at", ui.Box { pad: ui.Insets { left: std.num.max((s.w - 460.0) / 2.0, 10.0), top: std.num.max((s.h - 190.0) / 2.0, 40.0) } }) { mut v =>
+            v.col("box", ui.Box { w: .Fixed(460.0), h: .Fixed(176.0), style: l.panel, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+                v.text("h", "Go back to this message?", l.title)
+                v.text_box("p", r.preview, .Fill, .Fixed(22.0), l.body)
+                v.text("w", "Later turns in this chat will be rolled back.", l.small)
+                v.row("do", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    v.button_styled("no", "Cancel", l.button, .TurnAct(.CloseRewind))
+                    v.button_styled("keep", "Keep files", l.button, .TurnAct(.DoRewind(false)))
+                    if r.can_restore {
+                        v.button_styled("restore", "Restore files", l.main_button, .TurnAct(.DoRewind(true)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lays out a step line with an optional [+]/[-] indicator, and when open its output block below.
+fn lay_step_view(verb: str, what: str, output: str, has_output: bool, expanded: bool, loading: bool, bad: bool, width: f32, mut r: Ruler) -> Laid needs { ui.WindowHost } {
+    let p = pen(0.0, width)
+    let mark = if !has_output { "" } else if expanded { "[-] " } else { "[+] " }
+    if !mark.is_empty() {
+        p.put(mark, r.width(mark, .Note), .Note, "")
+    }
+    let w = r.width(verb, .Dim)
+    p.put(verb, w, if bad { .Warn } else { .Dim }, "")
+    p.x += 8.0
+    let line = match what.find("\n") catch { NotFound {} => what.len() } { n => what[0..n] }
+    let most = ((width - p.x) / r.mono).to_u64()
+    let text = if line.len() > most && most > 2 { "${line[0..line.floor_char_boundary(most - 2)]}…" } else { line.clone() }
+    p.put(text, r.width(text, .Note), .Note, "")
+    p.feed(true)
+    if expanded {
+        p.y += 6.0
+        let body = if loading { "Loading output..." } else if output.is_empty() { "(no output)" } else { output }
+        lay_code(mut p, mut r, body, "", width)
+    }
+    p.done()
+}

@@ -1,0 +1,83 @@
+/// Names for the branches of new worktrees, made the way T3 Code makes them (MIT).
+namespace work
+
+/// The branch for work the AI called `raw`. `mode` is "static" (under `prefix`), "semantic" (as it
+/// is, cleaned up) or "custom" (untouched, as the user's own rules decide).
+pub fn format_branch(raw: str, mode: str, prefix: str) -> str {
+    if mode == "custom" { return raw.trim() }
+    let name: str = sanitize_branch_fragment(raw.replace("\u{2018}", "").replace("\u{2019}", ""))
+    if mode != "static" { return name }
+    let parts: Vec<str> = []
+    for part in prefix.split("/") {
+        let clean: str = prefix_part(part)
+        if !clean.is_empty() { parts.push(clean) }
+    }
+    if parts.len() == 0u64 { name } else { "${std.text.join(parts, "/")}/$name" }
+}
+
+/// Keeps letters, digits, `-` and `_`, and puts one dash where anything else was.
+priv fn prefix_part(part: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..part.len() {
+        let b: u8 = part.byte(i)
+        let keep: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if keep {
+            out.push_byte(b)
+        } else if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != '-' {
+            out.push_byte('-')
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(out.view_of())
+    if text.ends_with("-") { text[0u64..text.len() - 1u64].clone() } else { text }
+}
+
+/// Whether the screen only made `name` up until there is a better one.
+pub fn is_temporary_branch(name: str) -> bool {
+    let clean: str = name.trim()
+    for start in ["t3/", "t3-", "t3code/", "t3code-"] {
+        if clean.starts_with(start) { return is_token(clean[start.len()..clean.len()]) }
+    }
+    false
+}
+
+priv fn is_token(text: str) -> bool {
+    if text.len() != 8u64 && text.len() != 36u64 { return false }
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex && !(b == '-' && text.len() == 36u64) { return false }
+    }
+    true
+}
+
+/// Renames the branch `old` of the worktree at `cwd`, adding a number when the name is taken.
+/// Returns the name it got.
+pub fn rename_branch(cwd: str, old: str, wanted: str) -> str needs { std.sys.Process, std.sys.Clock } fails { WorkError } {
+    validate_new_branch_name(wanted)?
+    if old == wanted { return wanted.clone() }
+    let taken: Vec<str> = list_local_branches(cwd)?
+    let name: str = wanted.clone()
+    let number: u64 = 2u64
+    while is_taken(taken, name) {
+        name = "$wanted-$number"
+        number += 1u64
+    }
+    let _ = run_git_write(cwd, "", [], ["branch", "-m", "--", old.clone(), name.clone()], "rename branch")?
+    name
+}
+
+/// A branch also can't be made under or over one that is there: `a` and `a/b` exclude each other.
+priv fn is_taken(taken: Vec<str>, name: str) -> bool {
+    for i in 0u64..taken.len() {
+        let one: str = taken[i]
+        if one == name || one.starts_with("$name/") || name.starts_with("$one/") { return true }
+    }
+    false
+}
+
+/// Brings in what others pushed, without touching anything of the user's. Quiet about problems:
+/// it runs on its own every so often, also when there is no network.
+pub fn fetch_quietly(cwd: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd: std.sys.Command = user_git_command(cwd, ["GIT_ASKPASS=true", "SSH_ASKPASS=true", "SSH_ASKPASS_REQUIRE=force"], ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+    let _ = try run_cmd_bounded(cmd, [], 4_096u64, 4_096u64, 60_000_000_000u64)
+}

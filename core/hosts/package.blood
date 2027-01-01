@@ -1,0 +1,7 @@
+/// Pull requests, issues and repositories on GitHub, through the gh program the user is signed in to.
+Package {
+    name: "hosts"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [Dep { name: "shape", caps: [] }]
+}

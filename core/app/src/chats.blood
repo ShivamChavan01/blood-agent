@@ -7,6 +7,10 @@ const SAVE_NS: u64 = 250_000_000u64
 /// Someone clicking through chats must not start an agent for each one.
 const WARM_AFTER_NS: u64 = 1_500_000_000u64
 
+/// Starting up and changing settings come first.
+const SETTLE_SOON_NS: u64 = 5_000_000_000u64
+const SETTLE_EVERY_NS: u64 = 600_000_000_000u64
+
 struct Follower {
     conn: u64,
     id: u64,
@@ -35,8 +39,14 @@ pub linear struct Chats {
     pub chat: chat.Chat,
     pub fleet: agent.Fleet,
     priv codex_fleet: codex.Fleet,
-    priv acp_fleet: acp.Fleet,
-    priv worktrees: str,
+    priv acp_fleet: acp.MultiFleet,
+    pub tools: Tools,
+    /// The user's settings as JSON.
+    priv settings: str,
+    /// Worktrees being made with a branch that only has a name for now.
+    priv unnamed: Set<str>,
+    /// When to look for chats to settle.
+    priv settle_at: u64,
     /// Route approvals and stops by the live turn, even after the next model was selected.
     priv active: Map<str, str>,
     priv followers: Vec<Follower>,
@@ -50,9 +60,24 @@ pub linear struct Chats {
     priv warm_at: u64,
 }
 
-pub fn Chats.new(move chat: chat.Chat, move fleet: agent.Fleet, move codex_fleet: codex.Fleet, move acp_fleet: acp.Fleet, worktrees: str, move files: attach.Store, move long_jobs: std.sync.Sink<Job>) -> Chats {
-    Chats { files, long_jobs, chat, fleet, codex_fleet, acp_fleet, worktrees: worktrees.clone(), active: Map.new(), followers: [], saving: Map.new(), held: Map.new(), save_at: 0u64, warm_thread: "", warm_at: 0u64 }
+pub fn Chats.new(move chat: chat.Chat, move fleet: agent.Fleet, move codex_fleet: codex.Fleet, move acp_fleet: acp.MultiFleet, tools: Tools, move files: attach.Store, move long_jobs: std.sync.Sink<Job>) -> Chats {
+    Chats { files, long_jobs, chat, fleet, codex_fleet, acp_fleet, tools: tools.clone(), settings: "{}", unnamed: Set.new(), settle_at: 0u64, active: Map.new(), followers: [], saving: Map.new(), held: Map.new(), save_at: 0u64, warm_thread: "", warm_at: 0u64 }
 }
+
+/// The settings were read or changed.
+pub fn Chats.follow_settings(mut c: Chats, settings: str) needs { std.sys.Clock } {
+    c.settings = settings.clone()
+    c.chat.whole_replies = text_field(settings, "responseStreamingMode") == "turn"
+    c.settle_at = std.sys.Clock.now() + SETTLE_SOON_NS
+    let codex: Launch = launch_of(settings, "codex", c.tools)
+    c.codex_fleet.set_launch(codex.command, codex.env)
+    for driver in ["antigravity", "cursor", "opencode", "githubCopilot"] {
+        let one: Launch = launch_of(settings, driver, c.tools)
+        c.acp_fleet.set_launch(driver, one.command, one.env)
+    }
+}
+
+pub fn Chats.is_anyone_working(c: Chats) -> bool { c.active.len() > 0u64 }
 
 /// Ends every agent, then saves.
 pub fn Chats.close(move c: Chats) needs { std.sys.Fs } {
@@ -68,7 +93,7 @@ pub fn Chats.close(move c: Chats) needs { std.sys.Fs } {
 pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000i64 }
 
 /// Answers a chat request. False when `tag` isn't one.
-pub fn Chats.request(mut c: Chats, conn: u64, id: u64, tag: str, payload: str, hub: link.Hub, jobs: std.sync.Sink<Job>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn Chats.request(mut c: Chats, conn: u64, id: u64, tag: str, payload: str, hub: link.Hub, jobs: std.sync.Sink<Job>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads } {
     match tag {
         "orchestration.subscribeShell" => {
             // Earlier changes go out first, so the snapshot is never followed by something older.
@@ -77,7 +102,15 @@ pub fn Chats.request(mut c: Chats, conn: u64, id: u64, tag: str, payload: str, h
             hub.chunk(conn, id, "[${c.chat.synchronized()}]")
             c.followers.push(Follower { conn, id, thread: "" })
         },
-        "orchestration.subscribeThread" => c.open_thread(conn, id, text_field(payload, "threadId"), hub),
+        "orchestration.subscribeThread" => c.open_thread(conn, id, text_field(payload, "threadId"), payload.contains("\"acceptBoundedSnapshot\":true"), payload.contains("\"acceptCompactTurnItems\":true"), hub),
+        // Over HTTP for the web screen, and like any request for ours.
+        "orchestration.getThreadHistoryPage" => {
+            let page: Option<str> = try { c.chat.thread_page(payload)? } catch { _ => .None }
+            match page {
+                .Some(json) => hub.succeed(conn, id, json),
+                .None => hub.die(conn, id, "There is nothing earlier to load"),
+            }
+        },
         "orchestration.getArchivedShellSnapshot" => hub.succeed(conn, id, c.chat.archived_snapshot()),
         "orchestration.getOlderSettledThreads" => hub.succeed(conn, id, c.chat.older_settled(payload)),
         "orchestration.getThreadFamily" => hub.succeed(conn, id, c.chat.thread_family(payload)),
@@ -111,25 +144,48 @@ pub fn Chats.request(mut c: Chats, conn: u64, id: u64, tag: str, payload: str, h
                     return true
                 },
             }
-            let why = ""
-            let reply: Option<chat.Reply> = try { Option.Some(c.chat.command(tag, ready, wall_ms())?) } catch {
-                e => {
-                    why = std.text.show(e)
-                    .None
-                },
-            }
-            match reply {
-                .Some(r) => {
+            match c.apply(tag, ready) {
+                .Ok(r) => {
                     if r.ok { hub.succeed(conn, id, r.body) } else { hub.fail(conn, id, r.body) }
                     c.carry_out(r.effects, jobs)
                     c.forward(hub)
                 },
-                .None => hub.die(conn, id, if why == "Error.Full" { "This couldn't be saved: the disk is full" } else { "This couldn't be saved: $why" }),
+                .Err(why) => hub.die(conn, id, why),
             }
         },
         _ => return false,
     }
     true
+}
+
+priv fn Chats.apply(mut c: Chats, tag: str, payload: str) -> Result<chat.Reply, str> needs { std.sys.Fs, std.sys.Clock } {
+    try { Result.Ok(c.chat.command(tag, payload, wall_ms())?) } catch {
+        e => {
+            let why: str = std.text.show(e)
+            Result.Err(if why == "Error.Full" { "This couldn't be saved: the disk is full" } else { "This couldn't be saved: $why" })
+        },
+    }
+}
+
+/// A command nobody waits for. Gives its answer, or why it was refused.
+pub fn Chats.command(mut c: Chats, tag: str, payload: str, hub: link.Hub, jobs: std.sync.Sink<Job>) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    match c.apply(tag, payload) {
+        .Ok(r) => {
+            c.carry_out(r.effects, jobs)
+            c.forward(hub)
+            let why: str = text_field(r.body, "message")
+            if r.ok { .Ok(r.body) } else { .Err(if why.is_empty() { "The chat couldn't be started" } else { why }) }
+        },
+        .Err(why) => .Err(why),
+    }
+}
+
+pub fn Chats.is_busy(c: Chats, thread: str) -> bool { c.active.contains(thread) }
+
+/// Where a project is, or "".
+pub fn Chats.folder_of(c: Chats, project: str) -> str {
+    for p in c.chat.projects() { if p.id == project { return p.cwd.clone() } }
+    ""
 }
 
 /// Uploads belong to nobody until a message is sent with them. Gives them to the message's chat and
@@ -176,9 +232,9 @@ priv fn Chats.diff(c: Chats, conn: u64, id: u64, payload: str, whole: bool, hub:
     }
 }
 
-priv fn Chats.open_thread(mut c: Chats, conn: u64, id: u64, thread: str, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
+priv fn Chats.open_thread(mut c: Chats, conn: u64, id: u64, thread: str, part: bool, once: bool, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
     c.forward(hub)
-    let snapshot: Option<str> = try { c.chat.thread_snapshot(thread)? } catch { _ => .None }
+    let snapshot: Option<str> = try { if part { c.chat.thread_window(thread, once)? } else { c.chat.thread_snapshot(thread)? } } catch { _ => .None }
     match snapshot {
         .Some(json) => {
             hub.chunk(conn, id, "[$json]")
@@ -198,7 +254,7 @@ pub fn Chats.is_working(c: Chats, thread: str, driver: str) -> bool {
 }
 
 /// An agent reported something.
-pub fn Chats.agent_event(mut c: Chats, thread: str, event: shape.AgentEvent, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chats.agent_event(mut c: Chats, thread: str, event: shape.AgentEvent, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     if event is .Finished { .. } || event is .Exited { .. } { let _ = c.active.remove(thread) }
     let streamed: bool = event is .Text { .. } || event is .Thinking { .. }
     let effects: Vec<chat.Effect> = try { c.chat.agent_event(thread, event, wall_ms())? } catch { _ => [] }
@@ -208,7 +264,7 @@ pub fn Chats.agent_event(mut c: Chats, thread: str, event: shape.AgentEvent, hub
 }
 
 /// Snapshot `ordinal` of `thread` is saved, or failed when `commit` is empty.
-pub fn Chats.captured(mut c: Chats, thread: str, ordinal: u64, commit: str, files: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chats.captured(mut c: Chats, thread: str, ordinal: u64, commit: str, files: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     let effects: Vec<chat.Effect> = try { c.chat.captured(thread, ordinal, commit, files, wall_ms())? } catch { _ => [] }
     let left: u64 = (c.saving.lookup(thread) ?? 1u64) - 1u64
     if left > 0u64 {
@@ -228,11 +284,21 @@ pub fn Chats.captured(mut c: Chats, thread: str, ordinal: u64, commit: str, file
 }
 
 /// When `on_time` has something to do, or 0 for never.
-pub fn Chats.deadline(c: Chats) -> u64 {
-    if c.save_at == 0u64 || (c.warm_at > 0u64 && c.warm_at < c.save_at) { c.warm_at } else { c.save_at }
+pub fn Chats.deadline(c: Chats) -> u64 { sooner(sooner(c.save_at, c.warm_at), c.settle_at) }
+
+/// The earlier of two times, where 0 is never.
+fn sooner(a: u64, b: u64) -> u64 {
+    if a == 0u64 || (b > 0u64 && b < a) { b } else { a }
 }
 
-pub fn Chats.on_time(mut c: Chats, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chats.on_time(mut c: Chats, now: u64, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    if c.settle_at > 0u64 && now >= c.settle_at {
+        c.settle_at = now + SETTLE_EVERY_NS
+        if settle_days(c.settings) is .Some(days) {
+            let _ = try c.chat.settle_idle(days, flag(c.settings, "sidebarAutoSettleKeepPullRequests", false), wall_ms())
+            c.forward(hub)
+        }
+    }
     if c.save_at > 0u64 && now >= c.save_at {
         c.save_at = 0u64
         let _ = try { c.chat.tick(wall_ms())? } catch { _ => () }
@@ -276,51 +342,58 @@ priv fn Chats.forward(mut c: Chats, hub: link.Hub) {
     }
 }
 
-priv fn effort(options: str, key: str) -> str fails { std.json.Bad } {
-    let list = std.json.Cursor.new(options)
-    while list.next_elem()? is .Some(option) {
-        if option.str_or("id", "")? == key { return option.str_or("value", "")? }
-    }
-    ""
-}
-
 /// Without a message this only warms the agent. Options belong to the turn that was queued.
-priv fn Chats.send_turn(c: Chats, thread: str, t: chat.TurnSpec, message: Option<Said>) {
+priv fn Chats.send_turn(mut c: Chats, thread: str, t: chat.TurnSpec, message: Option<Said>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
     let mode = if t.interaction_mode == "plan" { "plan" } else { t.runtime_mode.clone() }
+    let launch: Launch = launch_of(c.settings, t.driver, c.tools)
+    if !launch.enabled { return }
+    let servers: Vec<McpServer> = enabled_mcp(c.settings, c.chat.project_of(thread))
     if t.driver == "codex" {
         let spec = codex.Spec {
             thread: thread.clone(), cwd: t.cwd.clone(), model: t.model.clone(), mode,
-            effort: effort(t.options, "reasoningEffort") ?? "", resume: t.resume_session.clone(),
+            effort: option_value(t.options, "reasoningEffort"), resume: t.resume_session.clone(),
+            mcp_config: codex_mcp_config(servers),
         }
         if message is .Some(m) { c.codex_fleet.say_with(move spec, m.prompt, m.attachments) } else { c.codex_fleet.warm(move spec) }
-    } else if t.driver == "antigravity" {
+    } else if is_acp(t.driver) {
         let spec = acp.Spec {
             thread: thread.clone(), cwd: t.cwd.clone(), model: t.model.clone(), mode,
-            effort: effort(t.options, "thought_level") ?? "", resume: t.resume_session.clone(),
+            effort: option_value(t.options, "thought_level"), resume: t.resume_session.clone(),
+            options: if t.options.is_empty() { "[]" } else { t.options.clone() },
+            mcp_servers: acp_mcp_json(servers),
         }
-        if message is .Some(m) { c.acp_fleet.say_with(move spec, m.prompt, m.attachments) } else { c.acp_fleet.warm(move spec) }
+        if message is .Some(m) { c.acp_fleet.say_with(t.driver, move spec, m.prompt, m.attachments) } else { c.acp_fleet.warm(t.driver, move spec) }
     } else if t.driver == "claudeAgent" {
+        let mcp_file: str = if servers.is_empty() { "" } else { mcp_file(c.tools.data, claude_mcp_json(servers)) }
         let spec = agent.Spec {
             thread: thread.clone(), cwd: t.cwd.clone(), model: t.model.clone(), mode,
-            effort: effort(t.options, "effort") ?? "", resume: t.resume_session.clone(),
+            effort: option_value(t.options, "effort"), resume: t.resume_session.clone(),
+            command: launch.command, env: launch.env, mcp_file,
         }
         if message is .Some(m) { c.fleet.say_with(move spec, m.prompt, m.attachments) } else { c.fleet.warm(move spec) }
     }
 }
 
-/// Antigravity only tells its models to an open conversation, so it gets an empty folder to open one in.
-pub fn Chats.list_antigravity(c: Chats, data: str) needs { std.sys.Fs } {
+/// The agents that all speak one language. Claude and Codex have their own.
+priv fn is_acp(driver: str) -> bool { acp.profile_of_driver(driver).is_some() }
+
+/// These agents only tell their models to an open conversation, so they get an empty folder to open one in.
+pub fn Chats.list_models(mut c: Chats, driver: str, data: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
     let folder = std.path.join(data, "empty")
     let _ = try std.sys.Fs.make_dir_all(folder)
-    c.acp_fleet.list_models(folder)
+    c.acp_fleet.list_models(driver, folder)
 }
 
-priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     for effect in effects {
         match effect {
             .StartTurn { thread, prompt, cwd, model, runtime_mode, interaction_mode, resume_session, driver, options, attachments, .. } => {
-                if driver != "claudeAgent" && driver != "codex" && driver != "antigravity" {
+                if driver != "claudeAgent" && driver != "codex" && !is_acp(driver) {
                     let _ = jobs.send(Job.Reject { thread: thread.clone(), reason: "Unsupported provider: $driver" })
+                    continue
+                }
+                if !launch_of(c.settings, driver, c.tools).enabled {
+                    let _ = jobs.send(Job.Reject { thread: thread.clone(), reason: "This agent is turned off in settings." })
                     continue
                 }
                 let said: Said = Said { prompt: prompt.clone(), attachments: attachments.clone() }
@@ -340,7 +413,7 @@ priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.
                     c.held.insert(thread.clone(), move h)
                 } else if c.active.lookup(thread) == .Some("codex") {
                     c.codex_fleet.stop(thread)
-                } else if c.active.lookup(thread) == .Some("antigravity") {
+                } else if is_acp(c.active.lookup(thread) ?? "") {
                     c.acp_fleet.stop(thread)
                 } else {
                     c.fleet.stop(thread)
@@ -353,7 +426,7 @@ priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.
                     } else {
                         c.codex_fleet.answer(thread, request, allow, message)
                     }
-                } else if c.active.lookup(thread) == .Some("antigravity") {
+                } else if is_acp(c.active.lookup(thread) ?? "") {
                     if for_session && allow {
                         c.acp_fleet.allow_for_session(thread, request)
                     } else {
@@ -368,7 +441,7 @@ priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.
             .Steer { thread, message, prompt, attachments } => {
                 if c.active.lookup(thread) == .Some("codex") {
                     c.codex_fleet.steer_with(thread, message, prompt, attachments)
-                } else if c.active.lookup(thread) == .Some("antigravity") {
+                } else if is_acp(c.active.lookup(thread) ?? "") {
                     c.acp_fleet.steer_with(thread, message, prompt, attachments)
                 } else {
                     c.fleet.steer_with(thread, message, prompt, attachments)
@@ -386,7 +459,12 @@ priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.
                 c.acp_fleet.forget(thread)
             },
             .Worktree { thread, cwd, base, branch } => {
-                let _ = jobs.send(Job.Worktree { thread: thread.clone(), cwd: cwd.clone(), base: base.clone(), branch: branch.clone(), root: c.worktrees.clone() })
+                let prefs: Prefs = Prefs.read(c.settings, c.chat.project_of(thread), c.tools)
+                // The chat made this name up itself, so it gets the user's prefix.
+                let own: bool = branch.starts_with("blood/")
+                let first: str = if own && prefs.branch_mode != "semantic" { work.format_branch(branch[6u64..branch.len()], "static", prefs.branch_prefix) } else { branch.clone() }
+                if own || work.is_temporary_branch(branch) { let _ = c.unnamed.insert(thread.clone()) }
+                let _ = jobs.send(Job.Worktree { thread: thread.clone(), cwd: cwd.clone(), base: base.clone(), branch: first, root: prefs.worktrees })
             },
             .Restore { thread, cwd, ordinal } => {
                 let _ = jobs.send(Job.Restore { thread: thread.clone(), cwd: cwd.clone(), ordinal })
@@ -396,7 +474,7 @@ priv fn Chats.carry_out(mut c: Chats, effects: Vec<chat.Effect>, jobs: std.sync.
                 if old.is_empty() {
                     let _ = try c.chat.titled(thread, local_title(text), wall_ms())
                 } else {
-                    let _ = c.long_jobs.send(Job.Title { thread: thread.clone(), request, cwd: cwd.clone(), old: old.clone(), text: text.clone() })
+                    let _ = c.long_jobs.send(Job.Title { thread: thread.clone(), request, cwd: cwd.clone(), old: old.clone(), text: text.clone(), prefs: Prefs.read(c.settings, c.chat.project_of(thread), c.tools) })
                 }
             },
             .CleanupAttachments { attachment_ids, .. } => c.files.delete_sent(attachment_ids),
@@ -431,10 +509,38 @@ priv fn without_links(text: str, pictures: bool) -> str {
     out
 }
 
-pub fn Chats.worktree_ready(mut c: Chats, thread: str, path: str, branch: str, error: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chats.worktree_ready(mut c: Chats, thread: str, path: str, branch: str, error: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     let effects = try { c.chat.worktree_ready(thread, path, branch, error, wall_ms())? } catch { _ => [] }
+    if c.unnamed.remove(thread) && error.is_empty() {
+        for effect in effects {
+            if effect is .StartTurn { prompt, .. } {
+                let _ = c.long_jobs.send(Job.NameBranch { path: path.clone(), old: branch.clone(), text: without_links(prompt, true), prefs: Prefs.read(c.settings, c.chat.project_of(thread), c.tools) })
+            }
+        }
+    }
     c.carry_out(effects, jobs)
     c.forward(hub)
+}
+
+pub fn Chats.branch_renamed(mut c: Chats, path: str, old: str, branch: str, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
+    if old == branch { return }
+    let _ = try c.chat.branch_renamed(path, old, branch, wall_ms())
+    c.forward(hub)
+}
+
+/// The projects, for work on their Git hosts.
+pub fn Chats.worktree_users(c: Chats) -> str { c.chat.worktree_users() }
+
+pub fn Chats.settle_merged(mut c: Chats, ids: Vec<str>, hub: link.Hub) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try c.chat.settle_merged(ids, wall_ms())
+    c.forward(hub)
+}
+
+/// The projects, for work on their Git hosts.
+pub fn Chats.projects(c: Chats) -> Vec<hosts.Project> {
+    let all: Vec<hosts.Project> = []
+    for p in c.chat.projects() { all.push(hosts.Project { id: p.id.clone(), title: p.title.clone(), cwd: p.cwd.clone() }) }
+    all
 }
 
 /// The AI answered with a name, or with nothing.
@@ -443,7 +549,7 @@ pub fn Chats.titled(mut c: Chats, thread: str, request: str, title: str, hub: li
     c.forward(hub)
 }
 
-pub fn Chats.restored(mut c: Chats, thread: str, ordinal: u64, error: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Chats.restored(mut c: Chats, thread: str, ordinal: u64, error: str, hub: link.Hub, jobs: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     let effects = try { c.chat.restored(thread, ordinal, error, wall_ms())? } catch { _ => [] }
     c.carry_out(effects, jobs)
     c.forward(hub)

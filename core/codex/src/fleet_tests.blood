@@ -772,3 +772,31 @@ test "turn_line sends images as data URLs with sniffed mime and files as path co
         assert !bad_line.contains("data:image/")
     }
 }
+
+test "a changed program waits for the running turn, and the next message uses it" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let events = std.sync.Channel.new<shape.Event>(0)
+        defer std.sync.Channel.release(move events)
+        let (c, home) = config("launch")?
+        let fleet = open(c, events)?
+        say(fleet, "t", "approval-required", "args")
+        let pid = digits_after(turn(events), "\"pid\":")
+        say(fleet, "t", "approval-required", "slow")
+        let _ = until(events, "text")
+        fleet.set_launch(c.command, ["FAKE_CODEX_HOME=$home", "MORE=1"])
+        pause(300)
+        assert alive(pid)
+        fleet.stop("t")
+        assert turn(events).ends_with("finished interrupted 0 0 ")
+        assert ends(pid)
+        say(fleet, "t", "approval-required", "args")
+        let after = turn(events)
+        assert digits_after(after, "\"pid\":") != pid && after.contains("\"how\":\"thread/resume\"")
+        // The same settings again change nothing.
+        fleet.set_launch(c.command, ["FAKE_CODEX_HOME=$home", "MORE=1"])
+        pause(200)
+        assert alive(digits_after(after, "\"pid\":"))
+        Fleet.close(move fleet)
+        std.sys.Fs.remove_tree(home)?
+    }
+}

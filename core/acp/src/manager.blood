@@ -105,6 +105,11 @@ priv fn Manager.handle(mut m: Manager, move item: Inbox) needs { std.sys.Process
         .Forget { thread } => {
             if m.take(thread) is .Some(p) { m.forget(move p) }
         },
+        .Launch { command, env } => {
+            if command != m.config.command || env != m.config.env { m.server.outdated = true }
+            m.config.command = command
+            m.config.env = env
+        },
         .List { cwd } => {
             for p in m.slots {
                 if p.listing { return }
@@ -160,17 +165,11 @@ priv fn Manager.others_busy(m: Manager) -> bool {
 }
 
 priv fn Manager.sign_in_message(m: Manager) -> str {
-    match m.config.profile {
-        .Antigravity => ANTIGRAVITY_SIGN_IN_MSG,
-        .Generic => "The ACP agent isn't signed in. Sign in and try again.",
-    }
+    agent_spec(m.config.profile).sign_in_message
 }
 
 priv fn Manager.is_sign_in_error(m: Manager, code: i64, message: str) -> bool {
-    match m.config.profile {
-        .Antigravity => antigravity_is_sign_in_error(code, message),
-        .Generic => code == -32000,
-    }
+    agent_is_sign_in_error(m.config.profile, code, message)
 }
 
 // The shared process.
@@ -195,20 +194,14 @@ priv fn Manager.start_server(mut m: Manager) needs { std.sys.Process, std.sys.Fs
     let id = m.processes
     let mark = m.mark_of(id)
     let words: Vec<str> = ["env", "$MARK=$mark"]
-    if m.config.profile is .Antigravity {
-        for pair in antigravity_env(m.config) { words.push(pair.clone()) }
-    }
+    for pair in agent_spawn_env(m.config) { words.push(pair.clone()) }
     for pair in m.config.env { words.push(pair.clone()) }
     for word in m.config.command { words.push(word.clone()) }
-    if m.config.profile is .Antigravity {
-        for arg in antigravity_spawn_args(m.config) { words.push(arg.clone()) }
-    } else {
-        for arg in m.config.args { words.push(arg.clone()) }
-    }
+    for arg in agent_spawn_args(m.config) { words.push(arg.clone()) }
     m.server = Server { id, mark }
     let request = m.expect(.Initialize, "")
     m.send(initialize_line(request, m.config.profile, m.config.client_file_reads))
-    let launch = Launch { id, words, tx: m.tx.share() }
+    let launch = Launch { id, profile: m.config.profile, words, tx: m.tx.share() }
     m.live.insert(id)
     match std.sys.Thread.spawn(move launch, { move l => read_process(move l) }) {
         .Ok(thread) => m.keep(move thread),
@@ -323,6 +316,9 @@ priv fn unload_slot(mut p: Slot) {
     p.applied_mode = ""
     p.applied_model = ""
     p.applied_effort = ""
+    p.applied_options = []
+    p.model_synced_once = false
+    p.effort_synced_once = false
     p.stuck = false
 }
 
@@ -364,8 +360,12 @@ priv fn apply_spec(mut p: Slot, move spec: Spec) {
         p.applied_mode = ""
         p.applied_model = ""
         p.applied_effort = ""
+        p.applied_options = []
+        p.model_synced_once = false
+        p.effort_synced_once = false
         p.stuck = false
     }
+    if spec.mcp_servers != p.spec.mcp_servers { p.loaded = false }
     p.spec = move spec
 }
 
@@ -406,14 +406,14 @@ priv fn Manager.advance(mut m: Manager, mut p: Slot) needs { std.sys.Process, st
         if !p.session.is_empty() {
             let request = m.expect(.Open { resumed: true }, p.spec.thread)
             let line = if m.server.can_resume {
-                resume_session_line(request, p.session, p.spec.cwd)
+                resume_session_line(request, p.session, p.spec.cwd, p.spec.mcp_servers)
             } else {
-                load_session_line(request, p.session, p.spec.cwd)
+                load_session_line(request, p.session, p.spec.cwd, p.spec.mcp_servers)
             }
             m.send(line)
         } else {
             let request = m.expect(.Open { resumed: false }, p.spec.thread)
-            m.send(new_session_line(request, p.spec.cwd))
+            m.send(new_session_line(request, p.spec.cwd, p.spec.mcp_servers))
         }
         return
     }
@@ -434,26 +434,93 @@ priv fn Manager.advance(mut m: Manager, mut p: Slot) needs { std.sys.Process, st
 }
 
 priv fn Manager.sync_session_options(mut m: Manager, mut p: Slot) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
-    let want_mode = match m.config.profile {
-        .Antigravity => antigravity_session_mode(p.spec.mode, p.available_modes),
-        .Generic => if p.spec.mode.is_empty() { "default" } else { p.spec.mode.clone() },
-    }
+    let spec_def = agent_spec(m.config.profile)
+    let want_mode = agent_session_mode(m.config.profile, p.spec.mode, p.available_modes)
     if !want_mode.is_empty() && want_mode != p.applied_mode && (p.available_modes.is_empty() || p.available_modes.contains(want_mode)) {
         p.applied_mode = want_mode.clone()
-        let req = m.expect(.SetMode, p.spec.thread)
-        m.send(set_mode_line(req, p.session, want_mode))
+        if !p.mode_config_id.is_empty() && (spec_def.mode_via_config || p.modes_from_config) {
+            let req = m.expect(.SetConfig, p.spec.thread)
+            m.send(set_config_line(req, p.session, p.mode_config_id, want_mode))
+        } else {
+            let req = m.expect(.SetMode, p.spec.thread)
+            m.send(set_mode_line(req, p.session, want_mode))
+        }
     }
-    if !p.spec.model.is_empty() && p.spec.model != ANTIGRAVITY_DEFAULT_MODEL && p.spec.model != p.applied_model {
+    let placeholder = spec_def.default_model_placeholder
+    let has_explicit_model = !p.spec.model.is_empty() && (placeholder.is_empty() || p.spec.model != placeholder)
+    if has_explicit_model && (p.spec.model != p.applied_model || (spec_def.always_write_model_and_effort && !p.model_synced_once)) {
         p.applied_model = p.spec.model.clone()
+        p.model_synced_once = true
         let req = m.expect(.SetConfig, p.spec.thread)
         m.send(set_config_line(req, p.session, "model", p.spec.model))
     }
-    if !p.spec.effort.is_empty() && p.spec.effort != p.applied_effort {
-        let cfg_id = if !p.thought_config_id.is_empty() { p.thought_config_id.clone() } else { "thought_level" }
-        p.applied_effort = p.spec.effort.clone()
-        let req = m.expect(.SetConfig, p.spec.thread)
-        m.send(set_config_line(req, p.session, cfg_id, p.spec.effort))
+    let cfg_id = if !p.thought_config_id.is_empty() { p.thought_config_id.clone() } else { "thought_level" }
+    let want_effort = if !p.spec.effort.is_empty() {
+        p.spec.effort.clone()
+    } else if spec_def.always_write_model_and_effort && !p.effort_synced_once && !p.current_effort.is_empty() {
+        p.current_effort.clone()
+    } else {
+        ""
     }
+    if !want_effort.is_empty() && (want_effort != p.applied_effort || (spec_def.always_write_model_and_effort && !p.effort_synced_once)) {
+        p.applied_effort = want_effort.clone()
+        p.effort_synced_once = true
+        let req = m.expect(.SetConfig, p.spec.thread)
+        m.send(set_config_line(req, p.session, cfg_id, want_effort))
+    }
+    // Forward extra option selections (e.g. contextWindow, fastMode) when present.
+    for (oid, oval) in parse_extra_options(p.spec.options) {
+        if oid == "mode" || oid == "model" || oid == "effort" || oid == "reasoningEffort" || oid == cfg_id { continue }
+        if option_matches(p.applied_options, oid, oval) { continue }
+        set_applied_option(mut p.applied_options, oid, oval)
+        let req = m.expect(.SetConfig, p.spec.thread)
+        m.send(set_config_line(req, p.session, oid, oval))
+    }
+}
+
+priv fn parse_extra_options(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let t = raw.trim()
+    if t.is_empty() || t == "[]" || t == "null" { return out }
+    let bytes = std.bytes.of_str(t)
+    let _ = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if !(cur.kind()? is .Array) { return out }
+        while cur.next_elem()? is .Some(entry) {
+            let oid = entry.str_or("id", "")?
+            if oid.is_empty() { continue }
+            if entry.opt_field("value")? is .Some(v) {
+                let oval = if v.kind()? is .Str {
+                    v.as_str()?
+                } else if v.kind()? is .Bool {
+                    if v.as_bool()? { "true" } else { "false" }
+                } else {
+                    ""
+                }
+                if !oval.is_empty() { out.push((oid, oval)) }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => {},
+    }
+    out
+}
+
+priv fn option_matches(applied: Vec<(str, str)>, id: str, value: str) -> bool {
+    for (k, v) in applied {
+        if k == id { return v == value }
+    }
+    false
+}
+
+priv fn set_applied_option(mut applied: Vec<(str, str)>, id: str, value: str) {
+    for i in 0..applied.len() {
+        if applied[i].0 == id {
+            applied[i] = (id.clone(), value.clone())
+            return
+        }
+    }
+    applied.push((id.clone(), value.clone()))
 }
 
 priv fn Manager.end_turn(mut m: Manager, mut p: Slot, outcome: shape.Outcome, error: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
@@ -555,8 +622,10 @@ priv fn Manager.from_process(mut m: Manager, id: u64, move msg: Msg) needs { std
         },
         .Reply { id: request, reply } => m.on_reply(request, reply),
         .Update { session, update } => m.on_update(session, move update),
+        .Ext { session, method, event_type, agent_id } => m.on_ext(session, method, event_type, agent_id),
         .Ask { session, rpc, ask } => m.on_ask(session, rpc, move ask),
         .ReadFile { session, rpc, path, line, limit } => m.on_read_file(session, rpc, path, line, limit),
+        .ReplyRaw { rpc, result } => m.send(result_line(rpc, result)),
         .Refuse { rpc, method } => m.send(refusal_line(rpc, "Blood doesn't support $method")),
         .Closed { message } => {
             kill_tree(0, m.server.mark)
@@ -591,15 +660,9 @@ priv fn Manager.on_reply(mut m: Manager, id: u64, reply: Reply) needs { std.sys.
             m.server.can_audio = reply.can_audio
             m.server.can_embedded = reply.can_embedded
             m.server.auth_methods = reply.auth_methods.clone()
-            m.server.supports_steer = match m.config.profile {
-                .Antigravity => antigravity_supports_steering(reply.agent_version),
-                .Generic => false,
-            }
+            m.server.supports_steer = agent_supports_steering(m.config.profile, reply.agent_version)
             if !m.config.auth_method.is_empty() {
-                let method_id = match m.config.profile {
-                    .Antigravity => antigravity_auth_method(m.config.auth_method, reply.auth_methods),
-                    .Generic => m.config.auth_method.clone(),
-                }
+                let method_id = agent_auth_method(m.config.profile, m.config.auth_method, reply.auth_methods)
                 let req = m.expect(.Authenticate, "")
                 m.send(authenticate_line(req, method_id))
             } else {
@@ -628,6 +691,9 @@ priv fn Manager.on_reply(mut m: Manager, id: u64, reply: Reply) needs { std.sys.
                 if m.take(pending.thread) is .Some(p) {
                     p.config_options = reply.config_options.clone()
                     if !reply.thought_config_id.is_empty() { p.thought_config_id = reply.thought_config_id.clone() }
+                    if !reply.mode_config_id.is_empty() { p.mode_config_id = reply.mode_config_id.clone() }
+                    if !reply.available_modes.is_empty() { p.available_modes = reply.available_modes.clone() }
+                    if !reply.current_effort.is_empty() { p.current_effort = reply.current_effort.clone() }
                     m.slots.push(move p)
                 }
             }
@@ -669,14 +735,7 @@ priv fn Manager.on_opened(mut m: Manager, thread: str, resumed: bool, reply: Rep
             m.slots.push(move p)
             return
         }
-        let low = ascii_lower(reply.error)
-        let stale = resumed && (
-            reply.error_code == -32602 ||
-            reply.error_code == -32002 ||
-            low.contains("not found") ||
-            low.contains("invalid session") ||
-            low.contains("another workspace")
-        )
+        let stale = resumed && agent_is_lost_session_error(m.config.profile, reply.error_code, reply.error, reply.error_service)
         if stale { p.session = "" }
         p.warm = false
         m.end_turn(mut p, .Failed, if stale { shape.LOST } else { "ACP couldn't open the session: ${reply.error}" })
@@ -687,9 +746,12 @@ priv fn Manager.on_opened(mut m: Manager, thread: str, resumed: bool, reply: Rep
         }
         if !reply.session_id.is_empty() { p.session = reply.session_id.clone() }
         if !reply.available_modes.is_empty() { p.available_modes = reply.available_modes.clone() }
+        if !reply.mode_config_id.is_empty() { p.mode_config_id = reply.mode_config_id.clone() }
+        if reply.modes_from_config { p.modes_from_config = true }
         if !reply.current_mode.is_empty() { p.applied_mode = reply.current_mode.clone() }
         if !reply.config_options.is_empty() { p.config_options = reply.config_options.clone() }
         if !reply.thought_config_id.is_empty() { p.thought_config_id = reply.thought_config_id.clone() }
+        if !reply.current_effort.is_empty() { p.current_effort = reply.current_effort.clone() }
         p.loaded = true
         m.advance(mut p)
     }
@@ -785,13 +847,45 @@ priv fn Manager.slot_of(m: Manager, session: str) -> Option<u64> {
     .None
 }
 
+priv fn Manager.on_ext(mut m: Manager, session: str, method: str, event_type: str, agent_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if !agent_spec(m.config.profile).settle_on_copilot_idle { return }
+    if method != "github.com/copilot/sessionEvent" || !agent_id.is_empty() { return }
+    let .Some(i) = m.slot_of(session) else { return }
+    let .Some(p) = take_at(mut m.slots, i) else { return }
+    if std.mem.replace(mut p.turn, .None) is .Some(turn) {
+        let t = turn
+        if event_type == "assistant.turn_start" {
+            t.copilot_turn_started = true
+            p.turn = .Some(move t)
+        } else if event_type == "assistant.idle" && t.copilot_turn_started && t.phase == .Running {
+            // Drop the still-open `session/prompt` RPC so a late reply cannot end a newer turn
+            // or hold the server open past its idle timeout.
+            let kept: Vec<Pending> = []
+            for pending in std.mem.replace(mut m.server.pending, []) {
+                if !(pending.what is .Prompt && pending.thread == p.spec.thread) {
+                    kept.push(pending.clone())
+                }
+            }
+            m.server.pending = kept
+            p.turn = .Some(move t)
+            m.end_turn(mut p, .Completed, "")
+        } else {
+            p.turn = .Some(move t)
+        }
+    }
+    m.slots.push(move p)
+}
+
 priv fn Manager.on_update(mut m: Manager, session: str, move update: Update) {
     let .Some(i) = m.slot_of(session) else { return }
     let .Some(p) = take_at(mut m.slots, i) else { return }
     match move update {
-        .ConfigOptions { raw_json, thought_config_id } => {
+        .ConfigOptions { raw_json, thought_config_id, mode_config_id, available_modes, current_effort, .. } => {
             p.config_options = raw_json
             if !thought_config_id.is_empty() { p.thought_config_id = thought_config_id }
+            if !mode_config_id.is_empty() { p.mode_config_id = mode_config_id }
+            if !available_modes.is_empty() { p.available_modes = available_modes }
+            if !current_effort.is_empty() { p.current_effort = current_effort }
         },
         .ModeUpdated { mode_id } => {
             p.applied_mode = mode_id
@@ -830,7 +924,7 @@ priv fn Manager.in_turn(mut m: Manager, mut p: Slot, move update: Update) {
         },
         .Tool { id, title, kind, status, raw_input, input, output, has_old_text, has_exit_code, exit_code } => {
             let item = "${turn.tag}:$id"
-            if antigravity_is_update_steps(kind, title) {
+            if agent_is_plan_tool(m.config.profile, kind, title) {
                 if antigravity_update_steps_text(raw_input) is .Some(plan_text) {
                     if !turn.text_open {
                         turn.text_seq += 1
@@ -842,7 +936,7 @@ priv fn Manager.in_turn(mut m: Manager, mut p: Slot, move update: Update) {
                 return
             }
             let at = open_at(turn, item)
-            let name = antigravity_tool_name(kind, title, has_old_text)
+            let name = agent_tool_name(m.config.profile, kind, title, has_old_text)
             if at is .None {
                 turn.thought_open = false
                 if turn.text_open {
@@ -967,6 +1061,13 @@ priv fn Manager.ask_of(mut m: Manager, mut p: Slot, rpc: str, move ask: Ask) nee
             m.emit(p.spec.thread, .Asked { request: request.clone(), item, name: "AskUserQuestion", input: input.clone() })
             p.asked.push(Question { request, rpc: rpc.clone(), ask: move ask })
         },
+        .Form { tool_call_id, input, .. } => {
+            // Questions to the person are always shown, even in full-access mode.
+            let request = "acp-${m.server.id}-$rpc"
+            let item = "${turn.tag}:$tool_call_id"
+            m.emit(p.spec.thread, .Asked { request: request.clone(), item, name: "AskUserQuestion", input: input.clone() })
+            p.asked.push(Question { request, rpc: rpc.clone(), ask: move ask })
+        },
     }
     p.turn = .Some(move turn)
 }
@@ -1059,7 +1160,7 @@ priv fn Manager.settle(mut m: Manager) needs { std.sys.Process, std.sys.Fs, std.
     }
     if !m.server.pending.is_empty() || m.others_busy() {
         m.server.idle_at = 0
-    } else if stuck {
+    } else if stuck || m.server.outdated {
         m.kill_server()
     } else if m.server.idle_at == 0 {
         m.server.idle_at = std.sys.Clock.now() + m.config.idle_ms * MS

@@ -1,0 +1,100 @@
+/// How a provider instance is started: the program, its config folder, extra arguments and
+/// environment, and whether it is on. Read from settings when a chat or a writer needs it.
+namespace coreapp
+
+pub struct Launch {
+    pub instance: str,
+    pub driver: str,
+    pub enabled: bool,
+    pub command: Vec<str>,
+    pub env: Vec<str>,
+    pub extra_args: Vec<str>,
+    pub home: str,
+}
+
+/// The instance a chat's `modelSelection.instanceId` names. Built-in drivers keep their own id.
+pub fn launch_of(settings: str, instance: str, tools: Tools) -> Launch {
+    let id: str = if instance.is_empty() { "claudeAgent" } else { instance.clone() }
+    let entry: str = inner(inner(settings, "providerInstances"), id)
+    let named: str = text_field(entry, "driver")
+    let driver: str = if named.is_empty() { id.clone() } else { named }
+    let config: str = inner(entry, "config")
+    let on: bool = enabled_of(entry, config)
+    let usual: str = usual_program(driver, tools)
+    let asked: str = text_field(config, "binaryPath").trim()
+    let program: str = if asked.is_empty() { usual } else { expand_home(asked, tools.home()) }
+    let command: Vec<str> = [program]
+    let extra: Vec<str> = split_args(text_field(config, "launchArgs"))
+    for word in extra { command.push(word.clone()) }
+    let home: str = expand_home(text_field(config, "homePath").trim(), tools.home())
+    let env: Vec<str> = env_of(entry)
+    if !home.is_empty() {
+        if driver == "claudeAgent" { env.push("CLAUDE_CONFIG_DIR=$home") }
+        else if driver == "codex" { env.push("CODEX_HOME=$home") }
+        else if driver == "githubCopilot" { env.push("COPILOT_HOME=$home") }
+        else if driver == "antigravity" { env.push("GEMINI_HOME=$home") }
+    }
+    Launch { instance: id, driver, enabled: on, command, env, extra_args: extra, home }
+}
+
+/// The program a driver uses when settings name none.
+priv fn usual_program(driver: str, tools: Tools) -> str {
+    if driver == "codex" { if tools.codex.is_empty() { "codex" } else { tools.codex.clone() } }
+    else if driver == "claudeAgent" { if tools.claude.is_empty() { "claude" } else { tools.claude.clone() } }
+    else {
+        for (name, program) in tools.others { if name == driver { return program.clone() } }
+        driver.clone()
+    }
+}
+
+priv fn enabled_of(entry: str, config: str) -> bool {
+    if inner(entry, "enabled") == "false" { return false }
+    if inner(config, "enabled") == "false" { return false }
+    true
+}
+
+priv fn env_of(entry: str) -> Vec<str> {
+    let raw: str = inner(entry, "environment")
+    if raw.is_empty() || raw == "null" { return [] }
+    let found: Option<Vec<str>> = try {
+        let list: std.json.Cursor = std.json.Cursor.new(raw)
+        let out: Vec<str> = []
+        while list.next_elem()? is .Some(one) {
+            let name: str = one.str_or("name", "")?
+            let value: str = one.str_or("value", "")?
+            if !name.is_empty() { out.push("$name=$value") }
+        }
+        .Some(out)
+    } catch { _ => .None }
+    found ?? []
+}
+
+/// Words of a launch-arguments text. Quotes keep spaces together.
+pub fn split_args(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur: Vec<u8> = []
+    let started: bool = false
+    let quote: u8 = 0
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 } else { cur.push(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            started = true
+        } else if b == ' ' || b == '\t' || b == '\n' {
+            if started { words.push(std.text.from_utf8_lossy(cur)); cur.clear(); started = false }
+        } else {
+            cur.push(b)
+            started = true
+        }
+    }
+    if started { words.push(std.text.from_utf8_lossy(cur)) }
+    words
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { home.clone() }
+    else if path.starts_with("~/") { std.path.join(home, path[2u64..path.len()].clone()) }
+    else { path.clone() }
+}

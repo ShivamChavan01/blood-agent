@@ -1,0 +1,103 @@
+/// `review.getDiffFileContents`: the old and new text of one file, for expanding folded context.
+namespace work
+
+const CONTENTS_MAX_BYTES: u64 = 1_048_576u64
+
+/// Implements `review.getDiffFileContents`. Missing sides are empty, as T3 Code does for new and deleted files.
+pub fn diff_file_contents(payload_json: str) -> str needs { std.sys.Process, std.sys.Fs } fails { WorkError } {
+    let pbytes: Vec<u8> = payload_bytes(payload_json)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cwd: str = require_dir_cwd(req_str_field(c, "cwd")?)?
+    let source_kind: str = req_str_field(c, "sourceKind")?
+    let change_type: str = req_str_field(c, "changeType")?
+    let old_path: str = req_str_field(c, "oldPath")?
+    let new_path: str = req_str_field(c, "newPath")?
+    let base_ref: Option<str> = opt_str_field(c, "baseRef")?
+    let head_ref: Option<str> = opt_str_field(c, "headRef")?
+    check_rel_path(old_path)?
+    check_rel_path(new_path)?
+    if source_kind != "working-tree" && source_kind != "branch-range" && source_kind != "commit" {
+        fail make_error(.BadInput, "unknown sourceKind '$source_kind'")
+    }
+    match base_ref.clone() {
+        .Some(r) => if !r.is_empty() { validate_git_ref(r)? },
+        .None => (),
+    }
+    match head_ref.clone() {
+        .Some(r) => if !r.is_empty() { validate_git_ref(r)? },
+        .None => (),
+    }
+    let repo: RepoInfo = require_repo(cwd.clone())?
+    let old_contents: str = if change_type == "new" { "" } else {
+        let rev: str = old_revision(repo.clone(), source_kind, base_ref, head_ref.clone())?
+        read_at_revision(repo.root.clone(), rev, old_path)?
+    }
+    let new_contents: str = if change_type == "deleted" { "" } else if source_kind == "commit" {
+        let .Some(sha) = head_ref else { fail make_error(.BadInput, "commit contents need headRef") }
+        read_at_revision(repo.root.clone(), sha, new_path)?
+    } else {
+        read_working_file(repo.root, new_path)?
+    }
+    let j: JsonBuf = JsonBuf.new(old_contents.len() + new_contents.len() + 48u64)
+    j.raw("{\"oldContents\":")
+    j.str_val(old_contents)
+    j.raw(",\"newContents\":")
+    j.str_val(new_contents)
+    j.byte('}')
+    j.into_str()
+}
+
+priv fn check_rel_path(path: str) fails { WorkError } {
+    if path.is_empty() || path.contains("\0") { fail make_error(.BadInput, "path is empty or has a NUL") }
+    if path.starts_with("/") || path.starts_with("-") { fail make_error(.OutsideRoot, "path must be relative: $path") }
+    for seg in path.split("/") { if seg == ".." { fail make_error(.OutsideRoot, "path escapes the repository: $path") } }
+}
+
+priv fn old_revision(repo: RepoInfo, source_kind: str, base_ref: Option<str>, head_ref: Option<str>) -> str needs { std.sys.Process } fails { WorkError } {
+    if source_kind == "commit" {
+        match base_ref {
+            .Some(b) if !b.is_empty() => return b.clone(),
+            _ => fail make_error(.BadInput, "commit contents need baseRef"),
+        }
+    }
+    if source_kind == "working-tree" {
+        match base_ref {
+            .Some(b) if !b.is_empty() => return b.clone(),
+            _ => return "HEAD",
+        }
+    }
+    match base_ref {
+        .Some(b) if !b.is_empty() => {
+            let name: str = b.clone()
+            let out: std.sys.BytesOutput = run_git_raw(repo.root, "", true, [], ["merge-base", "--", name.clone(), "HEAD"], 256u64)?
+            if out.status is .Code(0) {
+                let s: str = std.sys.decode_utf8_lossy(out.stdout).trim()
+                if validate_merge_base(s.clone()) { return s }
+            }
+            name
+        },
+        _ => match repo.default_base_ref {
+            .Some(b) => b.clone(),
+            .None => match head_ref { .Some(h) if !h.is_empty() => h.clone(), _ => "HEAD" },
+        },
+    }
+}
+
+priv fn read_at_revision(root: str, rev: str, path: str) -> str needs { std.sys.Process } fails { WorkError } {
+    let spec: str = "$rev:$path"
+    let out: std.sys.BytesOutput = run_git_raw(root, "", true, [], ["show", spec], CONTENTS_MAX_BYTES)?
+    if !(out.status is .Code(0)) { return "" }
+    decode_utf8_safe_trunc(out.stdout, out.truncated)
+}
+
+priv fn read_working_file(root: str, path: str) -> str needs { std.sys.Fs } fails { WorkError } {
+    let full: str = std.path.join(root, path)
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, CONTENTS_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let slice: [u8] = bytes.view_of()
+    for i in 0u64..slice.len { if slice[i] == 0u8 { return "" } }
+    try { bytes.to_str()? } catch { std.Malformed { .. } => "" }
+}

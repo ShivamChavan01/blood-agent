@@ -1,0 +1,58 @@
+/// A long chat opens with its newest part. The parts before it come when you scroll up to them, or jump to
+/// something that was found in them.
+namespace window
+
+/// How close to the top the next part is asked for, so that it is usually there before you are.
+const EARLY: f32 = 2_400.0
+
+struct Earlier {
+    /// Where the next part ends, in the core's words. Empty when the whole chat is here.
+    place: str = "",
+    /// The request that is out.
+    of: u64 = 0,
+    /// The item to show once it has come.
+    seek: str = "",
+    /// Whether the request that is out goes as far back as that item.
+    far: bool = false,
+}
+
+fn State.ask_earlier(mut s: State) {
+    if s.earlier.place.is_empty() || s.earlier.of != 0 || s.open.is_empty() || s.lost { return }
+    let through = if s.earlier.seek.is_empty() { "" } else { ",\"throughEntryId\":${std.json.encode(s.earlier.seek)}" }
+    let of = s.order("orchestration.getThreadHistoryPage", "{\"threadId\":${std.json.encode(s.open)},\"cursor\":${std.json.encode(s.earlier.place)}$through}")
+    s.earlier.of = of
+    s.earlier.far = !s.earlier.seek.is_empty()
+    s.jobs.insert(of, .Earlier)
+}
+
+/// Asks for more when the top is near.
+fn State.near_top(mut s: State) { if s.scroll < EARLY { s.ask_earlier() } }
+
+/// Puts an earlier part in front, without moving what you are reading.
+fn State.take_earlier(mut s: State, of: u64, move items: Vec<Item>, place: str) needs { ui.WindowHost } {
+    let _ = s.jobs.remove(of)
+    if of != s.earlier.of { return }
+    s.earlier.of = 0
+    s.earlier.place = place.clone()
+    let had: Set<str> = Set.new()
+    for i in s.items { let _ = had.insert(i.id.clone()) }
+    let all: Vec<Item> = []
+    for i in move items { if !had.contains(i.id) { all.push(move i) } }
+    let n = all.len()
+    let old = std.mem.replace(mut s.items, [])
+    for i in move old { all.push(move i) }
+    s.items = move all
+    for i in 0..n { s.lay(i) }
+    let before = s.tall
+    let at = s.scroll
+    let stuck = s.stuck
+    s.forget()
+    s.stack(0)
+    if !stuck { s.scroll = at + s.tall - before; s.settle() }
+    if !s.earlier.seek.is_empty() {
+        s.jump_to_match()
+        // One that was asked for while another part was on its way still has to be fetched.
+        if s.earlier.far || s.earlier.place.is_empty() { s.earlier.seek = "" } else { s.ask_earlier(); return }
+    }
+    s.near_top()
+}

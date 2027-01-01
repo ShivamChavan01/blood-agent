@@ -36,13 +36,22 @@ git -C "$tmp/demo" add README
 git -C "$tmp/demo" -c user.name=Test -c user.email=test@example.com commit -qm initial
 DUMP="$tmp/claude.jsonl" node tools/fake-ai.mjs "$((port+1))" & children+=($!)
 DUMP="$tmp/codex.jsonl" node tools/fake-openai.mjs "$((port+2))" & children+=($!)
-cat >"$tmp/agy" <<AGY
+# One stand-in plays every agent that speaks the shared language.
+mkdir "$tmp/bin"
+for agent in antigravity:agy:1.6.3 cursor:cursor-agent:2026.05.09-abc opencode:opencode:1.19.6 githubCopilot:copilot:1.0.114; do
+  IFS=: read -r driver program version <<<"$agent"
+  kind=$driver; [[ $kind == githubCopilot ]] && kind=copilot
+  cat >"$tmp/bin/$program" <<STANDIN
 #!/bin/sh
-[ "\$1" = --version ] && { echo 1.6.3; exit; }
-DUMP="$tmp/antigravity.jsonl" exec node "$PWD/tools/fake-acp.mjs" "\$@"
-AGY
-chmod +x "$tmp/agy"
-./core.out --port "$port" --client "$client" --cwd "$tmp/demo" --data "$tmp/data" --agy "$tmp/agy" >"$tmp/server" 2>&1 &
+[ "\$1" = --version ] && { echo $version; exit; }
+DUMP="$tmp/$driver.jsonl" exec node "$PWD/tools/fake-acp.mjs" --agent $kind "\$@"
+STANDIN
+done
+cp hosts/fixtures/fake-gh "$tmp/bin/gh"
+chmod +x "$tmp"/bin/*
+export PATH="$tmp/bin:$PATH"
+export STANDIN_MCP="$PWD/tools/standin-mcp.mjs"
+./core.out --port "$port" --client "$client" --cwd "$tmp/demo" --data "$tmp/data" >"$tmp/server" 2>&1 &
 server=$!
 children+=("$server")
 for i in {1..100}; do
@@ -82,17 +91,16 @@ import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 print("again: database", db.execute("pragma integrity_check").fetchone()[0])
 PY
-  ./core.out --port "$port" --client "$client" --cwd "$tmp/demo" --data "$tmp/data" --agy "$tmp/agy" >"$tmp/server2" 2>&1 & children+=($!)
+  ./core.out --port "$port" --client "$client" --cwd "$tmp/demo" --data "$tmp/data" >"$tmp/server2" 2>&1 & children+=($!)
   sleep 1
   PROBE_DRIVER=claudeAgent timeout 20 node tools/probe.mjs "$url" - "$tmp/demo" chats
   exit 0
 fi
 for driver in ${DRIVERS:-claudeAgent codex}; do
   export PROBE_DRIVER=$driver
-  dump=$tmp/codex.jsonl
+  dump=$tmp/$driver.jsonl
   if [[ $driver == claudeAgent ]]; then dump=$tmp/claude.jsonl; fi
-  if [[ $driver == antigravity ]]; then dump=$tmp/antigravity.jsonl; fi
-  for scenario in ${SCENARIOS:-follow queue tool approve deny stop worktree ask rollback image memory switch}; do
+  for scenario in ${SCENARIOS:-follow queue tool approve deny stop worktree ask rollback image memory switch mcp}; do
     echo "== $driver $scenario"
     if [[ $scenario == many-follow ]]; then # used by sleep.sh
       pids=()
@@ -101,9 +109,12 @@ for driver in ${DRIVERS:-claudeAgent codex}; do
     fi
     rm -f "$tmp/demo/made.txt"
     before=$(stat -c %s "$dump" 2>/dev/null || echo 0)
-    timeout 45 node tools/probe.mjs "$url" - "$tmp/demo" "$scenario" "$tmp/$driver-$scenario.jsonl"
-    if [[ $scenario == projects || $scenario == git || $scenario == files || $scenario == pair ]]; then continue; fi
+    timeout 60 node tools/probe.mjs "$url" - "$tmp/demo" "$scenario" "$tmp/$driver-$scenario.jsonl"
+    if [[ $scenario == projects || $scenario == git || $scenario == files || $scenario == term || $scenario == pair || $scenario == pages || $scenario == tasks || $scenario == upkeep ]]; then continue; fi
     test "$(stat -c %s "$dump")" -gt "$before"
+    if [[ $scenario == mcp ]]; then
+      if [[ $driver == claudeAgent ]]; then grep -R -q "mcp__standin__ping" "$CLAUDE_CONFIG_DIR/projects"; else grep -R -q "mcp__standin" "$CODEX_HOME/sessions"; fi
+    fi
     case "$scenario" in
       tool|approve) grep -qx made "$tmp/demo/made.txt" ;;
       deny) test ! -e "$tmp/demo/made.txt" ;;

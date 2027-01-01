@@ -1,0 +1,171 @@
+/// Runs several ACP drivers side by side, starting each lazily only when used.
+/// One chat can switch drivers between turns; each driver's process stays idle and closes on its
+/// own timeout.
+namespace acp
+
+priv linear struct FleetEntry {
+    driver: str,
+    fleet: Fleet,
+}
+
+pub linear struct MultiFleet {
+    priv configs: Vec<Config>,
+    priv sink: std.sync.Sink<shape.Event>,
+    priv fleets: Vec<FleetEntry>,
+    /// Last driver that ran or warmed each thread, for routing `answer`, `stop`, and `steer`.
+    priv active: Map<str, str>,
+}
+
+pub fn MultiFleet.new(move configs: Vec<Config>, move sink: std.sync.Sink<shape.Event>) -> MultiFleet {
+    MultiFleet { configs, sink, fleets: Vec.new_linear(), active: Map.new() }
+}
+
+pub fn MultiFleet.has_driver(m: MultiFleet, driver: str) -> bool {
+    for c in m.configs {
+        if c.driver == driver { return true }
+    }
+    false
+}
+
+pub fn MultiFleet.drivers(m: MultiFleet) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in m.configs { out.push(c.driver.clone()) }
+    out
+}
+
+priv fn MultiFleet.config_for(m: MultiFleet, driver: str) -> Option<Config> {
+    for c in m.configs {
+        if c.driver == driver { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn MultiFleet.index_of(m: MultiFleet, driver: str) -> Option<u64> {
+    for i in 0..m.fleets.len() {
+        if m.fleets[i].driver == driver { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MultiFleet.ensure(mut m: MultiFleet, driver: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    if m.index_of(driver) is .Some(i) { return .Some(i) }
+    let .Some(cfg) = m.config_for(driver) else { return .None }
+    let spawned: Option<Fleet> = try {
+        .Some(Fleet.new(move cfg, m.sink.share())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fleet) = move spawned else { return .None }
+    m.fleets.push_linear(FleetEntry { driver: driver.clone(), fleet })
+    .Some(m.fleets.len() - 1)
+}
+
+priv fn MultiFleet.fail_missing(m: MultiFleet, driver: str, thread: str, message: str) {
+    let _ = m.sink.send(.Agent {
+        thread: thread.clone(),
+        driver: driver.clone(),
+        event: .Finished { outcome: .Failed, error: message.clone(), input_tokens: 0, output_tokens: 0 },
+    })
+}
+
+/// Starts the driver's ACP process if needed and opens or resumes `spec.thread`.
+pub fn MultiFleet.warm(mut m: MultiFleet, driver: str, move spec: Spec) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(i) = m.ensure(driver) else { return }
+    m.active.insert(spec.thread.clone(), driver.clone())
+    m.fleets[i].fleet.warm(move spec)
+}
+
+/// Sends a message to `driver` for `spec.thread`, switching the thread's active driver if needed.
+pub fn MultiFleet.say(mut m: MultiFleet, driver: str, move spec: Spec, prompt: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    m.say_with(driver, move spec, prompt, "[]")
+}
+
+/// Sends a message with attachments JSON array to `driver` for `spec.thread`.
+pub fn MultiFleet.say_with(mut m: MultiFleet, driver: str, move spec: Spec, prompt: str, attachments: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let thread = spec.thread.clone()
+    let .Some(i) = m.ensure(driver) else {
+        m.fail_missing(driver, thread, "Driver '$driver' is not configured or could not start.")
+        return
+    }
+    m.active.insert(thread, driver.clone())
+    m.fleets[i].fleet.say_with(move spec, prompt, attachments)
+}
+
+/// Answers an `Asked` on the thread's active driver.
+pub fn MultiFleet.answer(m: MultiFleet, thread: str, request: str, allow: bool, message: str) {
+    if m.active.lookup(thread) is .Some(driver) {
+        if m.index_of(driver) is .Some(i) {
+            m.fleets[i].fleet.answer(thread, request, allow, message)
+        }
+    }
+}
+
+/// Allows an `Asked` for the rest of the session on the thread's active driver.
+pub fn MultiFleet.allow_for_session(m: MultiFleet, thread: str, request: str) {
+    if m.active.lookup(thread) is .Some(driver) {
+        if m.index_of(driver) is .Some(i) {
+            m.fleets[i].fleet.allow_for_session(thread, request)
+        }
+    }
+}
+
+/// Steers the running turn on the thread's active driver.
+pub fn MultiFleet.steer(m: MultiFleet, thread: str, message: str, prompt: str) {
+    m.steer_with(thread, message, prompt, "[]")
+}
+
+pub fn MultiFleet.steer_with(m: MultiFleet, thread: str, message: str, prompt: str, attachments: str) {
+    if m.active.lookup(thread) is .Some(driver) {
+        if m.index_of(driver) is .Some(i) {
+            m.fleets[i].fleet.steer_with(thread, message, prompt, attachments)
+        }
+    }
+}
+
+/// Stops the running turn on the thread's active driver.
+pub fn MultiFleet.stop(m: MultiFleet, thread: str) {
+    if m.active.lookup(thread) is .Some(driver) {
+        if m.index_of(driver) is .Some(i) {
+            m.fleets[i].fleet.stop(thread)
+        }
+    }
+}
+
+/// Forgets `thread` across every started driver so no stale session lingers.
+pub fn MultiFleet.forget(mut m: MultiFleet, thread: str) {
+    let _ = m.active.remove(thread)
+    for i in 0..m.fleets.len() {
+        m.fleets[i].fleet.forget(thread)
+    }
+}
+
+/// The program and extra variables of one driver. The words that make it speak ACP stay as they are.
+pub fn MultiFleet.set_launch(mut m: MultiFleet, driver: str, command: Vec<str>, env: Vec<str>) {
+    for i in 0..m.configs.len() {
+        if m.configs[i].driver != driver { continue }
+        m.configs[i].command = command.clone()
+        m.configs[i].env = env.clone()
+    }
+    if m.index_of(driver) is .Some(i) {
+        m.fleets[i].fleet.set_launch(command, env)
+    }
+}
+
+/// Opens an empty session on `driver` to read its models, emitting `shape.Event.Models`.
+pub fn MultiFleet.list_models(mut m: MultiFleet, driver: str, cwd: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let .Some(i) = m.ensure(driver) else {
+        let _ = m.sink.send(.Models { driver: driver.clone(), options: "", problem: "Driver '$driver' is not configured or could not start." })
+        return
+    }
+    m.fleets[i].fleet.list_models(cwd)
+}
+
+/// Closes every started driver fleet and releases the shared event sink.
+pub fn MultiFleet.close(move m: MultiFleet) {
+    let MultiFleet { configs: _, sink, fleets, active: _ } = move m
+    for entry in move fleets {
+        let FleetEntry { driver: _, fleet } = move entry
+        Fleet.close(move fleet)
+    }
+    std.sync.Sink.release(move sink)
+}

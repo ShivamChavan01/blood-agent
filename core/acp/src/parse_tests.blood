@@ -42,7 +42,7 @@ test "session mode mapping matches Antigravity quirks" {
 
 test "builds provider entry and models from session configOptions" {
     let cfg = r#"[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"gemini-3.8-flash","options":[{"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"},{"value":"gemini-3.8-pro","name":"Gemini 3.8 Pro"}]},{"id":"thought_level","category":"thought_level","name":"Thinking","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]"#
-    let entry = antigravity_provider_entry("1.5.26", "2026-12-29T00:00:00Z", "/home/u", cfg, "")
+    let entry = provider_entry(.Antigravity, true, "1.5.26", "2026-12-29T00:00:00Z", "/home/u", cfg, "")
     assert(entry.contains(r#""instanceId":"antigravity""#))
     assert(entry.contains(r#""driver":"antigravity""#))
     assert(entry.contains(r#""version":"1.5.26""#))
@@ -95,5 +95,119 @@ test "fs/read_text_file enforces workspace root, line/limit, and rejects NUL" {
         let _ = try std.sys.Fs.remove(sample)
         let _ = try std.sys.Fs.remove(bin)
         let _ = try std.sys.Fs.remove(dir)
+    }
+}
+
+test "parses captured opencode 1.19.6 initialize, session/new, and lost session error" {
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"close":{},"fork":{},"list":{},"resume":{}}},"authMethods":[{"description":"Run `opencode auth login` in the terminal","name":"Login with opencode","id":"opencode-login"}],"agentInfo":{"name":"OpenCode","version":"1.19.6"}}}"#
+    let out: Vec<Msg> = []
+    parse_line_for(.OpenCode, std.bytes.of_str(init).view_of(), mut out)?
+    assert out.len() == 1
+    let .Reply { reply, .. } = out[0].clone() else { assert false; return }
+    assert reply.agent_version == "1.19.6"
+    assert reply.can_load
+    assert reply.can_resume
+    assert reply.can_image
+    assert !reply.can_audio
+    assert reply.can_embedded
+
+    let opened = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_abc","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opencode/big-pickle","options":[{"value":"opencode/big-pickle","name":"OpenCode/Big Pickle"},{"value":"opencode/deepseek-v4.1-flash-free","name":"OpenCode/DeepSeek V4.1 Flash 1214 Free"}]},{"id":"mode","name":"Session Mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"plan","name":"plan"}]}]}}"#
+    let out2: Vec<Msg> = []
+    parse_line_for(.OpenCode, std.bytes.of_str(opened).view_of(), mut out2)?
+    assert out2.len() == 1
+    let .Reply { reply: s_reply, .. } = out2[0].clone() else { assert false; return }
+    assert s_reply.session_id == "ses_abc"
+    assert s_reply.mode_config_id == "mode"
+    assert s_reply.modes_from_config
+    assert s_reply.current_mode == "build"
+    assert s_reply.available_modes.contains("plan")
+    assert s_reply.available_modes.contains("build")
+
+    let lost = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error: OpenCode service failure","data":{"service":"session"}}}"#
+    let out3: Vec<Msg> = []
+    parse_line_for(.OpenCode, std.bytes.of_str(lost).view_of(), mut out3)?
+    let .Reply { reply: l_reply, .. } = out3[0].clone() else { assert false; return }
+    assert l_reply.error_service == "session"
+    assert agent_is_lost_session_error(.OpenCode, l_reply.error_code, l_reply.error, l_reply.error_service)
+    assert !agent_is_lost_session_error(.Antigravity, l_reply.error_code, l_reply.error, l_reply.error_service)
+
+    let cmds = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_abc","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"init","description":"setup"}]}}}"#
+    let out4: Vec<Msg> = []
+    parse_line_for(.OpenCode, std.bytes.of_str(cmds).view_of(), mut out4)?
+    assert out4.len() == 0
+}
+
+test "agent descriptors, versions, modes, and provider entries match contract" {
+    assert parse_cursor_version("2026.05.09-abc1234") == .Some((2026, 5, 9))
+    assert parse_cli_version(.Cursor, "2026.05.09-abc1234\n") == "2026.05.09-abc1234"
+    assert parse_cli_version(.OpenCode, "1.19.6\n") == "1.19.6"
+    assert parse_cli_version(.Copilot, "GitHub Copilot v1.0.114\n") == "1.0.114"
+    assert parse_cli_version(.Antigravity, "agy 1.5.26") == "1.5.26"
+
+    assert agent_session_mode(.Cursor, "plan", ["agent", "plan"]) == "plan"
+    assert agent_session_mode(.Cursor, "full-access", ["agent", "plan"]) == "agent"
+    assert agent_session_mode(.OpenCode, "plan", ["build", "plan"]) == "plan"
+    assert agent_session_mode(.OpenCode, "full-access", ["build", "plan"]) == "build"
+    assert agent_session_mode(.Copilot, "full-access", ["default", "plan"]) == "default"
+    assert agent_session_mode(.Copilot, "plan", ["default", "plan"]) == "plan"
+
+    assert profile_of_driver("antigravity") == .Some(.Antigravity)
+    assert profile_of_driver("cursor") == .Some(.Cursor)
+    assert profile_of_driver("opencode") == .Some(.OpenCode)
+    assert profile_of_driver("githubCopilot") == .Some(.Copilot)
+    assert profile_of_driver("grok") == .None
+
+    let missing = provider_entry(.Cursor, false, "", "2027-01-01T00:00:00Z", "/h", "[]", "")
+    assert missing.contains(r#""driver":"cursor""#)
+    assert missing.contains(r#""installed":false"#)
+    assert missing.contains(r#""enabled":false"#)
+    assert missing.contains(r#""version":null"#)
+    assert missing.contains(r#""availability":"unavailable""#)
+
+    let cfg = r#"[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"composer-2.5","options":[{"value":"auto","name":"Auto"},{"value":"composer-2.5","name":"Composer 2.5"}]},{"id":"thought_level","category":"thought_level","name":"Thinking","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"context_window","category":"context_window","name":"Context Window","type":"select","currentValue":"200k","options":[{"value":"200k","name":"200k"},{"value":"1m","name":"1M"}]},{"id":"fast_mode","name":"Fast Mode","type":"boolean","currentValue":false},{"id":"mode","category":"mode","name":"Mode","type":"select","currentValue":"agent","options":[{"value":"agent","name":"Agent"},{"value":"plan","name":"Plan"}]}]"#
+    let entry = provider_entry(.Cursor, true, "2026.05.09-abc1234", "2027-01-01T00:00:00Z", "/h", cfg, "")
+    assert entry.contains(r#""slug":"composer-2.5""#)
+    assert !entry.contains("antigravity-default")
+    assert entry.contains(r#""role":"reasoning""#)
+    assert entry.contains(r#""id":"context_window""#)
+    assert entry.contains(r#""id":"fast_mode","type":"boolean""#)
+    assert !entry.contains(r#""id":"mode""#)
+
+    let oc_opts = opencode_models_to_config_options("opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\n", "")
+    assert oc_opts.contains(r#""currentValue":"opencode/big-pickle""#)
+    let oc_models = models_from_session(.OpenCode, oc_opts)
+    assert oc_models.contains(r#""slug":"opencode/deepseek-v4.1-flash-free""#)
+}
+
+test "elicitation/create forms, declines, and copilot sessionEvent parsing" {
+    let form_req = r#"{"jsonrpc":"2.0","id":11,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Pick","requestedSchema":{"type":"object","properties":{"color":{"type":"string","enum":["red","green"]},"count":{"type":"integer"},"confirm":{"type":"boolean"}},"required":["color","count","confirm"]}}}"#
+    let out: Vec<Msg> = []
+    parse_line_for(.Cursor, std.bytes.of_str(form_req).view_of(), mut out)?
+    assert out.len() == 1
+    let .Ask { ask, .. } = out[0].clone() else { assert false; return }
+    assert permission_result(ask, true, false, r#"{"color":"green","count":"3","confirm":"false"}"#) == r#"{"action":"accept","content":{"color":"green","count":3,"confirm":false}}"#
+    assert permission_result(ask, true, false, r#"{"color":"green","count":"two","confirm":"false"}"#) == r#"{"action":"cancel"}"#
+    assert permission_result(ask, false, false, "") == r#"{"action":"cancel"}"#
+
+    let upload_req = r#"{"jsonrpc":"2.0","id":12,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Upload","requestedSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"_upload"}}}}}}"#
+    let out2: Vec<Msg> = []
+    parse_line_for(.Cursor, std.bytes.of_str(upload_req).view_of(), mut out2)?
+    assert out2.len() == 1
+    assert out2[0] is .ReplyRaw { rpc: "12", result: r#"{"action":"decline"}"# }
+
+    let copilot_note = r#"{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"c1","type":"assistant.idle","agentId":"sub-1","data":{}}}"#
+    let out3: Vec<Msg> = []
+    parse_line_for(.Copilot, std.bytes.of_str(copilot_note).view_of(), mut out3)?
+    assert out3.len() == 1
+    assert out3[0] is .Ext { session: "c1", event_type: "assistant.idle", agent_id: "sub-1", .. }
+}
+
+test "discover_provider_entry reports missing binary without spawning" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("PATH", "/nonexistent-acp-bin-dir")
+        let entry = discover_provider_entry(.Cursor, "2027-01-01T00:00:00Z", "/h", "[]", "")
+        assert entry.contains(r#""installed":false"#)
+        assert entry.contains(r#""enabled":false"#)
+        assert entry.contains(r#""availability":"unavailable""#)
     }
 }

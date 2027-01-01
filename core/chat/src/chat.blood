@@ -48,10 +48,14 @@ pub linear struct Chat {
     search_msgs: Vec<SearchMsgUpdate>,
     /// Root thread id remembered for deleted threads so `thread_family` can still resolve them.
     deleted_roots: Map<str, str>,
+    /// Worktrees of chats deleted since the start, as `worktree_users` lists them.
+    left_trees: Vec<str>,
     /// Where attached files are, to name them to an agent that wasn't there.
     pub attachments_dir: str,
     /// Where the text goes that doesn't fit into what an agent is told.
     pub earlier_dir: str,
+    /// Show a reply when it is finished instead of while it is written.
+    pub whole_replies: bool = false,
 }
 
 /// Open or create the database at `path`. Turns that were running are marked interrupted.
@@ -85,6 +89,7 @@ pub fn Chat.open(path: str, now: i64) -> Chat needs { std.sys.Fs } fails { bsqli
         dirty_titles: Set.new(),
         search_msgs: [],
         deleted_roots: Map.new(),
+        left_trees: [],
     }
     errdefer Chat.close(move chat)
     load(mut chat, now)?

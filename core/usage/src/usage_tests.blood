@@ -1,0 +1,204 @@
+namespace usage
+
+const WINDOW: str = r#"{"sinceDay":"2026-03-01","untilDay":"2026-03-31","timeZone":"UTC"}"#
+const MESSAGE: str = r#"{"type":"assistant","timestamp":"2026-03-08T07:00:00Z","sessionId":"abc","requestId":"req","cwd":"/project","message":{"id":"m","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":2,"output_tokens":3}}}"#
+const META: str = r#"{"type":"session_meta","timestamp":"2026-03-08T07:00:00Z","payload":{"id":"thread","cwd":"/work"}}"#
+const TURN: str = r#"{"type":"turn_context","payload":{"model":"gpt-5"}}"#
+const EVENT: str = r#"{"type":"event_msg","timestamp":"2026-03-08T07:00:00.050Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":8,"reasoning_output_tokens":2},"total_token_usage":{"input_tokens":20,"output_tokens":8}}}}"#
+
+fn query(dir: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UsageError } {
+    answer("server.getUsageSummary", input, Paths { claude_projects: "$dir/projects", codex_sessions: "$dir/sessions", cache: "$dir/cache", database: "" })?
+}
+
+test "Claude high water marks, bad lines, resumed files, incomplete append and model filters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("usage-claude")?
+        defer { assert((try std.r#test.TempDir.close(move tmp)).is_ok()) }
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/projects/example")?
+        let path = "$dir/projects/example/a.jsonl"
+        let updated = MESSAGE.replace("tokens\":3", "tokens\":8")
+        std.sys.write_text(path, "$MESSAGE\nbad\n$updated\n")?
+        std.sys.write_text("$dir/projects/example/b.jsonl", "$MESSAGE\n")?
+        let first = query(dir, WINDOW)?
+        let c = std.json.Cursor.new(first)
+        let b = c.field("buckets")?.index(0)?
+        assert(b.field("records")?.as_u64()? == 1)
+        assert(b.field("totals")?.field("outputTokens")?.as_u64()? == 8)
+        assert(b.field("costUsd")?.as_f64()? > 0.000158)
+        assert(b.field("costUsd")?.as_f64()? < 0.000160)
+        assert(first.contains("\"malformedRecords\":1"))
+        assert(first.contains("\"projectPath\":\"/project\""))
+        assert(!first.contains("hourStart"))
+        let next = MESSAGE.replace("req\"", "req2\"").replace("claude-sonnet-4-6", "unknown")
+        std.sys.write_text(path, "$MESSAGE\nbad\n$updated\n${next[0..40]}")?
+        assert(!query(dir, WINDOW)?.contains("unknown"))
+        std.sys.write_text(path, "$MESSAGE\nbad\n$updated\n$next\n")?
+        let grown = query(dir, WINDOW)?
+        assert(grown.contains("\"unpricedTokens\":20"))
+        let filtered = query(dir, r#"{"sinceDay":"2026-03-08","untilDay":"2026-03-08","timeZone":"America/New_York","resolution":"hour","sinceTime":"2026-03-08T06:00:00Z","untilTime":"2026-03-08T08:00:00Z","modelFilter":{"include":[{"model":"unknown"}]}}"#)?
+        assert(!filtered.contains("claude-sonnet"))
+        assert(filtered.contains("\"hourStart\":\"2026-03-08T07:00:00"))
+        assert(filtered.contains("\"unpricedRecords\":1"))
+    }
+}
+
+test "Codex carries context across growth, skips resumed counters and copied fork bursts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("usage-codex")?
+        defer { assert((try std.r#test.TempDir.close(move tmp)).is_ok()) }
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/sessions/2026/03")?
+        let path = "$dir/sessions/2026/03/a.jsonl"
+        let prefix = "$META\n$TURN\n$EVENT\n"
+        std.sys.write_text(path, prefix)?
+        let first = query(dir, WINDOW)?
+        assert(first.contains("\"uncachedInputTokens\":15"))
+        assert(first.contains("\"reasoningTokens\":2"))
+        let later = EVENT.replace("00.050", "09.000").replace("20,\"output_tokens\":8", "40,\"output_tokens\":16")
+        std.sys.write_text(path, "$prefix$META\n$EVENT\n$later\n")?
+        let fork = META.replace("\"thread\"", "\"child\",\"forked_from_id\":\"thread\"")
+        std.sys.write_text("$dir/sessions/fork.jsonl", "$fork\n$TURN\n$EVENT\n$later\n")?
+        let out = query(dir, WINDOW)?
+        assert(out.contains("\"records\":3"))
+        assert(out.contains("\"distinctSessions\":2"))
+        assert(out.contains("\"uncachedInputTokens\":45"))
+        assert(query(dir, WINDOW)?.contains("\"outputTokens\":24"))
+    }
+}
+
+test "proc fixture reports only our tree and memory in bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("usage-proc")?
+        defer { assert((try std.r#test.TempDir.close(move tmp)).is_ok()) }
+        let dir = tmp.path()
+        std.sys.write_text("$dir/meminfo", "MemAvailable:   10 kB\nMemTotal: 20 kB\n")?
+        std.sys.write_text("$dir/stat", "cpu 1 2\ncpu0 0 0\ncpu1 0 0\nbtime 1000\n")?
+        let host = resources(dir)
+        assert(host.contains("\"cpuCount\":2"))
+        assert(host.contains("\"availableMemoryBytes\":10240"))
+        for pid in 10u64..13u64 {
+            std.sys.Fs.make_dir_all("$dir/$pid")?
+            let parent: u64 = if pid == 11 { 10 } else { 1 }
+            std.sys.write_text("$dir/$pid/stat", "$pid (a ) name) S $parent 1 0 0 0 0 0 0 0 0 1 2 0 0 0 0 1 0 100 500 3\n")?
+        }
+        let out = processes(dir, 10, "2026-03-08T00:00:00Z")
+        assert(out.contains("\"processCount\":2"))
+        assert(out.contains("\"childPids\":[11]"))
+        assert(out.contains("\"totalRssBytes\":24576"))
+        assert(!out.contains("\"pid\":12"))
+        let pid = std.os.current_pid()
+        let result = answer("server.signalProcess", "{\"pid\":$pid,\"startTimeMs\":1,\"signal\":\"SIGINT\"}", Paths { claude_projects: "", codex_sessions: "", cache: "", database: "" })?
+        assert(result.contains("\"signaled\":false"))
+    }
+}
+
+test "opt-in synthetic transcript benchmark" {
+    provide { std.sys.Host } {
+        let large = std.sys.Env.var_non_empty("USAGE_BENCH").is_some()
+        let files: u64 = if large { 30 } else { 1 }
+        let lines: u64 = if large { 640 } else { 12 }
+        {
+            let tmp = std.r#test.TempDir.with_prefix("usage-bench")?
+            defer { assert((try std.r#test.TempDir.close(move tmp)).is_ok()) }
+            let dir = tmp.path()
+            std.sys.Fs.make_dir_all("$dir/projects")?
+            let padding = "xxxxxxxxxxxxxxxx"
+            for _ in 0..10 { padding.push(padding.clone()) }
+            let bytes: u64 = 0
+            for i in 0..files {
+                let file = ""
+                for j in 0..lines {
+                    let row = MESSAGE.replace("\"m\"", "\"m-$i-$j\"")
+                    let content = "{\"type\":\"user\",\"content\":\""
+                    let count = 16384 - row.len() - content.len() - 4
+                    file.push("$content${padding[0..count]}\"}\n$row\n")
+                }
+                bytes += file.len()
+                std.sys.write_text("$dir/projects/$i.jsonl", file)?
+            }
+            assert(bytes == files * lines * 16384)
+            for pass in 0..2 {
+                let timer = std.sys.Clock.now()
+                let result = query(dir, WINDOW)?
+                let ms = (std.sys.Clock.now() - timer) / 1000000
+                let peak = field_number(std.sys.Fs.read_text("/proc/self/status")?, "VmHWM:")
+                std.sys.Stdio.eprintln("$bytes bytes, pass $pass, $ms ms, peak $peak KiB")
+                assert(std.json.Cursor.new(result).field("buckets")?.index(0)?.field("records")?.as_u64()? == files * lines)
+            }
+        }
+    }
+}
+
+test "signal requires a matching start time and a child of the current core" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let pid = child.pid().to_u64()
+        let boot = field_number(std.sys.Fs.read_text("/proc/stat")?, "btime ") * 1000
+        let .Some(row) = read_process("/proc", pid, boot, 0) else { assert(false); return }
+        let stale = "{\"pid\":$pid,\"startTimeMs\":1,\"signal\":\"SIGINT\"}"
+        let valid = "{\"pid\":$pid,\"startTimeMs\":${row.startTimeMs},\"signal\":\"SIGINT\"}"
+        assert(signal_process(std.json.Cursor.new(stale)).contains("\"signaled\":false"))
+        assert(signal_process(std.json.Cursor.new(valid)).contains("\"signaled\":true"))
+    }
+}
+
+test "offline replies have decodable diagnostics, telemetry health and error tags" {
+    provide { std.sys.Host } {
+        let paths = Paths { claude_projects: "", codex_sessions: "", cache: "", database: "" }
+        let request = r#"{"windowMs":60000,"bucketMs":5000}"#
+        for tag in ["server.getTraceDiagnostics", "server.getResourceTelemetryHistory", "server.getProcessResourceHistory", "server.refreshUsageRates", "server.listTextGeneratorModels"] {
+            assert(handles(tag))
+            let result = answer(tag, request, paths)?
+            let c = std.json.Cursor.new(result)
+            c.skip_value()?
+            assert(c.at_end())
+            if tag == "server.getResourceTelemetryHistory" { assert(result.contains("\"status\":\"unavailable\"")) }
+        }
+        assert(!handles("server.getStorageCleanupReport"))
+        assert(answer("server.getDatabaseStorage", "{}", paths)? == "null")
+        let release = answer("server.getNpmRelease", "{}", paths) catch { e => e.json() }
+        assert(release.contains("ServerNpmReleaseError"))
+        let invalid = answer("server.getUsageSummary", "{}", paths) catch { e => e.json() }
+        assert(invalid.contains("invalidWindow"))
+    }
+}
+
+test "rewrite while growing invalidates old counts and a cross-chunk line is parsed once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("usage-rewrite")?
+        defer { assert((try std.r#test.TempDir.close(move tmp)).is_ok()) }
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/projects")?
+        let path = "$dir/projects/replaced.jsonl"
+        std.sys.write_text(path, "$MESSAGE\n")?
+        assert(query(dir, WINDOW)?.contains("claude-sonnet-4-6"))
+        let padding = "xxxxxxxxxxxxxxxx"
+        for _ in 0..15 { padding.push(padding.clone()) }
+        let changed = MESSAGE.replace("claude-sonnet-4-6", "other").replace("\"cwd\"", "\"padding\":\"$padding\",\"cwd\"")
+        std.sys.write_text(path, "$changed\n")?
+        let fresh = query(dir, WINDOW)?
+        assert(!fresh.contains("claude-sonnet-4-6"))
+        assert(fresh.contains("\"records\":1"))
+    }
+}
+
+test "Codex resumes after reset and reconciles interrupted anonymous requests without rebilling the last" {
+    let state = State {}
+    let rows: Vec<Record> = []
+    let anonymous = r#"{"type":"token_usage_record","timestamp":"2026-03-08T07:00:02Z","payload":{"usage":{"input_tokens":5,"output_tokens":3}}}"#
+    let snapshot = r#"{"type":"event_msg","timestamp":"2026-03-08T07:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5,"output_tokens":3},"total_token_usage":{"input_tokens":30,"output_tokens":14}}}}"#
+    for line in [META, TURN, EVENT, anonymous.clone(), anonymous.clone(), snapshot.clone(), snapshot.clone()] {
+        parse_line(line, false, mut state, mut rows)?
+    }
+    assert(rows.len() == 3)
+    let reset = snapshot.replace("30,\"output_tokens\":14", "5,\"output_tokens\":3").replace("03Z", "04Z")
+    parse_line(reset, false, mut state, mut rows)?
+    assert(rows.len() == 4)
+    let ledger = anonymous.replace("\"usage\"", "\"response_id\":\"r\",\"usage\"")
+    parse_line(ledger, false, mut state, mut rows)?
+    assert(rows.len() == 5)
+    parse_line(snapshot, false, mut state, mut rows)?
+    assert(rows.len() == 5)
+}

@@ -1,0 +1,629 @@
+/// GitHub issues through `gh issue` and `gh api`. Other trackers are not offered.
+namespace hosts
+
+const ISSUE_LIST_JSON: str = "number,title,url,author,state,createdAt,updatedAt,closedAt,assignees,labels,comments"
+const ISSUE_VIEW_JSON: str = "number,title,body,url,author,state,createdAt,updatedAt,closedAt,assignees,labels,comments"
+
+pub fn issue_list(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if h.cache.get(cache_key("issues.list", payload), std.sys.Clock.now()) is .Some(hit) {
+        return hit
+    }
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let state: str = ascii_lower(opt_str_field(c, "state")? ?? "open")
+    let involvement: str = ascii_lower(opt_str_field(c, "involvement")? ?? "all")
+    let limit: u64 = u64_field(c, "limit", 50u64)?
+    let query: str = opt_str_field(c, "query")? ?? ""
+    let want_project: str = opt_str_field(c, "projectId")? ?? ""
+    let _ = require_github_host(opt_str_field(c, "host")?)?
+
+    if !gh_present(h.gh.view_of()) {
+        fail unavailable("tool-missing", "Install the GitHub CLI (gh) and sign in.")
+    }
+    let viewer_res: Result<str, HostsError> = try { Result.Ok(gh_viewer(h.gh.view_of(), "")?) } catch { e => Result.Err(e) }
+    let viewer: str = match viewer_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+
+    let bounds: Vec<Bound> = issue_bounds(h, want_project)?
+    let j: JsonBuf = JsonBuf.new(2048u64)
+    j.raw("{\"viewers\":{")
+    if involvement != "all" {
+        j.raw("\"github.com\":")
+        j.str_val(viewer.clone())
+    }
+    j.raw("},\"trackers\":[")
+    if bounds.len() > 0u64 {
+        j.raw("{\"tracker\":\"github\",\"host\":\"github.com\",\"projectCount\":")
+        j.u64_val(bounds.len())
+        j.raw(",\"capabilities\":")
+        j.raw(issue_caps())
+        j.raw(",\"configured\":true,\"detail\":null}")
+    }
+    j.raw("],\"entries\":[")
+    let first: bool = true
+    let errors_j: JsonBuf = JsonBuf.new(128u64)
+    errors_j.byte('[')
+    let first_err: bool = true
+    for i in 0u64..bounds.len() {
+        let listed: Result<str, HostsError> = try {
+            Result.Ok(list_issues(h, bounds[i], state.clone(), involvement.clone(), query.clone(), viewer.clone(), limit)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match listed {
+            .Ok(entries) => {
+                if entries.len() > 2u64 {
+                    let inner: str = entries[1u64..(entries.len() - 1u64)].clone()
+                    if !inner.trim().is_empty() {
+                        if !first { j.byte(',') }
+                        first = false
+                        j.raw(inner)
+                    }
+                }
+            },
+            .Err(e) => {
+                if !first_err { errors_j.byte(',') }
+                first_err = false
+                errors_j.raw("{\"projectId\":")
+                errors_j.str_val(bounds[i].project.id.clone())
+                errors_j.raw(",\"projectTitle\":")
+                errors_j.str_val(bounds[i].project.title.clone())
+                errors_j.raw(",\"message\":")
+                errors_j.str_val(nonempty(e.detail, "This repository could not be read."))
+                errors_j.byte('}')
+            },
+        }
+    }
+    j.raw("],\"errors\":")
+    errors_j.byte(']')
+    j.raw(errors_j.into_str())
+    j.raw(",\"nextCursors\":{},\"scopes\":[")
+    first = true
+    for i in 0u64..bounds.len() {
+        if !first { j.byte(',') }
+        first = false
+        j.raw("{\"projectId\":")
+        j.str_val(bounds[i].project.id.clone())
+        j.raw(",\"tracker\":\"github\",\"host\":\"github.com\",\"scope\":")
+        j.str_val(bounds[i].repo.name_with_owner.clone())
+        j.byte('}')
+    }
+    j.raw("]}")
+    let out: str = j.into_str()
+    remember(mut h, "issues.list", payload, out.clone())
+    out
+}
+
+priv fn issue_caps() -> str {
+    "{\"create\":true,\"edit\":true,\"comment\":true,\"labels\":true,\"assignees\":true,\"reactions\":true,\"templates\":true,\"linkedPullRequests\":true,\"events\":true,\"search\":true}"
+}
+
+priv fn issue_bounds(h: Hosts, want_project: str) -> Vec<Bound> needs { std.sys.Fs } fails { HostsError } {
+    let out: Vec<Bound> = []
+    for i in 0u64..h.projects.len() {
+        if !want_project.is_empty() && h.projects[i].id != want_project { continue }
+        match repo_of_cwd(h.projects[i].cwd.clone()) {
+            .Some(repo) => out.push(Bound {
+                project: Project { id: h.projects[i].id.clone(), title: h.projects[i].title.clone(), cwd: h.projects[i].cwd.clone() },
+                repo,
+            }),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn list_issues(h: Hosts, b: Bound, state: str, involvement: str, query: str, viewer: str, limit: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let gh_state: str = if state == "all" { "all" } else if state == "closed" { "closed" } else { "open" }
+    let args: Vec<str> = ["issue", "list", "--repo", b.repo.name_with_owner.clone(), "--state", gh_state, "--limit", "$limit", "--json", ISSUE_LIST_JSON]
+    if involvement == "authored" {
+        args.push("--author")
+        args.push(viewer.clone())
+    } else if involvement == "assigned" {
+        args.push("--assignee")
+        args.push(viewer.clone())
+    } else if involvement == "mentioned" {
+        args.push("--mention")
+        args.push(viewer.clone())
+    }
+    if !query.trim().is_empty() {
+        args.push("--search")
+        args.push(query.clone())
+    }
+    let text: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "list")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(1024u64)
+    j.byte('[')
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                if !first { j.byte(',') }
+                first = false
+                write_issue_entry(mut j, b, item)
+            },
+            .None => break,
+        }
+    }
+    j.byte(']')
+    j.into_str()
+}
+
+priv fn write_issue_summary(mut j: JsonBuf, repo: str, item: std.json.Cursor) {
+    let number: u64 = cursor_u64(item, "number", 1u64)
+    let state_raw: str = ascii_lower(cursor_str(item, "state", "OPEN"))
+    let closed: bool = state_raw == "closed"
+    j.raw("{\"tracker\":\"github\",\"host\":\"github.com\",\"scope\":")
+    j.str_val(repo.clone())
+    j.raw(",\"key\":\"$number\",\"displayKey\":\"#$number\",\"title\":")
+    j.str_val(nonempty(cursor_str(item, "title", ""), "Untitled"))
+    j.raw(",\"url\":")
+    j.str_val(nonempty(cursor_str(item, "url", ""), "https://github.com/$repo/issues/$number"))
+    j.raw(",\"author\":")
+    write_author_field(mut j, item)
+    j.raw(",\"state\":{\"category\":\"${if closed { "closed" } else { "open" }}\",\"name\":\"${if closed { "Closed" } else { "Open" }}\"}")
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(item, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"updatedAt\":")
+    j.str_val(nonempty(cursor_str(item, "updatedAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"closedAt\":")
+    j.opt_str(cursor_opt_str(item, "closedAt"))
+    j.raw(",\"assignees\":")
+    write_assignees(mut j, item)
+    j.raw(",\"labels\":")
+    write_labels_array(mut j, item)
+    j.raw(",\"commentCount\":")
+    match field_cursor(item, "comments") {
+        .Some(comments) => {
+            // gh issue list --json comments is an array
+            let n: u64 = 0u64
+            match (try comments.kind()) {
+                .Ok(k) if k is std.json.Kind.Array => {
+                    let arr: std.json.Cursor = comments
+                    loop {
+                        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                        match next {
+                            .Some(_) => n += 1u64,
+                            .None => break,
+                        }
+                    }
+                    j.u64_val(n)
+                },
+                _ => j.u64_val(cursor_u64(item, "comments", 0u64)),
+            }
+        },
+        .None => j.u64_val(0u64),
+    }
+}
+
+priv fn write_issue_entry(mut j: JsonBuf, b: Bound, item: std.json.Cursor) {
+    write_issue_summary(mut j, b.repo.name_with_owner.clone(), item)
+    // summary writer left the object open? No, write_issue_summary closes with commentCount but not '}'.
+    j.raw(",\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"projectTitle\":")
+    j.str_val(b.project.title.clone())
+    j.byte('}')
+}
+
+priv fn write_assignees(mut j: JsonBuf, item: std.json.Cursor) {
+    j.byte('[')
+    let first: bool = true
+    match field_cursor(item, "assignees") {
+        .Some(arr) => {
+            let arr = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(a) => {
+                        if !first { j.byte(',') }
+                        first = false
+                        write_actor(mut j, a)
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.byte(']')
+}
+
+pub fn bind_issue(h: Hosts, payload: str) -> (Bound, str, str) needs { std.sys.Fs } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let tracker: str = ascii_lower(opt_str_field(c, "tracker")? ?? "github")
+    if tracker != "github" {
+        fail unavailable("tracker-unsupported", "Only GitHub issues are offered here.")
+    }
+    let _ = require_github_host(opt_str_field(c, "host")?)?
+    let project_id: str = req_str_field(c, "projectId")?
+    let b: Bound = bind_project(h, project_id)?
+    let scope: str = opt_str_field(c, "scope")? ?? b.repo.name_with_owner.clone()
+    let key: str = opt_str_field(c, "key")? ?? ""
+    (b, scope, key)
+}
+
+pub fn issue_summaries(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let (b, scope, _) = bind_issue(h, payload)?
+    let j: JsonBuf = JsonBuf.new(1024u64)
+    j.byte('[')
+    let first: bool = true
+    match field_cursor(c, "keys") {
+        .Some(keys) => {
+            let keys = keys
+            loop {
+                let next: Option<std.json.Cursor> = try { keys.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(k) => {
+                        let key: str = try { k.as_str()? } catch { _ => "" }
+                        if key.trim().is_empty() { continue }
+                        let viewed: Result<str, HostsError> = try {
+                            Result.Ok(gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "view", key.clone(), "--repo", scope.clone(), "--json", ISSUE_LIST_JSON], "", "summaries")?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        match viewed {
+                            .Ok(text) => {
+                                let bytes: Vec<u8> = std.bytes.of_str(text)
+                                let item: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+                                if !first { j.byte(',') }
+                                first = false
+                                write_issue_summary(mut j, scope.clone(), item)
+                                j.byte('}')
+                            },
+                            .Err(_) => (),
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => fail bad_input("missing keys"),
+    }
+    j.byte(']')
+    j.into_str()
+}
+
+pub fn issue_detail(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let refresh: bool = bool_field(parse_payload(payload_bytes(payload).view_of())?, "refresh", false)?
+    if !refresh {
+        if h.cache.get(cache_key("issues.detail", payload), std.sys.Clock.now()) is .Some(hit) {
+            return hit
+        }
+    }
+    let (b, scope, key) = bind_issue(h, payload)?
+    if key.trim().is_empty() { fail bad_input("missing issue key") }
+    let viewer: str = gh_viewer(h.gh.view_of(), b.project.cwd.clone())?
+    let text: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "view", key.clone(), "--repo", scope.clone(), "--json", ISSUE_VIEW_JSON], "", "detail")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let item: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(2048u64)
+    write_issue_summary(mut j, scope.clone(), item)
+    j.raw(",\"projectId\":")
+    j.str_val(b.project.id.clone())
+    j.raw(",\"projectTitle\":")
+    j.str_val(b.project.title.clone())
+    j.raw(",\"writable\":true,\"capabilities\":")
+    j.raw(issue_caps())
+    j.raw(",\"viewerPermissions\":{\"setState\":true,\"comment\":true,\"edit\":true,\"labels\":true,\"assignees\":true}")
+    j.raw(",\"states\":[{\"category\":\"open\",\"name\":\"Open\"},{\"category\":\"closed\",\"name\":\"Closed\"},{\"category\":\"closed\",\"name\":\"Closed as not planned\",\"closeReason\":\"not planned\"}]")
+    j.raw(",\"viewer\":")
+    j.str_val(viewer)
+    j.raw(",\"body\":")
+    j.str_val(cursor_str(item, "body", ""))
+    j.raw(",\"comments\":[")
+    let first: bool = true
+    match field_cursor(item, "comments") {
+        .Some(comments) => {
+            let comments = comments
+            loop {
+                let next: Option<std.json.Cursor> = try { comments.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(cm) => {
+                        if !first { j.byte(',') }
+                        first = false
+                        write_issue_comment(mut j, cm)
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    j.raw("],\"commentsCursor\":null,\"events\":[],\"linkedPullRequests\":[]}")
+    let out: str = j.into_str()
+    remember(mut h, "issues.detail", payload, out.clone())
+    out
+}
+
+priv fn write_issue_comment(mut j: JsonBuf, cm: std.json.Cursor) {
+    j.raw("{\"id\":")
+    j.str_val(nonempty(cursor_str(cm, "id", cursor_str(cm, "url", "comment")), "comment"))
+    j.raw(",\"author\":")
+    write_author_field(mut j, cm)
+    j.raw(",\"body\":")
+    j.str_val(cursor_str(cm, "body", ""))
+    j.raw(",\"createdAt\":")
+    j.str_val(nonempty(cursor_str(cm, "createdAt", ""), "1970-01-01T00:00:00Z"))
+    j.raw(",\"url\":")
+    j.opt_str(cursor_opt_str(cm, "url"))
+    j.byte('}')
+}
+
+pub fn issue_comments(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let cursor: str = req_str_field(c, "cursor")?
+    let (b, scope, key) = bind_issue(h, payload)?
+    let page: str = cursor.trim()
+    let text: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "repos/$scope/issues/$key/comments?per_page=30&page=$page"], "", "comments")?
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let arr: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"comments\":[")
+    let first: bool = true
+    let n: u64 = 0u64
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(cm) => {
+                n += 1u64
+                if !first { j.byte(',') }
+                first = false
+                write_issue_comment(mut j, cm)
+            },
+            .None => break,
+        }
+    }
+    j.raw("],\"nextCursor\":")
+    if n >= 30u64 {
+        let next_page: u64 = (try { std.num.parse_u64(page)? } catch { _ => 1u64 }) + 1u64
+        j.str_val("$next_page")
+    } else {
+        j.null_val()
+    }
+    j.byte('}')
+    j.into_str()
+}
+
+pub fn issue_templates(h: Hosts, payload: str) -> str needs { std.sys.Fs } fails { HostsError } {
+    let (b, _scope, _) = bind_issue(h, payload)?
+    let dir: str = std.path.join(b.project.cwd.clone(), ".github/ISSUE_TEMPLATE")
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"templates\":[")
+    let first: bool = true
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if !(name.ends_with(".md") || name.ends_with(".yml") || name.ends_with(".yaml")) { continue }
+        let path: str = std.path.join(dir.clone(), name.clone())
+        let body: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        if !first { j.byte(',') }
+        first = false
+        j.raw("{\"key\":")
+        j.str_val(name.clone())
+        j.raw(",\"name\":")
+        j.str_val(name)
+        j.raw(",\"about\":\"\",\"title\":\"\",\"body\":")
+        j.str_val(body)
+        j.raw(",\"labels\":[],\"assignees\":[]}")
+    }
+    j.raw("],\"blankIssuesEnabled\":true}")
+    j.into_str()
+}
+
+pub fn issue_candidates(h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let (b, scope, _) = bind_issue(h, payload)?
+    let labels: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["label", "list", "--repo", scope.clone(), "--json", "name,color,description", "--limit", "100"], "", "candidates")?
+    let collab: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["api", "repos/$scope/collaborators?per_page=50"], "", "candidates")?
+    let j: JsonBuf = JsonBuf.new(512u64)
+    j.raw("{\"labels\":[")
+    let lb: Vec<u8> = std.bytes.of_str(labels)
+    let larr: std.json.Cursor = std.json.Cursor.new(lb.view_of())
+    let first: bool = true
+    loop {
+        let next: Option<std.json.Cursor> = try { larr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                if !first { j.byte(',') }
+                first = false
+                j.raw("{\"name\":")
+                j.str_val(nonempty(cursor_str(item, "name", ""), "label"))
+                j.raw(",\"color\":")
+                j.opt_str(cursor_opt_str(item, "color"))
+                j.raw(",\"description\":")
+                j.opt_str(cursor_opt_str(item, "description"))
+                j.byte('}')
+            },
+            .None => break,
+        }
+    }
+    j.raw("],\"assignees\":[")
+    let cb: Vec<u8> = std.bytes.of_str(collab)
+    let carr: std.json.Cursor = std.json.Cursor.new(cb.view_of())
+    first = true
+    loop {
+        let next: Option<std.json.Cursor> = try { carr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(item) => {
+                let login: str = cursor_str(item, "login", "")
+                if login.is_empty() { continue }
+                if !first { j.byte(',') }
+                first = false
+                j.raw("{\"login\":")
+                j.str_val(login.clone())
+                j.raw(",\"name\":null,\"avatarUrl\":")
+                j.opt_str(cursor_opt_str(item, "avatar_url"))
+                j.raw(",\"id\":")
+                j.str_val(login)
+                j.byte('}')
+            },
+            .None => break,
+        }
+    }
+    j.raw("],\"truncated\":false}")
+    j.into_str()
+}
+
+pub fn issue_linked_threads(h: Hosts, payload: str) -> str fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let scope: str = ascii_lower(req_str_field(c, "scope")?)
+    let key: str = req_str_field(c, "key")?
+    linked_threads_json(h.threads_json.clone(), "issues", scope, key, false)?
+}
+
+pub fn issue_create(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let title: str = req_str_field(c, "title")?
+    let body: str = opt_str_field(c, "body")? ?? ""
+    let (b, scope, _) = bind_issue(h, payload)?
+    let args: Vec<str> = ["issue", "create", "--repo", scope.clone(), "--title", title, "--body", body]
+    match field_cursor(c, "labels") {
+        .Some(labels) => {
+            let labels = labels
+            loop {
+                let next: Option<std.json.Cursor> = try { labels.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        let name: str = try { item.as_str()? } catch { _ => "" }
+                        if !name.is_empty() { args.push("--label"); args.push(name) }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    match field_cursor(c, "assignees") {
+        .Some(people) => {
+            let people = people
+            loop {
+                let next: Option<std.json.Cursor> = try { people.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        let name: str = try { item.as_str()? } catch { _ => "" }
+                        if !name.is_empty() { args.push("--assignee"); args.push(name) }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    let url: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "create")?
+    let key: str = issue_key_from_url(url.clone())
+    bump(mut h)
+    "{\"key\":${std.json.encode(key.clone())},\"displayKey\":${std.json.encode("#$key")},\"url\":${std.json.encode(url.trim())}}"
+}
+
+priv fn issue_key_from_url(url: str) -> str {
+    let t: str = url.trim()
+    let parts: Vec<str> = t.split("/")
+    if parts.len() == 0u64 { return "1" }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn issue_comment(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let body: str = req_str_field(c, "body")?
+    match opt_str_field(c, "audience")? {
+        .Some(a) if a == "internal" => fail operation_reason("comment", "GitHub issues have no internal notes.", "read-only"),
+        _ => (),
+    }
+    let (b, scope, key) = bind_issue(h, payload)?
+    let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "comment", key, "--repo", scope, "--body", body], "", "comment")?
+    bump(mut h)
+    "null"
+}
+
+pub fn issue_update(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let (b, scope, key) = bind_issue(h, payload)?
+    let args: Vec<str> = ["issue", "edit", key.clone(), "--repo", scope.clone()]
+    match opt_str_field(c, "title")? {
+        .Some(t) => { args.push("--title"); args.push(t) },
+        .None => (),
+    }
+    match opt_str_field(c, "body")? {
+        .Some(body) => { args.push("--body"); args.push(body) },
+        .None => (),
+    }
+    if args.len() > 4u64 {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), args.view_of(), "", "update")?
+    }
+    match field_cursor(c, "labels") {
+        .Some(labels) => {
+            let labels = labels
+            let names: Vec<str> = []
+            loop {
+                let next: Option<std.json.Cursor> = try { labels.next_elem()? } catch { _ => .None }
+                match next {
+                    .Some(item) => {
+                        let name: str = try { item.as_str()? } catch { _ => "" }
+                        if !name.is_empty() { names.push(name) }
+                    },
+                    .None => break,
+                }
+            }
+            let joined: str = std.text.join(names, ",")
+            let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "edit", key.clone(), "--repo", scope.clone(), "--add-label", joined], "", "update")?
+        },
+        .None => (),
+    }
+    bump(mut h)
+    "null"
+}
+
+pub fn issue_set_state(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let state: str = ascii_lower(req_str_field(c, "state")?)
+    let (b, scope, key) = bind_issue(h, payload)?
+    if state.contains("not planned") {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "close", key, "--repo", scope, "--reason", "not planned"], "", "setState")?
+    } else if state == "closed" || state.starts_with("closed") {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "close", key, "--repo", scope], "", "setState")?
+    } else {
+        let _ = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "reopen", key, "--repo", scope], "", "setState")?
+    }
+    bump(mut h)
+    "null"
+}
+
+pub fn issue_react(mut h: Hosts, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let pbytes: Vec<u8> = payload_bytes(payload)
+    let c: std.json.Cursor = parse_payload(pbytes.view_of())?
+    let content: str = reaction_content_to_gh(req_str_field(c, "content")?)?
+    let reacted: bool = bool_field(c, "reacted", true)?
+    let (b, scope, key) = bind_issue(h, payload)?
+    let subject: str = match opt_str_field(c, "subjectId")? {
+        .Some(id) => id,
+        .None => {
+            let view: str = gh_ok(h.gh.view_of(), b.project.cwd.clone(), ["issue", "view", key, "--repo", scope, "--json", "id"], "", "react")?
+            let vb: Vec<u8> = std.bytes.of_str(view)
+            cursor_str(std.json.Cursor.new(vb.view_of()), "id", "")
+        },
+    }
+    if subject.is_empty() { fail operation("react", "The reaction target was not found.") }
+    let vars: str = "{\"id\":${std.json.encode(subject)},\"content\":${std.json.encode(content)}}"
+    let q: str = if reacted {
+        "mutation($$id:ID!,$$content:ReactionContent!){addReaction(input:{subjectId:$$id,content:$$content}){reaction{id}}}"
+    } else {
+        "mutation($$id:ID!,$$content:ReactionContent!){removeReaction(input:{subjectId:$$id,content:$$content}){reaction{id}}}"
+    }
+    let _ = graphql(h.gh.view_of(), b.project.cwd.clone(), q, vars, "react")?
+    bump(mut h)
+    "null"
+}

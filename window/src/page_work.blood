@@ -1,0 +1,1001 @@
+/// Pull requests and issues of the projects.
+namespace window
+
+@derive(Copy, Eq)
+enum WorkTab { Prs, Issues }
+
+@derive(Copy, Eq)
+enum PrStateFilter { Open, Closed, Merged, All }
+
+@derive(Copy, Eq)
+enum PrWhoFilter { All, Mine, Review }
+
+@derive(Copy, Eq)
+enum IssueStateFilter { Open, Closed, All }
+
+@derive(Copy, Eq)
+enum IssueWhoFilter { All, Mine, Assigned }
+
+@derive(Copy, Eq)
+enum WorkView { List, PrDetail, IssueDetail, NewIssue }
+
+@derive(Copy, Eq)
+enum PrSubTab { Overview, Files }
+
+@derive(Copy, Eq)
+enum WorkReq {
+    SubRefresh, SubLinks,
+    PrList, PrStats, PrDetail, PrActivity, PrDiff, PrLinks,
+    PrComment, PrReply, PrResolve, PrReview, PrAction,
+    PrPrepare,
+    IssueList, IssueDetail, IssueLinks,
+    IssueCreate, IssueComment, IssueEdit, IssueState,
+}
+
+enum WorkConfirm {
+    None,
+    Merge(str),
+    ClosePr,
+    ReopenPr,
+    CloseIssue,
+    ReopenIssue,
+}
+
+struct PrLink {
+    host: str = "github.com",
+    repository: str = "",
+    number: u64 = 0,
+    url: str = "",
+    state: str = "",
+    draft: bool = false,
+}
+
+struct IssueLink {
+    tracker: str = "github",
+    host: str = "github.com",
+    scope: str = "",
+    key: str = "",
+    project_id: str = "",
+    url: str = "",
+    display_key: str = "",
+    title: str = "",
+}
+
+struct WorkLabel {
+    name: str,
+    color: str = "",
+}
+
+struct PrSummary {
+    project_id: str,
+    project_title: str,
+    repository: str,
+    number: u64,
+    title: str,
+    url: str,
+    author: str,
+    head_branch: str,
+    base_branch: str,
+    state: str,
+    draft: bool,
+    checks_state: str,
+    review_decision: str,
+    adds: u64,
+    dels: u64,
+    created_at: str,
+    updated_at: str,
+    labels: Vec<WorkLabel> = [],
+}
+
+struct PrCheck {
+    name: str,
+    status: str,
+    url: str,
+}
+
+struct TimelineItem {
+    /// "comment", "review", or "thread"
+    kind: str,
+    id: str,
+    author: str,
+    body: str,
+    created_at: str,
+    review_state: str = "",
+    path: str = "",
+    line: u64 = 0,
+    resolved: bool = false,
+    outdated: bool = false,
+    replies: Vec<IssueComment> = [],
+    laid: Laid = Laid {},
+}
+
+struct LinkedChat {
+    id: str,
+    project_id: str,
+    title: str,
+    archived: bool,
+    settled: bool,
+}
+
+struct PrDetail {
+    project_id: str = "",
+    project_title: str = "",
+    workspace_root: str = "",
+    repository: str = "",
+    number: u64 = 0,
+    title: str = "",
+    body: str = "",
+    url: str = "",
+    author: str = "",
+    state: str = "",
+    draft: bool = false,
+    mergeability: str = "",
+    head_branch: str = "",
+    base_branch: str = "",
+    head_sha: str = "",
+    adds: u64 = 0,
+    dels: u64 = 0,
+    changed_files: u64 = 0,
+    review_decision: str = "",
+    created_at: str = "",
+    updated_at: str = "",
+    merge_methods: Vec<str> = [],
+    reviewers: Vec<str> = [],
+    labels: Vec<WorkLabel> = [],
+    checks: Vec<PrCheck> = [],
+    body_laid: Laid = Laid {},
+    body_w: f32 = 0.0,
+}
+
+struct IssueSummary {
+    project_id: str,
+    project_title: str,
+    scope: str,
+    key: str,
+    display_key: str,
+    title: str,
+    url: str,
+    author: str,
+    state_cat: str,
+    state_name: str,
+    created_at: str,
+    updated_at: str,
+    comment_count: u64,
+    assignees: Vec<str> = [],
+    labels: Vec<WorkLabel> = [],
+}
+
+struct IssueComment {
+    id: str,
+    author: str,
+    body: str,
+    created_at: str,
+    laid: Laid = Laid {},
+}
+
+struct IssueDetail {
+    project_id: str = "",
+    project_title: str = "",
+    scope: str = "",
+    key: str = "",
+    display_key: str = "",
+    title: str = "",
+    body: str = "",
+    url: str = "",
+    author: str = "",
+    state_cat: str = "",
+    state_name: str = "",
+    created_at: str = "",
+    updated_at: str = "",
+    assignees: Vec<str> = [],
+    labels: Vec<WorkLabel> = [],
+    comments: Vec<IssueComment> = [],
+    body_laid: Laid = Laid {},
+    body_w: f32 = 0.0,
+}
+
+/// Held on `State` so a PR/issue chat link and prepared worktree survive leaving the page.
+struct PendingWork {
+    project: str = "",
+    is_pr: bool = false,
+    is_issue: bool = false,
+    host: str = "github.com",
+    repository: str = "",
+    number: u64 = 0,
+    url: str = "",
+    scope: str = "",
+    key: str = "",
+    display_key: str = "",
+    title: str = "",
+    worktree_path: str = "",
+    branch: str = "",
+    /// Cached PR states for the chat head chip, keyed by `repo#number`.
+    pr_states: Map<str, str> = Map.new(),
+}
+
+enum WorkMsg {
+    Tab(WorkTab),
+    Project(str),
+    PrState(PrStateFilter),
+    PrWho(PrWhoFilter),
+    IssueState(IssueStateFilter),
+    IssueWho(IssueWhoFilter),
+    SearchText(str),
+    RunSearch,
+    ClearSearch,
+    Refresh,
+    RollList(f32),
+    PressList { y: f32 },
+    BackToList,
+    OpenPr { project_id: str, repository: str, number: u64 },
+    OpenFromChat { project_id: str, repository: str, number: u64 },
+    PrTab(PrSubTab),
+    RollDetail(f32),
+    RollDiff(f32),
+    PressDiff { y: f32 },
+    ToggleAllFiles,
+    OpenUrl(str),
+    OpenChat(str),
+    CommentText(str),
+    SendComment,
+    ReplyToggle(str),
+    ReplyText(str),
+    SendReply(str),
+    ResolveThread { id: str, resolved: bool },
+    ReviewText(str),
+    SubmitReview(str),
+    ToggleDraft,
+    PickMerge(str),
+    AskConfirm(WorkConfirm),
+    CancelConfirm,
+    DoConfirm,
+    StartPrChat(bool),
+    OpenIssue { project_id: str, scope: str, key: str },
+    StartEditTitle,
+    EditTitleText(str),
+    SaveTitle,
+    CancelEditTitle,
+    StartIssueChat,
+    OpenNewIssue,
+    NewIssueProject(str),
+    NewIssueTitle(str),
+    NewIssueBody(str),
+    NewIssueLabels(str),
+    NewIssueAssignees(str),
+    SubmitNewIssue,
+}
+
+const WORK_PAGE_STEP: u64 = 50
+
+struct WorkPage {
+    tab: WorkTab = .Prs,
+    view: WorkView = .List,
+    project: str = "",
+    pr_state: PrStateFilter = .Open,
+    pr_who: PrWhoFilter = .All,
+    issue_state: IssueStateFilter = .Open,
+    issue_who: IssueWhoFilter = .All,
+    search: str = "",
+    search_applied: str = "",
+    pr_limit: u64 = WORK_PAGE_STEP,
+    issue_limit: u64 = WORK_PAGE_STEP,
+    list_scroll: f32 = 0.0,
+    detail_scroll: f32 = 0.0,
+    prs: Vec<PrSummary> = [],
+    issues: Vec<IssueSummary> = [],
+    loading_list: bool = false,
+    loading_more: bool = false,
+    loading_detail: bool = false,
+    list_err: str = "",
+    action_busy: str = "",
+    action_ok: str = "",
+    action_err: str = "",
+    observed_ms: i64 = 0,
+    sub_refresh: u64 = 0,
+    sub_links: u64 = 0,
+    refresh_seen: bool = false,
+    links_seen: bool = false,
+    reqs: Map<u64, WorkReq> = Map.new(),
+    /// Latest list request id; stale replies are ignored.
+    want_list: u64 = 0,
+    want_detail: u64 = 0,
+    /// Open PR state.
+    pr: PrDetail = PrDetail {},
+    pr_tab: PrSubTab = .Overview,
+    timeline: Vec<TimelineItem> = [],
+    pr_diff: Diff = Diff {},
+    pr_diff_loaded: bool = false,
+    pr_diff_loading: bool = false,
+    pr_diff_err: str = "",
+    all_files_shut: bool = false,
+    linked: Vec<LinkedChat> = [],
+    comment_draft: str = "",
+    reply_for: str = "",
+    reply_draft: str = "",
+    review_draft: str = "",
+    merge_method: str = "merge",
+    confirm: WorkConfirm = .None,
+    /// Open issue state.
+    issue: IssueDetail = IssueDetail {},
+    editing_title: bool = false,
+    edit_title_text: str = "",
+    /// New issue form.
+    new_project: str = "",
+    new_title: str = "",
+    new_body: str = "",
+    new_labels: str = "",
+    new_assignees: str = "",
+    /// Stashed PR target when jumping from chat head before `open_work` fires.
+    jump_project: str = "",
+    jump_repo: str = "",
+    jump_number: u64 = 0,
+    /// Whether `StartPrChat(true)` is awaiting `git.preparePullRequestThread`.
+    pending_wt_title: str = "",
+    pending_wt_url: str = "",
+}
+
+fn State.work_ask(mut s: State, kind: WorkReq, tag: str, payload: str) -> u64 {
+    let id = s.page_ask(.Work, tag, payload)
+    s.pages.work.reqs.insert(id, kind)
+    id
+}
+
+fn State.open_work(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pages.work.sub_refresh == 0 {
+        s.pages.work.refresh_seen = false
+        s.pages.work.sub_refresh = s.work_ask(.SubRefresh, "pullRequests.subscribeRefreshes", "{\"scoped\":true}")
+    }
+    if s.pages.work.sub_links == 0 {
+        s.pages.work.links_seen = false
+        s.pages.work.sub_links = s.work_ask(.SubLinks, "pullRequests.subscribeLinkedThreadRefreshes", "{}")
+    }
+    if !s.pages.work.jump_repo.is_empty() && s.pages.work.jump_number > 0 {
+        let p = std.mem.replace(mut s.pages.work.jump_project, "")
+        let r = std.mem.replace(mut s.pages.work.jump_repo, "")
+        let n = s.pages.work.jump_number
+        s.pages.work.jump_number = 0
+        s.load_pr_detail(p, r, n)
+        return
+    }
+    s.load_work_list(false)
+}
+
+fn State.load_work_list(mut s: State, more: bool) {
+    let tab = s.pages.work.tab
+    let project = s.pages.work.project.clone()
+    let search = s.pages.work.search_applied.trim()
+    let pr_state = s.pages.work.pr_state
+    let pr_who = s.pages.work.pr_who
+    let pr_limit = s.pages.work.pr_limit
+    let issue_state = s.pages.work.issue_state
+    let issue_who = s.pages.work.issue_who
+    let issue_limit = s.pages.work.issue_limit
+    if more { s.pages.work.loading_more = true } else { s.pages.work.loading_list = true }
+    s.pages.work.list_err = ""
+    let proj = if project.is_empty() { "" } else { ",\"projectId\":${std.json.encode(project)}" }
+    let q = if search.is_empty() { "" } else { ",\"query\":${std.json.encode(search)}" }
+    if tab == .Prs {
+        let st = match pr_state { .Open => "open", .Closed => "closed", .Merged => "merged", .All => "all" }
+        let inv = match pr_who { .All => "all", .Mine => "authored", .Review => "reviewing" }
+        let payload = "{\"state\":\"$st\",\"involvement\":\"$inv\",\"limit\":$pr_limit$proj$q}"
+        s.pages.work.want_list = s.work_ask(.PrList, "pullRequests.list", payload)
+    } else {
+        let st = match issue_state { .Open => "open", .Closed => "closed", .All => "all" }
+        let inv = match issue_who { .All => "all", .Mine => "authored", .Assigned => "assigned" }
+        let payload = "{\"state\":\"$st\",\"involvement\":\"$inv\",\"limit\":$issue_limit$proj$q}"
+        s.pages.work.want_list = s.work_ask(.IssueList, "issues.list", payload)
+    }
+}
+
+priv fn State.load_pr_stats(mut s: State) {
+    if s.pages.work.prs.len() == 0 { return }
+    let refs: Vec<str> = []
+    for i in 0..std.num.min(s.pages.work.prs.len(), 20) {
+        let p = s.pages.work.prs[i]
+        refs.push("{\"projectId\":${std.json.encode(p.project_id)},\"repository\":${std.json.encode(p.repository)},\"number\":${p.number}}")
+    }
+    let _ = s.work_ask(.PrStats, "pullRequests.listStats", "{\"refs\":[${std.text.join(refs, ",")}]}")
+}
+
+priv fn pr_ref_json(project_id: view str, repository: view str, number: u64) -> str {
+    "\"projectId\":${std.json.encode(project_id)},\"repository\":${std.json.encode(repository)},\"number\":$number"
+}
+
+fn State.load_pr_detail(mut s: State, project_id: str, repository: str, number: u64) {
+    s.pages.work.view = .PrDetail
+    s.pages.work.tab = .Prs
+    s.pages.work.loading_detail = true
+    s.pages.work.action_err = ""
+    s.pages.work.action_ok = ""
+    s.pages.work.confirm = .None
+    s.pages.work.detail_scroll = 0.0
+    s.pages.work.pr_diff = Diff {}
+    s.pages.work.pr_diff_loaded = false
+    s.pages.work.pr_diff_loading = false
+    s.pages.work.pr_diff_err = ""
+    s.pages.work.timeline = []
+    s.pages.work.linked = []
+    s.pages.work.reply_for = ""
+    s.pages.work.reply_draft = ""
+    s.pages.work.pr = PrDetail { project_id: project_id.clone(), repository: repository.clone(), number }
+    let ref_j = pr_ref_json(project_id, repository, number)
+    s.pages.work.want_detail = s.work_ask(.PrDetail, "pullRequests.detail", "{$ref_j}")
+    let _ = s.work_ask(.PrActivity, "pullRequests.activity", "{$ref_j}")
+    let _ = s.work_ask(.PrLinks, "pullRequests.linkedThreads", "{\"repository\":${std.json.encode(repository)},\"number\":$number}")
+    if s.pages.work.pr_tab == .Files { s.load_pr_diff() }
+}
+
+priv fn State.load_pr_diff(mut s: State) {
+    if s.pages.work.pr_diff_loading || s.pages.work.pr.number == 0 { return }
+    s.pages.work.pr_diff_loading = true
+    s.pages.work.pr_diff_err = ""
+    let ref_j = pr_ref_json(s.pages.work.pr.project_id, s.pages.work.pr.repository, s.pages.work.pr.number)
+    let _ = s.work_ask(.PrDiff, "pullRequests.diff", "{$ref_j}")
+}
+
+priv fn State.load_issue_detail(mut s: State, project_id: str, scope: str, key: str) {
+    s.pages.work.view = .IssueDetail
+    s.pages.work.tab = .Issues
+    s.pages.work.loading_detail = true
+    s.pages.work.action_err = ""
+    s.pages.work.action_ok = ""
+    s.pages.work.confirm = .None
+    s.pages.work.detail_scroll = 0.0
+    s.pages.work.editing_title = false
+    s.pages.work.linked = []
+    s.pages.work.issue = IssueDetail { project_id: project_id.clone(), scope: scope.clone(), key: key.clone(), display_key: "#$key" }
+    let payload = "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(project_id)},\"scope\":${std.json.encode(scope)},\"key\":${std.json.encode(key)},\"refresh\":true}"
+    s.pages.work.want_detail = s.work_ask(.IssueDetail, "issues.detail", payload)
+    let _ = s.work_ask(.IssueLinks, "issues.linkedThreads", "{\"scope\":${std.json.encode(scope)},\"key\":${std.json.encode(key)}}")
+}
+
+fn State.refresh_current_work(mut s: State) {
+    match s.pages.work.view {
+        .List => s.load_work_list(false)
+        .PrDetail => if s.pages.work.pr.number > 0 {
+            let ref_j = pr_ref_json(s.pages.work.pr.project_id, s.pages.work.pr.repository, s.pages.work.pr.number)
+            let _ = s.work_ask(.PrDetail, "pullRequests.detail", "{$ref_j}")
+            let _ = s.work_ask(.PrActivity, "pullRequests.activity", "{$ref_j}")
+            let _ = s.work_ask(.PrLinks, "pullRequests.linkedThreads", "{\"repository\":${std.json.encode(s.pages.work.pr.repository)},\"number\":${s.pages.work.pr.number}}")
+        }
+        .IssueDetail => if !s.pages.work.issue.key.is_empty() {
+            let i = s.pages.work.issue
+            let payload = "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(i.project_id)},\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)},\"refresh\":true}"
+            let _ = s.work_ask(.IssueDetail, "issues.detail", payload)
+            let _ = s.work_ask(.IssueLinks, "issues.linkedThreads", "{\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)}}")
+        }
+        .NewIssue => {}
+    }
+}
+
+fn State.take_work(mut s: State, of: u64, came: Came, value: str) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(held) = s.pages.work.reqs.get_view(of) else { return }
+    let kind: WorkReq = held.to_owned()
+    if came != .Part { let _ = s.pages.work.reqs.remove(of) }
+    match kind {
+        .SubRefresh => if came == .Part {
+            // First chunk is the current revision on subscribe; later chunks mean something changed.
+            if !s.pages.work.refresh_seen { s.pages.work.refresh_seen = true }
+            else { s.refresh_current_work() }
+        }
+        .SubLinks => if came == .Part {
+            if !s.pages.work.links_seen { s.pages.work.links_seen = true }
+            else if s.pages.work.view == .PrDetail && s.pages.work.pr.number > 0 {
+                let _ = s.work_ask(.PrLinks, "pullRequests.linkedThreads", "{\"repository\":${std.json.encode(s.pages.work.pr.repository)},\"number\":${s.pages.work.pr.number}}")
+            } else if s.pages.work.view == .IssueDetail && !s.pages.work.issue.key.is_empty() {
+                let _ = s.work_ask(.IssueLinks, "issues.linkedThreads", "{\"scope\":${std.json.encode(s.pages.work.issue.scope)},\"key\":${std.json.encode(s.pages.work.issue.key)}}")
+            }
+        }
+        .PrList => {
+            if of != s.pages.work.want_list { return }
+            s.pages.work.loading_list = false
+            s.pages.work.loading_more = false
+            if came == .Refused { s.pages.work.list_err = plain_work_error(value); return }
+            let (entries, obs, err) = parse_pr_list(value)
+            if obs > 0 { s.pages.work.observed_ms = obs }
+            s.pages.work.list_err = err
+            for e in entries { s.cache_pr_state(e.repository, e.number, e.state, e.draft) }
+            s.pages.work.prs = move entries
+            s.load_pr_stats()
+        }
+        .PrStats => if came == .Answer { apply_pr_stats(mut s.pages.work.prs, value) }
+        .PrDetail => {
+            s.pages.work.loading_detail = false
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            let d = parse_pr_detail(value, mut s.ruler, work_body_w(s))
+            if d.number > 0 {
+                s.cache_pr_state(d.repository, d.number, d.state, d.draft)
+                if d.merge_methods.len() > 0 && !d.merge_methods.contains(s.pages.work.merge_method) {
+                    s.pages.work.merge_method = d.merge_methods[0].clone()
+                }
+                s.pages.work.pr = move d
+            }
+        }
+        .PrActivity => if came == .Answer {
+            s.pages.work.timeline = parse_pr_activity(value, mut s.ruler, work_body_w(s))
+        }
+        .PrDiff => {
+            s.pages.work.pr_diff_loading = false
+            if came == .Refused { s.pages.work.pr_diff_err = plain_work_error(value); return }
+            let patch = parse_pr_diff(value)
+            s.pages.work.pr_diff = parse_patch(patch)
+            s.pages.work.pr_diff_loaded = true
+            s.pages.work.all_files_shut = false
+        }
+        .PrLinks | .IssueLinks => if came == .Answer { s.pages.work.linked = parse_linked_chats(value) }
+        .PrComment | .PrReply | .PrResolve | .PrReview | .PrAction => {
+            s.pages.work.action_busy = ""
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            s.pages.work.action_ok = match kind {
+                .PrComment => "Comment posted."
+                .PrReply => { s.pages.work.reply_for = ""; s.pages.work.reply_draft = ""; "Reply posted." }
+                .PrResolve => "Thread updated."
+                .PrReview => { s.pages.work.review_draft = ""; "Review submitted." }
+                _ => "Done."
+            }
+            if kind == .PrComment { s.pages.work.comment_draft = "" }
+            s.refresh_current_work()
+        }
+        .PrPrepare => {
+            s.pages.work.action_busy = ""
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            let (branch, wt) = parse_prepare_pr(value)
+            let pr = s.pages.work.pr
+            let prefill = "#${pr.number} ${pr.title}\n${pr.url}"
+            let cache = std.mem.replace(mut s.pending_work.pr_states, Map.new())
+            s.pending_work = PendingWork {
+                project: pr.project_id.clone(),
+                is_pr: true,
+                host: "github.com",
+                repository: pr.repository.clone(),
+                number: pr.number,
+                url: pr.url.clone(),
+                worktree_path: wt,
+                branch,
+                pr_states: cache,
+            }
+            let pid = pr.project_id.clone()
+            s.start(pid)
+            s.draft.set(prefill, mut s.ruler)
+            s.grown()
+            s.ready = true
+        }
+        .IssueList => {
+            if of != s.pages.work.want_list { return }
+            s.pages.work.loading_list = false
+            s.pages.work.loading_more = false
+            if came == .Refused { s.pages.work.list_err = plain_work_error(value); return }
+            let (entries, err) = parse_issue_list(value)
+            s.pages.work.list_err = err
+            s.pages.work.issues = move entries
+        }
+        .IssueDetail => {
+            s.pages.work.loading_detail = false
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            let d = parse_issue_detail(value, mut s.ruler, work_body_w(s))
+            if !d.key.is_empty() { s.pages.work.issue = move d }
+        }
+        .IssueCreate => {
+            s.pages.work.action_busy = ""
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            let key = json_str(value, "key")
+            let pid = s.pages.work.new_project.clone()
+            let scope = s.pages.work.issue.scope.clone()
+            if scope.is_empty() {
+                for iss in s.pages.work.issues { if iss.project_id == pid && !iss.scope.is_empty() { scope = iss.scope.clone(); break } }
+            }
+            s.pages.work.new_title = ""
+            s.pages.work.new_body = ""
+            s.pages.work.new_labels = ""
+            s.pages.work.new_assignees = ""
+            s.pages.work.action_ok = "Issue created."
+            if !key.is_empty() && !scope.is_empty() {
+                s.load_issue_detail(pid, scope, key)
+            } else {
+                s.pages.work.view = .List
+                s.load_work_list(false)
+            }
+        }
+        .IssueComment | .IssueEdit | .IssueState => {
+            s.pages.work.action_busy = ""
+            if came == .Refused { s.pages.work.action_err = plain_work_error(value); return }
+            if kind == .IssueComment { s.pages.work.comment_draft = ""; s.pages.work.action_ok = "Comment posted." }
+            if kind == .IssueEdit { s.pages.work.editing_title = false; s.pages.work.action_ok = "Title saved." }
+            if kind == .IssueState { s.pages.work.action_ok = "Issue updated." }
+            s.refresh_current_work()
+        }
+    }
+}
+
+fn State.on_work(mut s: State, move msg: WorkMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let chat_box = ui.key("root").child("main").child("chat").child("foot").child("box").child("type")
+    let page_key = ui.key("root").child("main").child("page").child("work")
+    match move msg {
+        .Tab(tab) => {
+            s.pages.work.tab = tab
+            s.pages.work.view = .List
+            s.pages.work.list_scroll = 0.0
+            s.load_work_list(false)
+        }
+        .Project(pid) => {
+            s.pages.work.project = pid
+            s.pages.work.pr_limit = WORK_PAGE_STEP
+            s.pages.work.issue_limit = WORK_PAGE_STEP
+            s.pages.work.list_scroll = 0.0
+            s.load_work_list(false)
+        }
+        .PrState(st) => { s.pages.work.pr_state = st; s.pages.work.pr_limit = WORK_PAGE_STEP; s.pages.work.list_scroll = 0.0; s.load_work_list(false) }
+        .PrWho(who) => { s.pages.work.pr_who = who; s.pages.work.pr_limit = WORK_PAGE_STEP; s.pages.work.list_scroll = 0.0; s.load_work_list(false) }
+        .IssueState(st) => { s.pages.work.issue_state = st; s.pages.work.issue_limit = WORK_PAGE_STEP; s.pages.work.list_scroll = 0.0; s.load_work_list(false) }
+        .IssueWho(who) => { s.pages.work.issue_who = who; s.pages.work.issue_limit = WORK_PAGE_STEP; s.pages.work.list_scroll = 0.0; s.load_work_list(false) }
+        .SearchText(t) => s.pages.work.search = t
+        .RunSearch => {
+            s.pages.work.search_applied = s.pages.work.search.clone()
+            s.pages.work.pr_limit = WORK_PAGE_STEP
+            s.pages.work.issue_limit = WORK_PAGE_STEP
+            s.pages.work.list_scroll = 0.0
+            s.load_work_list(false)
+        }
+        .ClearSearch => {
+            s.pages.work.search = ""
+            s.pages.work.search_applied = ""
+            s.pages.work.pr_limit = WORK_PAGE_STEP
+            s.pages.work.issue_limit = WORK_PAGE_STEP
+            s.pages.work.list_scroll = 0.0
+            s.load_work_list(false)
+        }
+        .Refresh => s.refresh_current_work()
+        .RollList(dy) => s.roll_work_list(dy)
+        .PressList { y } => {
+            let idx = ((s.pages.work.list_scroll + y) / WORK_ROW_H).to_u64()
+            if s.pages.work.tab == .Prs {
+                if idx < s.pages.work.prs.len() {
+                    let p = s.pages.work.prs[idx]
+                    s.load_pr_detail(p.project_id.clone(), p.repository.clone(), p.number)
+                }
+            } else if idx < s.pages.work.issues.len() {
+                let iss = s.pages.work.issues[idx]
+                s.load_issue_detail(iss.project_id.clone(), iss.scope.clone(), iss.key.clone())
+            }
+        }
+        .BackToList => {
+            s.pages.work.view = .List
+            s.pages.work.confirm = .None
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.editing_title = false
+            s.load_work_list(false)
+        }
+        .OpenPr { project_id, repository, number } => s.load_pr_detail(project_id, repository, number)
+        .OpenFromChat { project_id, repository, number } => {
+            s.go_page(.Work)
+            if s.pages.work.view != .PrDetail { s.load_pr_detail(project_id, repository, number) }
+        }
+        .PrTab(tab) => {
+            s.pages.work.pr_tab = tab
+            if tab == .Files && !s.pages.work.pr_diff_loaded { s.load_pr_diff() }
+        }
+        .RollDetail(dy) => {
+            s.pages.work.detail_scroll = std.num.max(s.pages.work.detail_scroll + dy, 0.0)
+        }
+        .RollDiff(dy) => s.pages.work.pr_diff.roll(dy, work_diff_h(s))
+        .PressDiff { y } => {
+            let down = y + s.pages.work.pr_diff.scroll
+            for r in s.pages.work.pr_diff.rows {
+                if down < r.y || down > r.y + r.h { continue }
+                if r.kind == .File { s.pages.work.pr_diff.toggle_file(r.file) }
+                if r.kind == .Fold { s.pages.work.pr_diff.toggle_fold(r.file, r.line) }
+                return
+            }
+        }
+        .ToggleAllFiles => {
+            let shut = !s.pages.work.all_files_shut
+            s.pages.work.all_files_shut = shut
+            for f in mut s.pages.work.pr_diff.files { f.shut = shut }
+            s.pages.work.pr_diff.rebuild()
+        }
+        .OpenUrl(url) => if url.starts_with("http://") || url.starts_with("https://") { s.out.push("$OPEN${url}") }
+        .OpenChat(id) => { s.follow(id); s.fit(); cmds.focus(chat_box) }
+        .CommentText(t) => s.pages.work.comment_draft = t
+        .SendComment => {
+            let body = s.pages.work.comment_draft.trim()
+            if body.is_empty() || !s.pages.work.action_busy.is_empty() { return }
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = "Posting comment..."
+            if s.pages.work.view == .PrDetail {
+                let p = s.pages.work.pr
+                let _ = s.work_ask(.PrComment, "pullRequests.comment", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"body\":${std.json.encode(body)}}")
+            } else if s.pages.work.view == .IssueDetail {
+                let i = s.pages.work.issue
+                let _ = s.work_ask(.IssueComment, "issues.comment", "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(i.project_id)},\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)},\"body\":${std.json.encode(body)}}")
+            }
+        }
+        .ReplyToggle(tid) => {
+            if s.pages.work.reply_for == tid { s.pages.work.reply_for = ""; s.pages.work.reply_draft = "" }
+            else { s.pages.work.reply_for = tid.clone(); s.pages.work.reply_draft = ""; cmds.focus(page_key.child("detail").child("body").child("reply_in")) }
+        }
+        .ReplyText(t) => s.pages.work.reply_draft = t
+        .SendReply(tid) => {
+            let body = s.pages.work.reply_draft.trim()
+            if body.is_empty() || !s.pages.work.action_busy.is_empty() { return }
+            let p = s.pages.work.pr
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = "Posting reply..."
+            let _ = s.work_ask(.PrReply, "pullRequests.replyToThread", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"threadId\":${std.json.encode(tid)},\"body\":${std.json.encode(body)}}")
+        }
+        .ResolveThread { id, resolved } => {
+            let p = s.pages.work.pr
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = if resolved { "Resolving thread..." } else { "Reopening thread..." }
+            let _ = s.work_ask(.PrResolve, "pullRequests.setThreadResolution", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"threadId\":${std.json.encode(id)},\"resolved\":$resolved}")
+        }
+        .ReviewText(t) => s.pages.work.review_draft = t
+        .SubmitReview(verdict) => {
+            if !s.pages.work.action_busy.is_empty() { return }
+            let p = s.pages.work.pr
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = "Submitting review..."
+            let body = s.pages.work.review_draft.trim()
+            let sha = if p.head_sha.is_empty() { "" } else { ",\"expectedHeadSha\":${std.json.encode(p.head_sha)}" }
+            let _ = s.work_ask(.PrReview, "pullRequests.submitReview", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"verdict\":${std.json.encode(verdict)},\"body\":${std.json.encode(body)}$sha}")
+        }
+        .ToggleDraft => {
+            if !s.pages.work.action_busy.is_empty() { return }
+            let p = s.pages.work.pr
+            let act = if p.draft { "ready" } else { "draft" }
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = if p.draft { "Marking ready..." } else { "Marking as draft..." }
+            let _ = s.work_ask(.PrAction, "pullRequests.runAction", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"action\":\"$act\"}")
+        }
+        .PickMerge(method) => s.pages.work.merge_method = method
+        .AskConfirm(c) => s.pages.work.confirm = move c
+        .CancelConfirm => s.pages.work.confirm = .None
+        .DoConfirm => {
+            let c = std.mem.replace(mut s.pages.work.confirm, .None)
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            match c {
+                .Merge(method) => {
+                    let p = s.pages.work.pr
+                    let sha = if p.head_sha.is_empty() { "" } else { ",\"expectedHeadSha\":${std.json.encode(p.head_sha)}" }
+                    s.pages.work.action_busy = "Merging pull request..."
+                    let _ = s.work_ask(.PrAction, "pullRequests.runAction", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"action\":\"merge\",\"mergeMethod\":${std.json.encode(method)}$sha}")
+                }
+                .ClosePr => {
+                    let p = s.pages.work.pr
+                    s.pages.work.action_busy = "Closing pull request..."
+                    let _ = s.work_ask(.PrAction, "pullRequests.runAction", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"action\":\"close\"}")
+                }
+                .ReopenPr => {
+                    let p = s.pages.work.pr
+                    s.pages.work.action_busy = "Reopening pull request..."
+                    let _ = s.work_ask(.PrAction, "pullRequests.runAction", "{${pr_ref_json(p.project_id, p.repository, p.number)},\"action\":\"reopen\"}")
+                }
+                .CloseIssue => {
+                    let i = s.pages.work.issue
+                    s.pages.work.action_busy = "Closing issue..."
+                    let _ = s.work_ask(.IssueState, "issues.setState", "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(i.project_id)},\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)},\"state\":\"closed\"}")
+                }
+                .ReopenIssue => {
+                    let i = s.pages.work.issue
+                    s.pages.work.action_busy = "Reopening issue..."
+                    let _ = s.work_ask(.IssueState, "issues.setState", "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(i.project_id)},\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)},\"state\":\"open\"}")
+                }
+                .None => {}
+            }
+        }
+        .StartPrChat(use_wt) => {
+            let p = s.pages.work.pr
+            if p.number == 0 || p.project_id.is_empty() { return }
+            if use_wt {
+                if p.workspace_root.is_empty() {
+                    s.pages.work.action_err = "This project has no local folder for a worktree."
+                    return
+                }
+                s.pages.work.action_err = ""
+                s.pages.work.action_ok = ""
+                s.pages.work.action_busy = "Preparing worktree..."
+                let _ = s.work_ask(.PrPrepare, "git.preparePullRequestThread", "{\"cwd\":${std.json.encode(p.workspace_root)},\"reference\":\"#${p.number}\",\"mode\":\"worktree\"}")
+            } else {
+                let prefill = "#${p.number} ${p.title}\n${p.url}"
+                let cache = std.mem.replace(mut s.pending_work.pr_states, Map.new())
+                s.pending_work = PendingWork {
+                    project: p.project_id.clone(),
+                    is_pr: true,
+                    host: "github.com",
+                    repository: p.repository.clone(),
+                    number: p.number,
+                    url: p.url.clone(),
+                    pr_states: cache,
+                }
+                let pid = p.project_id.clone()
+                s.start(pid)
+                s.draft.set(prefill, mut s.ruler)
+                s.grown()
+                cmds.focus(chat_box)
+            }
+        }
+        .OpenIssue { project_id, scope, key } => s.load_issue_detail(project_id, scope, key)
+        .StartEditTitle => {
+            s.pages.work.editing_title = true
+            s.pages.work.edit_title_text = s.pages.work.issue.title.clone()
+            cmds.focus(page_key.child("issue").child("top").child("title_in"))
+        }
+        .EditTitleText(t) => s.pages.work.edit_title_text = t
+        .SaveTitle => {
+            let t = s.pages.work.edit_title_text.trim()
+            if t.is_empty() { return }
+            let i = s.pages.work.issue
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = "Saving title..."
+            let _ = s.work_ask(.IssueEdit, "issues.update", "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(i.project_id)},\"scope\":${std.json.encode(i.scope)},\"key\":${std.json.encode(i.key)},\"title\":${std.json.encode(t)}}")
+        }
+        .CancelEditTitle => s.pages.work.editing_title = false
+        .StartIssueChat => {
+            let i = s.pages.work.issue
+            if i.key.is_empty() || i.project_id.is_empty() { return }
+            let prefill = "${i.display_key} ${i.title}\n${i.url}"
+            let cache = std.mem.replace(mut s.pending_work.pr_states, Map.new())
+            s.pending_work = PendingWork {
+                project: i.project_id.clone(),
+                is_issue: true,
+                host: "github.com",
+                scope: i.scope.clone(),
+                key: i.key.clone(),
+                display_key: i.display_key.clone(),
+                title: i.title.clone(),
+                url: i.url.clone(),
+                pr_states: cache,
+            }
+            let pid = i.project_id.clone()
+            s.start(pid)
+            s.draft.set(prefill, mut s.ruler)
+            s.grown()
+            cmds.focus(chat_box)
+        }
+        .OpenNewIssue => {
+            s.pages.work.view = .NewIssue
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            if s.pages.work.new_project.is_empty() {
+                s.pages.work.new_project = if !s.pages.work.project.is_empty() { s.pages.work.project.clone() }
+                else if s.projects.len() > 0 { s.projects[0].id.clone() } else { "" }
+            }
+            cmds.focus(page_key.child("new_issue").child("title_in"))
+        }
+        .NewIssueProject(pid) => s.pages.work.new_project = pid
+        .NewIssueTitle(t) => s.pages.work.new_title = t
+        .NewIssueBody(t) => s.pages.work.new_body = t
+        .NewIssueLabels(t) => s.pages.work.new_labels = t
+        .NewIssueAssignees(t) => s.pages.work.new_assignees = t
+        .SubmitNewIssue => {
+            let title = s.pages.work.new_title.trim()
+            if title.is_empty() { s.pages.work.action_err = "Give the issue a title."; return }
+            if s.pages.work.new_project.is_empty() { s.pages.work.action_err = "Pick a project first."; return }
+            let labels_j = csv_json_array(s.pages.work.new_labels)
+            let assignees_j = csv_json_array(s.pages.work.new_assignees)
+            s.pages.work.action_err = ""
+            s.pages.work.action_ok = ""
+            s.pages.work.action_busy = "Creating issue..."
+            let payload = "{\"tracker\":\"github\",\"host\":\"github.com\",\"projectId\":${std.json.encode(s.pages.work.new_project)},\"title\":${std.json.encode(title)},\"body\":${std.json.encode(s.pages.work.new_body)},\"labels\":$labels_j,\"assignees\":$assignees_j}"
+            let _ = s.work_ask(.IssueCreate, "issues.create", payload)
+        }
+    }
+}
+
+priv fn State.roll_work_list(mut s: State, dy: f32) {
+    let count = if s.pages.work.tab == .Prs { s.pages.work.prs.len() } else { s.pages.work.issues.len() }
+    let high = work_list_h(s)
+    let tall = count.to_f32() * WORK_ROW_H
+    let most = std.num.max(tall - high, 0.0)
+    s.pages.work.list_scroll = std.num.clamp(s.pages.work.list_scroll + dy, 0.0, most)
+    if !s.pages.work.loading_list && !s.pages.work.loading_more && count > 0 && s.pages.work.list_scroll >= most - WORK_ROW_H * 3.0 {
+        if s.pages.work.tab == .Prs && count >= s.pages.work.pr_limit {
+            s.pages.work.pr_limit += WORK_PAGE_STEP
+            s.load_work_list(true)
+        } else if s.pages.work.tab == .Issues && count >= s.pages.work.issue_limit {
+            s.pages.work.issue_limit += WORK_PAGE_STEP
+            s.load_work_list(true)
+        }
+    }
+}
+
+priv fn State.cache_pr_state(mut s: State, repo: view str, number: u64, state: view str, draft: bool) {
+    if repo.is_empty() || number == 0 { return }
+    let key = "${lower_ascii(repo)}#$number"
+    let label = if draft && state == "open" { "draft" } else { state.to_owned() }
+    s.pending_work.pr_states.insert(key, label)
+}
+
+/// Workspace strategy for launching a fresh chat started from a PR worktree.
+fn State.work_workspace_json(s: State) -> str {
+    let pw = s.pending_work
+    if pw.is_pr && !pw.worktree_path.is_empty() && pw.project == s.fresh {
+        return "{\"type\":\"root\",\"worktreePath\":${std.json.encode(pw.worktree_path)},\"branch\":${std.json.encode(pw.branch)}}"
+    }
+    workspace_json(s.changes.place, if s.changes.base.is_empty() { s.changes.vcs.branch.clone() } else { s.changes.base.clone() })
+}
+
+/// Links a newly launched chat back to the PR or issue it was started from.
+fn State.send_pending_work_link(mut s: State, thread_id: str) {
+    let pw = s.pending_work
+    if pw.project.is_empty() { return }
+    if pw.is_pr && pw.number > 0 {
+        let cmd = s.fresh_id()
+        let payload = "{\"type\":\"thread.pull-request.link\",\"commandId\":\"$cmd\",\"threadId\":${std.json.encode(thread_id)},\"host\":${std.json.encode(pw.host)},\"repository\":${std.json.encode(pw.repository)},\"number\":${pw.number},\"url\":${std.json.encode(pw.url)},\"source\":\"manual\"}"
+        let of = s.order("orchestration.dispatchCommand", payload)
+        s.jobs.insert(of, .Send)
+    } else if pw.is_issue && !pw.key.is_empty() {
+        let cmd = s.fresh_id()
+        let payload = "{\"type\":\"thread.issue.link\",\"commandId\":\"$cmd\",\"threadId\":${std.json.encode(thread_id)},\"tracker\":\"github\",\"host\":${std.json.encode(pw.host)},\"scope\":${std.json.encode(pw.scope)},\"key\":${std.json.encode(pw.key)},\"projectId\":${std.json.encode(pw.project)},\"url\":${std.json.encode(pw.url)},\"displayKey\":${std.json.encode(pw.display_key)},\"title\":${std.json.encode(pw.title)},\"source\":\"manual\"}"
+        let of = s.order("orchestration.dispatchCommand", payload)
+        s.jobs.insert(of, .Send)
+    }
+    let cache = std.mem.replace(mut s.pending_work.pr_states, Map.new())
+    s.pending_work = PendingWork { pr_states: cache }
+}
+
+/// Asks for the state of linked PRs when a chat opens so the head chip can show it.
+fn State.check_linked_pr_state(mut s: State) {
+    let .Some(i) = s.current() else { return }
+    if s.chats[i].prs.len() == 0 { return }
+    let pr = s.chats[i].prs[0]
+    let key = "${lower_ascii(pr.repository)}#${pr.number}"
+    if s.pending_work.pr_states.get_view(key).is_some() { return }
+    if !pr.state.is_empty() { s.cache_pr_state(pr.repository, pr.number, pr.state, pr.draft); return }
+    let payload = "{\"projectId\":${std.json.encode(s.chats[i].project)},\"repository\":${std.json.encode(pr.repository)},\"number\":${pr.number}}"
+    let of = s.order("pullRequests.summary", payload)
+    s.jobs.insert(of, .PrSummary)
+}
+
+fn State.take_pr_summary(mut s: State, json: str) {
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let repo = c.str_or("repository", "")?
+        let num = c.u64_or("number", 0)?
+        let st = c.str_or("state", "")?
+        let draft = c.bool_or("isDraft", false)?
+        if !repo.is_empty() && num > 0 && !st.is_empty() { s.cache_pr_state(repo, num, st, draft) }
+    }
+}
+
+/// Small chip in the chat head for a linked pull request; clicking opens it on this page.
+fn draw_pr_chip(s: State, l: Looks, mut v: ui.View<Msg>) {
+    let .Some(i) = s.current() else { return }
+    if s.chats[i].prs.len() == 0 { return }
+    let pr = s.chats[i].prs[0]
+    let key = "${lower_ascii(pr.repository)}#${pr.number}"
+    let st = if s.pending_work.pr_states.get_view(key) is .Some(val) { val.to_owned() } else { pr.state.clone() }
+    let label = if st.is_empty() { "PR #${pr.number}" } else { "PR #${pr.number} $st" }
+    let bg = match st {
+        "merged" => ui.Color.from_rgb(0x3b2458, 1.0)
+        "closed" => ui.Color.from_rgb(0x3a1d1f, 1.0)
+        "draft" => ui.Color.from_rgb(0x2a2a31, 1.0)
+        _ => ui.Color.from_rgb(0x163222, 1.0)
+    }
+    let fg = match st {
+        "merged" => ui.Color.from_rgb(0xc4b5fd, 1.0)
+        "closed" => ui.Color.from_rgb(0xf87171, 1.0)
+        "draft" => ui.Color.from_rgb(0xa1a1aa, 1.0)
+        _ => ui.Color.from_rgb(0x4ade80, 1.0)
+    }
+    let chip = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(fg), hover_color: .Some(ui.Color.from_rgb(0xfafafa, 1.0)), bg: .Some(bg), hover_bg: .Some(ui.Color.from_rgb(0x33333c, 1.0)), radius: 8.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let _ = l
+    v.button_styled("pr_chip", label, chip, .WorkAct(.OpenFromChat { project_id: s.chats[i].project.clone(), repository: pr.repository.clone(), number: pr.number }))
+}
+
+priv fn csv_json_array(raw: str) -> str {
+    let parts: Vec<str> = []
+    for piece in raw.split(",") {
+        let trimmed = piece.trim()
+        if !trimmed.is_empty() { parts.push(std.json.encode(trimmed)) }
+    }
+    "[${std.text.join(parts, ",")}]"
+}

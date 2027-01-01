@@ -14,29 +14,84 @@ pub linear struct Owner {
     pub long_jobs: std.sync.Sink<Job>,
     /// Requests that make a folder. When it is there, it still has to become a project.
     pub making: Vec<(u64, u64)>,
+    pub awake: Awake,
+    pub hosted: Hosted,
+    pub planned: Planned,
+    pub live: Live,
+    /// When to look on the Git hosts again, or 0.
+    pub fetch_at: u64,
+    pub fetching: bool,
+    pub cleanup_at: u64,
+    pub cleaning: bool,
+    pub merging: bool,
+    /// Not before this, since each look asks GitHub about every linked chat.
+    pub merges_after: u64,
+    pub last_report: str,
+    pub report_readers: Vec<(u64, u64)>,
     /// Given to the threads this owner starts.
     pub events: std.sync.Sink<shape.Event>,
 }
 
 /// Handles events until `Stop`.
 pub fn Owner.run(move o: Owner, events: std.sync.Channel<shape.Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    o.chats.follow_settings(o.config.settings.raw())
+    o.cleanup_at = std.sys.Clock.now() + 5_000_000_000u64
     loop {
-        let got: Option<shape.Event> = if o.chats.deadline() == 0u64 {
+        let next: u64 = o.deadline()
+        let got: Option<shape.Event> = if next == 0u64 {
             try { Option.Some(events.recv()?) } catch { _ => break }
         } else {
             let now: u64 = std.sys.Clock.now()
-            events.recv_timeout(if o.chats.deadline() > now { o.chats.deadline() - now } else { 0u64 }).ok()
+            events.recv_timeout(if next > now { next - now } else { 0u64 }).ok()
         }
-        if o.chats.deadline() > 0u64 { o.chats.on_time(std.sys.Clock.now()) }
+        if next > 0u64 { o.on_time(std.sys.Clock.now()) }
         let .Some(event) = got else { continue }
         if event is .Stop { break }
         o.take(event)
+        let working: bool = o.chats.is_anyone_working()
+        o.awake.want(working && flag(o.config.settings.json(), "keepAwakeWhileAgentsWork", true), std.sys.Clock.now())
     }
     o.close()
 }
 
-pub fn Owner.close(move o: Owner) needs { std.sys.Fs } {
-    let Owner { hub, folders, chats, terms, jobs, long_jobs, events: own, .. } = move o
+priv fn Owner.deadline(o: Owner) -> u64 needs { std.sys.Clock } { sooner(sooner(sooner(sooner(o.chats.deadline(), o.awake.deadline()), o.fetch_at), o.planned.deadline()), o.cleanup_at) }
+
+priv fn Owner.on_time(mut o: Owner, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    o.chats.on_time(now, o.hub)
+    o.planned.on_time(mut o.chats, o.hub, o.jobs, o.long_jobs)
+    o.awake.want(o.chats.is_anyone_working(), now)
+    if o.fetch_at > 0u64 && now >= o.fetch_at {
+        o.fetch_at = 0u64
+        if !o.fetching && o.folders.next_to_fetch() is .Some(cwd) {
+            o.fetching = true
+            let pull: bool = o.wants_pull(cwd)
+            let _ = o.long_jobs.send(Job.Fetch { cwd, pull })
+        }
+    }
+    if o.cleanup_at > 0u64 && now >= o.cleanup_at {
+        o.cleanup_at = now + 3_600_000_000_000u64
+        if !o.cleaning && cleanup_on(o.config.settings.json()) {
+            o.cleaning = true
+            let data: str = o.config.settings.data_dir.clone()
+            let root: str = Prefs.read(o.config.settings.json(), "", Tools { claude: "", codex: "", data, env: [] }).worktrees
+            let _ = o.jobs.send(Job.Cleanup { occupancy: o.chats.worktree_users(), settings: o.config.settings.json(), root, trigger: "automatic", remove: true, conn: 0u64, id: CLEAN_TOKEN })
+        }
+        o.look_for_merges()
+    }
+}
+
+/// Plans the next look at the Git hosts. With several folders open each still gets its turn in time.
+priv fn Owner.plan_fetch(mut o: Owner) needs { std.sys.Clock } {
+    let every: u64 = fetch_every(o.config.settings.json())
+    let open: u64 = o.folders.viewed()
+    o.fetch_at = if every == 0u64 || open == 0u64 { 0u64 } else { std.sys.Clock.now() + every * 1_000_000u64 / open }
+}
+
+pub fn Owner.close(move o: Owner) needs { std.sys.Fs, std.sys.Process } {
+    let Owner { hub, folders, chats, terms, jobs, long_jobs, awake, planned, live, events: own, .. } = move o
+    live.close()
+    awake.close()
+    planned.close()
     chats.close()
     terms.close()
     folders.close()
@@ -54,38 +109,75 @@ priv fn Owner.take(mut o: Owner, event: shape.Event) needs { std.sys.Fs, std.sys
         .Cancelled { conn, id } => {
             o.config.leave(conn, id)
             o.folders.leave(conn, id)
+            o.hosted.leave(conn, id)
+            o.planned.leave(conn, id)
             o.chats.leave(conn, id)
             o.terms.leave(conn, id)
+            o.live.leave(conn, id)
+            o.report_readers.retain { r => r.0 != conn || r.1 != id }
         },
         .Closed { conn } => {
             o.config.leave_all(conn)
             o.folders.leave_all(conn)
+            o.hosted.leave_all(conn)
+            o.planned.leave_all(conn)
             o.chats.leave_all(conn)
             o.terms.leave_all(conn)
+            o.live.leave_all(conn)
+            o.report_readers.retain { r => r.0 != conn }
         },
-        .Agent { thread, driver, event: said } => if o.chats.is_working(thread, driver) { o.chats.agent_event(thread, said, o.hub, o.jobs) },
-        .Models { options, problem, .. } => o.config.antigravity_models(mut o.fixed, options, problem, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub),
+        .Agent { thread, driver, event: said } => if o.chats.is_working(thread, driver) {
+            o.chats.agent_event(thread, said, o.hub, o.jobs)
+            match said {
+                .Finished { outcome, error, .. } => o.planned.ended(thread, outcome, error, o.hub),
+                .Exited { message } => o.planned.ended(thread, .Failed, message, o.hub),
+                _ => (),
+            }
+        },
+        .Models { driver, options, problem } => o.config.agent_models(mut o.fixed, driver, options, problem, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub),
         .Captured { thread, ordinal, commit, files } => o.chats.captured(thread, ordinal, commit, files, o.hub, o.jobs),
-        .WorktreeReady { thread, path, branch, error } => o.chats.worktree_ready(thread, path, branch, error, o.hub, o.jobs),
+        .WorktreeReady { thread, path, branch, error } => {
+            o.chats.worktree_ready(thread, path, branch, error, o.hub, o.jobs)
+            if !error.is_empty() { o.planned.ended(thread, .Failed, error, o.hub) }
+        },
         .Titled { thread, request, title } => o.chats.titled(thread, request, title, o.hub),
         .Restored { thread, ordinal, error } => o.chats.restored(thread, ordinal, error, o.hub, o.jobs),
         .Done { conn, id, body, failed } => {
             let made: bool = conn != 0u64 && o.is_making(conn, id)
             if made && !failed {
                 o.chats.add_made(conn, id, body, o.hub)
+            } else if conn == 0u64 && id == MERGED_TOKEN {
+                o.merging = false
+                if !failed { o.chats.settle_merged(parse_ids(body), o.hub) }
+            } else if conn == 0u64 && id == CLEAN_TOKEN {
+                o.cleaning = false
+                if !failed { o.show_report(body) }
             } else if conn == 0u64 {
                 o.folders.looked(id, body, failed, o.hub, o.jobs)
             } else if failed {
                 if body.starts_with("{\"_tag\":") { o.hub.fail(conn, id, body) } else { o.hub.die(conn, id, body) }
             } else {
+                if body.starts_with("{\"trigger\":\"manual\",\"startedAt\":") { o.show_report(body) }
                 o.hub.succeed(conn, id, body)
             }
+        },
+        .BranchRenamed { path, old, branch } => o.chats.branch_renamed(path, old, branch, o.hub),
+        .Gated { run, passed, error } => o.planned.gated(run, passed, error, mut o.chats, o.hub, o.jobs),
+        .HostChanged { tag, payload } => o.hosted.changed(tag, payload, o.hub),
+        .Fetched => {
+            o.fetching = false
+            o.plan_fetch()
+            o.look_for_merges()
         },
         .Acked { conn, id } => o.terms.acked(conn, id),
         .Stream { conn, id, values } => o.hub.chunk(conn, id, values),
         .Changed { cwd } => o.folders.changed(cwd, o.jobs),
         _ => (),
     }
+}
+
+priv fn is_about_links(kind: str) -> bool {
+    kind.starts_with("thread.pull-request.") || kind.starts_with("thread.issue.") || kind == "thread.settle" || kind == "thread.archive" || kind == "thread.delete"
 }
 
 /// Whether this request was to make a project folder. It is forgotten here, as it is over.
@@ -96,8 +188,31 @@ priv fn Owner.is_making(mut o: Owner, conn: u64, id: u64) -> bool {
 }
 
 priv fn Owner.request(mut o: Owner, conn: u64, id: u64, tag: str, payload: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
-    if o.chats.request(conn, id, tag, payload, o.hub, o.jobs) { return }
-    if o.config.request(conn, id, tag, payload, o.fixed, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub) { return }
+    if o.chats.request(conn, id, tag, payload, o.hub, o.jobs) {
+        if tag == "orchestration.dispatchCommand" {
+            let kind: str = text_field(payload, "type")
+            if is_about_links(kind) { o.hosted.linked(o.hub) }
+            if kind == "thread.delete" { o.planned.thread_deleted(text_field(payload, "threadId"), o.hub) }
+        }
+        return
+    }
+    if o.hosted.follow(conn, id, tag, payload, o.hub) { return }
+    if tasks.handles(tag) {
+        o.planned.request(conn, id, tag, payload, o.hub)
+        return
+    }
+    if hosts.handles(tag) {
+        let threads: str = if tag.ends_with(".linkedThreads") { o.chats.chat.linked_threads() } else { "[]" }
+        let _ = o.long_jobs.send(Job.Host { conn, id, tag: tag.clone(), payload: payload.clone(), projects: o.chats.projects(), threads })
+        return
+    }
+    if o.config.request(conn, id, tag, payload, o.fixed, std.time.format_rfc3339(std.sys.Clock.wall()), o.hub) {
+        if tag == "server.updateSettings" {
+            o.chats.follow_settings(o.config.settings.raw())
+            if !o.fetching { o.plan_fetch() }
+        }
+        return
+    }
     if tag.starts_with("terminal.") || tag == "subscribeTerminalMetadata" {
         match o.terms.request(conn, id, tag, payload) {
             .Now(json) => o.hub.succeed(conn, id, json),
@@ -106,9 +221,21 @@ priv fn Owner.request(mut o: Owner, conn: u64, id: u64, tag: str, payload: str) 
         }
         return
     }
+    if tag == "server.getStorageCleanupReport" {
+        let value: str = if o.last_report.is_empty() { "null" } else { o.last_report.clone() }
+        o.hub.chunk(conn, id, "[$value]")
+        o.report_readers.push((conn, id))
+        return
+    }
+    if tag == "server.runStorageCleanup" {
+        let data: str = o.config.settings.data_dir.clone()
+        let root: str = Prefs.read(o.config.settings.json(), "", Tools { claude: "", codex: "", data, env: [] }).worktrees
+        let _ = o.long_jobs.send(Job.Cleanup { occupancy: o.chats.worktree_users(), settings: o.config.settings.json(), root, trigger: "manual", remove: true, conn, id })
+        return
+    }
     if is_slow(tag) {
         if tag == "projects.createNew" || tag == "projects.ensureScratch" { o.making.push((conn, id)) }
-        let job: Job = Job.Ask { conn, id, tag: tag.clone(), payload: payload.clone() }
+        let job: Job = Job.Ask { conn, id, tag: tag.clone(), payload: payload.clone(), settings: if needs_settings(tag) { o.config.settings.raw() } else { "" } }
         let _ = if is_long(tag) { o.long_jobs.send(job) } else { o.jobs.send(job) }
         return
     }
@@ -127,9 +254,24 @@ priv fn Owner.request(mut o: Owner, conn: u64, id: u64, tag: str, payload: str) 
             },
             .None => (),
         }
+        if o.fetch_at == 0u64 && !o.fetching { o.plan_fetch() }
         return
     }
-    if tag == "server.refreshProviders" && o.fixed.ask_antigravity() { o.chats.list_antigravity(o.config.settings.data_dir) }
+    if tag == "subscribeResourceTelemetry" {
+        o.live.follow(conn, id, o.hub, move o.events.share())
+        return
+    }
+    if tag == "server.refreshProviders" {
+        for driver in o.fixed.to_ask() { o.chats.list_models(driver, o.config.settings.data_dir) }
+    }
+    if tag == "mcpGateway.servers" {
+        o.hub.succeed(conn, id, gateway_json(o.config.settings.json(), payload))
+        return
+    }
+    if tag == "tools.agentMcpServers" {
+        o.hub.succeed(conn, id, agent_mcp_json(o.chats.tools.home(), o.chats.tools.env_value("CLAUDE_CONFIG_DIR"), o.chats.tools.env_value("CODEX_HOME"), o.config.settings.json()))
+        return
+    }
     match o.fixed.answer(tag, payload, std.time.format_rfc3339(std.sys.Clock.wall())) {
         .Value(v) => o.hub.succeed(conn, id, v),
         .Open(v) => o.hub.chunk(conn, id, v),
@@ -170,4 +312,57 @@ priv fn watch_thread(move a: WatchArg) needs { std.sys.Fs, std.sys.Process, std.
         },
         .Err(_) => events.release(),
     }
+}
+
+/// Whether the project in this folder pulls its default branch by itself. Its own choice comes first.
+priv fn Owner.wants_pull(o: Owner, cwd: str) -> bool {
+    let all: str = o.config.settings.json()
+    for p in o.chats.projects() {
+        if p.cwd != cwd { continue }
+        let own: str = inner_settings(inner_settings(all, "projectSettingsOverrides"), p.id)
+        let older: bool = flag(inner_settings(all, "projectAutoPullOverrides"), p.id, flag(all, "defaultAutoPull", false))
+        return flag(own, "defaultAutoPull", older)
+    }
+    false
+}
+
+priv fn Owner.look_for_merges(mut o: Owner) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if o.merging || now < o.merges_after || !flag(o.config.settings.json(), "sidebarAutoSettleOnMerge", true) { return }
+    o.merging = true
+    o.merges_after = now + 300_000_000_000u64
+    let _ = o.long_jobs.send(Job.Merged { projects: o.chats.projects(), threads: o.chats.chat.linked_threads() })
+}
+
+priv fn Owner.show_report(mut o: Owner, body: str) {
+    o.last_report = body.clone()
+    for r in o.report_readers { o.hub.chunk(r.0, r.1, "[$body]") }
+}
+
+priv fn cleanup_on(settings: str) -> bool {
+    let raw = inner_settings(settings, "storageCleanup")
+    raw.contains("\"worktreeAfterDays\":") && !raw.contains("\"worktreeAfterDays\":null")
+        || raw.contains("\"worktreeSettledAfterDays\":") && !raw.contains("\"worktreeSettledAfterDays\":null")
+        || raw.contains("\"worktreeOnMerge\":true")
+        || raw.contains("\"worktreeOnDelete\":true")
+        || raw.contains("\"worktreeUnchanged\":true")
+}
+
+priv fn inner_settings(json: str, name: str) -> str {
+    let raw: Option<str> = try { .Some(std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?)) } catch { _ => .None }
+    raw ?? ""
+}
+
+priv fn parse_ids(body: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let bytes = std.bytes.of_str(body)
+    let parsed: Option<Vec<str>> = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let out: Vec<str> = []
+        while c.next_elem()? is .Some(one) {
+            out.push(std.json.Cursor.new(one.raw()?).as_str()?)
+        }
+        out
+    }
+    parsed ?? ids
 }

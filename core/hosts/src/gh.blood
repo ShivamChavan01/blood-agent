@@ -1,0 +1,118 @@
+/// Runs the `gh` program the user is already signed in to. Tokens are never read here.
+namespace hosts
+
+const GH_TIMEOUT_NS: u64 = 60_000_000_000u64
+const GH_MAX_OUT: u64 = 2_097_152u64
+const GH_MAX_ERR: u64 = 262_144u64
+const GIT_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+pub fn run_gh(gh: [str], cwd: str, args: [str], stdin_text: str) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    if gh.len == 0u64 {
+        fail unavailable("cli-missing", "The GitHub CLI is not configured.")
+    }
+    let extra: Vec<str> = []
+    for i in 1u64..gh.len {
+        extra.push(gh[i].clone())
+    }
+    let stdin_bytes: Vec<u8> = std.bytes.of_str(stdin_text)
+    let out: CmdOutput = try {
+        run_program(gh[0].clone(), extra.view_of(), args, cwd, stdin_bytes.view_of(), GH_MAX_OUT, GH_MAX_ERR, GH_TIMEOUT_NS)?
+    } catch {
+        _ => {
+            let missing: HostsError = unavailable("cli-missing", "Install the GitHub CLI (gh) and sign in.")
+            missing.requirement = "Install the GitHub CLI (gh) and sign in."
+            fail missing
+        },
+    }
+    if out.timed_out {
+        fail operation("gh", "The GitHub CLI timed out.")
+    }
+    out
+}
+
+pub fn run_git(cwd: str, args: [str]) -> CmdOutput needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let out: CmdOutput = run_program("git", [], args, cwd, [], GH_MAX_OUT, GH_MAX_ERR, GIT_TIMEOUT_NS)?
+    if out.timed_out {
+        fail repository_error("git", "Git timed out.")
+    }
+    out
+}
+
+pub fn gh_ok(gh: [str], cwd: str, args: [str], stdin_text: str, op: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let out: CmdOutput = run_gh(gh, cwd, args, stdin_text)?
+    if !exited_ok(out) {
+        fail classify_gh(op, stderr_text(out), stdout_text(out))
+    }
+    stdout_text(out)
+}
+
+pub fn classify_gh(op: str, err: str, out: str) -> HostsError {
+    let text: str = if err.is_empty() { out.clone() } else { err.clone() }
+    let low: str = ascii_lower(text)
+    if low.contains("command not found") || low.contains("no such file") {
+        let e: HostsError = unavailable("cli-missing", "Install the GitHub CLI (gh) and sign in.")
+        e.requirement = "Install the GitHub CLI (gh) and sign in."
+        return e
+    }
+    if low.contains("gh auth login") || low.contains("not logged in") || low.contains("authentication required") || low.contains("http 401") || low.contains("bad credentials") {
+        let e: HostsError = unavailable("cli-unauthenticated", "Sign in with gh auth login.")
+        e.requirement = "Sign in with gh auth login."
+        return e
+    }
+    if low.contains("rate limit") || low.contains("http 429") {
+        let e: HostsError = operation_reason(op, nonempty(text, "GitHub rate-limited this read. Try again later."), "rate-limited")
+        return e
+    }
+    if low.contains("http 404") || low.contains("not found") || low.contains("could not resolve") {
+        return operation_reason(op, nonempty(text, "Not found."), "not-found")
+    }
+    operation(op, nonempty(text, "The GitHub CLI failed."))
+}
+
+pub fn graphql(gh: [str], cwd: str, query: str, variables_json: str, op: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let body: str = "{\"query\":${std.json.encode(query)},\"variables\":${if variables_json.trim().is_empty() { "{}" } else { variables_json }}}"
+    gh_ok(gh, cwd, ["api", "graphql", "--input", "-"], body, op)?
+}
+
+pub fn gh_present(gh: [str]) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if gh.len == 0u64 { return false }
+    let extra: Vec<str> = []
+    for i in 1u64..gh.len { extra.push(gh[i].clone()) }
+    let out: Result<CmdOutput, HostsError> = try {
+        Result.Ok(run_program(gh[0].clone(), extra.view_of(), ["--version"], "", [], 8_000u64, 4_000u64, 5_000_000_000u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match out {
+        .Ok(o) => exited_ok(o),
+        .Err(_) => false,
+    }
+}
+
+pub fn gh_version(gh: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if gh.len == 0u64 { return .None }
+    let extra: Vec<str> = []
+    for i in 1u64..gh.len { extra.push(gh[i].clone()) }
+    let out: Result<CmdOutput, HostsError> = try {
+        Result.Ok(run_program(gh[0].clone(), extra.view_of(), ["--version"], "", [], 8_000u64, 4_000u64, 5_000_000_000u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match out {
+        .Ok(o) if exited_ok(o) => {
+            let line: str = stdout_text(o)
+            let first: str = line.split("\n")[0].trim()
+            if first.is_empty() { .None } else { .Some(first) }
+        },
+        _ => .None,
+    }
+}
+
+pub fn gh_viewer(gh: [str], cwd: str) -> str needs { std.sys.Process, std.sys.Clock } fails { HostsError } {
+    let text: str = gh_ok(gh, cwd, ["api", "user", "--jq", ".login"], "", "viewer")?
+    let login: str = text.trim()
+    if login.is_empty() {
+        fail unavailable("cli-unauthenticated", "Sign in with gh auth login.")
+    }
+    login
+}

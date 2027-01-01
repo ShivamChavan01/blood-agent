@@ -65,6 +65,10 @@ priv fn open_line(id: u64, spec: Spec, resume: str) -> str {
     out.push_str(policy.approval)
     optional(mut out, "approvalsReviewer", policy.reviewer)
     optional(mut out, "sandbox", policy.sandbox)
+    if spec.mcp_config.len() > 0 {
+        out.push_str(",\"config\":")
+        out.push_str(spec.mcp_config)
+    }
     out.push_str("}")
     request_line(id, if copy { "thread/fork" } else if resume.len() > 0 { "thread/resume" } else { "thread/start" }, text_of(move out))
 }

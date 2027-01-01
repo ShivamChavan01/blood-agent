@@ -1,0 +1,49 @@
+/// Questions the HTTP side puts to the owner of the chats. It handles one request at a time, so it can wait for
+/// the answer. WebSocket traffic runs on its own thread and isn't held up.
+namespace link
+
+priv const ASK_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+struct Asks {
+    priv to: std.sync.Sink<shape.Event>,
+    priv heard: std.sync.Channel<Answer>,
+    priv next: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+fn Asks.release(move a: Asks) {
+    let Asks { to, heard, next } = move a
+    to.release()
+    heard.release()
+    std.sync.Shared.release_mutex(move next)
+}
+
+/// The answer to a request, or None when it was refused or didn't come.
+fn Asks.ask(a: Asks, tag: str, payload: str) -> Option<str> {
+    let id: u64 = std.sync.Shared.with_mutex(a.next) { mut n => n += 1u64; n }
+    if a.to.try_send(.Request { conn: ASKER, id, tag: tag.clone(), payload: payload.clone() }) is .Err(_) { return .None }
+    loop {
+        match a.heard.recv_timeout(ASK_TIMEOUT_NS) {
+            // One that came too late for an earlier question is passed over.
+            .Ok(got) => if got.id == id { return got.body },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// The payload of `orchestration.getThreadHistoryPage` for a path like /api/orchestration/threads/ID/history.
+priv fn history_request(path: str, query: [u8]) -> str {
+    let parts = path.split("/")
+    let thread = if parts.len() > 4u64 { plain(parts[4]) } else { "" }
+    let out = "{\"threadId\":${std.json.encode(thread)}"
+    for name in ["cursor", "throughEntryId", "throughStart"] {
+        if query_param_raw(query, name) is .Some(v) { out.push(",\"$name\":${std.json.encode(plain(v))}") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn plain(part: view str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, part.to_owned())
+    out
+}

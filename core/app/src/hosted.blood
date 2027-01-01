@@ -1,0 +1,54 @@
+/// Who has to hear that a pull request or an issue may have changed.
+namespace coreapp
+
+struct Reader {
+    conn: u64,
+    id: u64,
+    /// Wants to know what changed, not only that something did.
+    scoped: bool,
+    /// Only follows which chats are linked to what.
+    links: bool,
+}
+
+pub struct Hosted {
+    priv readers: Vec<Reader>,
+    priv revision: u64,
+    /// Lets a screen see that the count began again.
+    priv stream: str,
+}
+
+pub fn Hosted.new(stream: str) -> Hosted { Hosted { readers: [], revision: 0u64, stream: stream.clone() } }
+
+/// Starts a subscription. False when `tag` isn't one of these.
+pub fn Hosted.follow(mut h: Hosted, conn: u64, id: u64, tag: str, payload: str, hub: link.Hub) -> bool {
+    let links: bool = tag == "pullRequests.subscribeLinkedThreadRefreshes"
+    if !links && tag != "pullRequests.subscribeRefreshes" { return false }
+    let reader: Reader = Reader { conn, id, scoped: !links && flag(payload, "scoped", false), links }
+    hub.chunk(conn, id, h.said(reader, "", ""))
+    h.readers.push(reader)
+    true
+}
+
+/// Something was written to a Git host, on behalf of the request with `payload`.
+pub fn Hosted.changed(mut h: Hosted, tag: str, payload: str, hub: link.Hub) {
+    h.revision += 1u64
+    for r in h.readers { if !r.links { hub.chunk(r.conn, r.id, h.said(r, if tag == "pullRequests.invalidate" { "invalidate" } else { "mutation" }, payload)) } }
+}
+
+/// A chat was linked to something, or no longer is.
+pub fn Hosted.linked(mut h: Hosted, hub: link.Hub) {
+    h.revision += 1u64
+    for r in h.readers { if r.links { hub.chunk(r.conn, r.id, h.said(r, "", "")) } }
+}
+
+priv fn Hosted.said(h: Hosted, r: Reader, reason: str, payload: str) -> str {
+    if !r.scoped { return "[${h.revision}]" }
+    if reason.is_empty() { return "[{\"revision\":${h.revision},\"streamId\":${std.json.encode(h.stream)}}]" }
+    let named: str = inner(payload, "reference")
+    let about: str = if named.starts_with("{") { named } else { payload.clone() }
+    "[${hosts.refresh_event_json(h.revision, h.stream, true, reason, text_field(about, "projectId"), text_field(about, "repository"), text_field(about, "host"))}]"
+}
+
+pub fn Hosted.leave(mut h: Hosted, conn: u64, id: u64) { h.readers.retain { r => r.conn != conn || r.id != id } }
+
+pub fn Hosted.leave_all(mut h: Hosted, conn: u64) { h.readers.retain { r => r.conn != conn } }

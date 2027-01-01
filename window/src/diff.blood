@@ -1,0 +1,335 @@
+/// A unified diff, kept as one string plus a small index. Rows are built from that index, and
+/// only the rows in view are ever coloured or drawn, so a 20,000 line patch stays cheap.
+namespace window
+
+const DIFF_LINE: f32 = 20.0
+const DIFF_HEAD: f32 = 28.0
+const FOLD_KEEP: u64 = 3
+
+@derive(Copy, Eq)
+enum LineKind { Meta, Hunk, Context, Add, Del }
+
+@derive(Copy, Eq)
+enum RowKind { File, Line, Fold }
+
+/// One file in the patch. `from..to` are indexes into `Diff.lines`.
+struct DiffFile {
+    path: str,
+    previous: str,
+    change: str,
+    adds: u64,
+    dels: u64,
+    lang: str,
+    from: u64,
+    to: u64,
+    shut: bool,
+}
+
+/// A line of the patch. Text is a slice of `Diff.patch`, never a copy.
+@derive(Copy)
+struct DiffLine { kind: LineKind, file: u64, old_no: u64, new_no: u64, from: u64, to: u64 }
+
+/// One row the panel can show. `n` is how many unchanged lines a fold hides.
+@derive(Copy)
+struct DiffRow { kind: RowKind, file: u64, line: u64, n: u64, y: f32, h: f32 }
+
+struct Diff {
+    patch: str = "",
+    files: Vec<DiffFile> = [],
+    lines: Vec<DiffLine> = [],
+    rows: Vec<DiffRow> = [],
+    tall: f32 = 0.0,
+    scroll: f32 = 0.0,
+    /// Folds the user opened, as (file, first hidden line).
+    open: Vec<(u64, u64)> = [],
+}
+
+fn lang_of(path: view str) -> str {
+    let dot = path.len()
+    let b: [u8] = path
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' { dot = i + 1; break }
+        if b[i] == '/' { break }
+    }
+    if dot >= path.len() { return "generic" }
+    match path[dot..path.len()] {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" => "ts",
+        "blood" => "blood",
+        "py" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        "json" => "json",
+        "md" => "markdown",
+        "sh" | "bash" => "bash",
+        "css" => "css",
+        "html" => "html",
+        "toml" => "toml",
+        "yml" | "yaml" => "yaml",
+        _ => "generic",
+    }
+}
+
+/// Reads a unified patch into files and line slices. Does not copy line text.
+fn parse_patch(patch: str) -> Diff {
+    let d = Diff { patch: patch.clone() }
+    let b: [u8] = d.patch
+    let at: u64 = 0
+    let file: u64 = 0
+    let old_no: u64 = 0
+    let new_no: u64 = 0
+    let started = false
+    while at < b.len {
+        let end = at
+        while end < b.len && b[end] != '\n' { end += 1 }
+        let line = d.patch[at..end]
+        if line.starts_with("diff --git ") {
+            if started { d.files[file].to = d.lines.len() }
+            let (prev, path) = git_paths(line)
+            d.files.push(DiffFile { path, previous: prev, change: "change", adds: 0, dels: 0, lang: "", from: d.lines.len(), to: 0, shut: false })
+            file = d.files.len() - 1
+            d.files[file].lang = lang_of(d.files[file].path)
+            started = true
+            d.lines.push(DiffLine { kind: .Meta, file, old_no: 0, new_no: 0, from: at, to: end })
+        } else if started {
+            if line.starts_with("new file") { d.files[file].change = "new" }
+            else if line.starts_with("deleted file") { d.files[file].change = "deleted" }
+            else if line.starts_with("rename from ") { d.files[file].previous = line[12..line.len()].clone(); d.files[file].change = "rename-changed" }
+            else if line.starts_with("rename to ") { d.files[file].path = line[10..line.len()].clone(); d.files[file].lang = lang_of(d.files[file].path) }
+            else if line.starts_with("--- ") {
+                let p = strip_ab(line[4..line.len()])
+                if p != "/dev/null" && d.files[file].previous.is_empty() { d.files[file].previous = p }
+            } else if line.starts_with("+++ ") {
+                let p = strip_ab(line[4..line.len()])
+                if p != "/dev/null" { d.files[file].lang = lang_of(p); d.files[file].path = p }
+            }
+            if line.starts_with("@@") {
+                let (o, n) = hunk_starts(line)
+                old_no = o
+                new_no = n
+                d.lines.push(DiffLine { kind: .Hunk, file, old_no: o, new_no: n, from: at, to: end })
+            } else if line.starts_with("+") && !line.starts_with("+++") {
+                d.files[file].adds += 1
+                d.lines.push(DiffLine { kind: .Add, file, old_no: 0, new_no, from: at, to: end })
+                new_no += 1
+            } else if line.starts_with("-") && !line.starts_with("---") {
+                d.files[file].dels += 1
+                d.lines.push(DiffLine { kind: .Del, file, old_no, new_no: 0, from: at, to: end })
+                old_no += 1
+            } else if line.starts_with(" ") || line.is_empty() {
+                d.lines.push(DiffLine { kind: .Context, file, old_no, new_no, from: at, to: end })
+                old_no += 1
+                new_no += 1
+            } else {
+                d.lines.push(DiffLine { kind: .Meta, file, old_no: 0, new_no: 0, from: at, to: end })
+            }
+        }
+        at = if end < b.len { end + 1 } else { end }
+    }
+    if started { d.files[file].to = d.lines.len() }
+    d.rebuild()
+    d
+}
+
+priv fn git_paths(line: view str) -> (str, str) {
+    // `diff --git a/old b/new`, names may hold spaces after the prefixes.
+    let rest = if line.len() > 11 { "${line[11..line.len()]}" } else { "$line" }
+    let mid = (try { rest.find(" b/")? }).ok() ?? rest.len()
+    let left = if rest.starts_with("a/") { rest[2..mid].clone() } else { rest[0..mid].clone() }
+    let right = if mid + 3 <= rest.len() { rest[mid + 3..rest.len()].clone() } else { left.clone() }
+    (left, right)
+}
+
+priv fn strip_ab(path: view str) -> str {
+    if path.starts_with("a/") || path.starts_with("b/") { "${path[2..path.len()]}" } else { "$path" }
+}
+
+priv fn hunk_starts(line: view str) -> (u64, u64) {
+    let old_no: u64 = 1
+    let new_no: u64 = 1
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len && b[i] != '-' { i += 1 }
+    if i < b.len { old_no = read_num(b, i + 1) }
+    while i < b.len && b[i] != '+' { i += 1 }
+    if i < b.len { new_no = read_num(b, i + 1) }
+    (if old_no == 0 { 1 } else { old_no }, if new_no == 0 { 1 } else { new_no })
+}
+
+priv fn read_num(b: [u8], from: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < b.len && b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+    n
+}
+
+/// Rebuilds the visible rows from files, folds and which folds are open.
+fn Diff.rebuild(mut d: Diff) {
+    d.rows = []
+    let y: f32 = 0.0
+    for f in 0..d.files.len() {
+        d.rows.push(DiffRow { kind: .File, file: f, line: 0, n: 0, y, h: DIFF_HEAD })
+        y += DIFF_HEAD
+        if d.files[f].shut { continue }
+        let i = d.files[f].from
+        let last_new: u64 = 0
+        while i < d.files[f].to {
+            if d.lines[i].kind == .Hunk {
+                let start_new = d.lines[i].new_no
+                if last_new > 0 && start_new > last_new + 1 && !d.opened(f, i) {
+                    d.rows.push(DiffRow { kind: .Fold, file: f, line: i, n: start_new - last_new - 1, y, h: DIFF_LINE })
+                    y += DIFF_LINE
+                }
+                d.rows.push(DiffRow { kind: .Line, file: f, line: i, n: 0, y, h: DIFF_LINE })
+                y += DIFF_LINE
+                i += 1
+                continue
+            }
+            if d.lines[i].kind == .Context {
+                let start = i
+                while i < d.files[f].to && d.lines[i].kind == .Context { i += 1 }
+                let n = i - start
+                if n > FOLD_KEEP * 2 && !d.opened(f, start) {
+                    for k in 0..FOLD_KEEP { d.rows.push(DiffRow { kind: .Line, file: f, line: start + k, n: 0, y, h: DIFF_LINE }); y += DIFF_LINE }
+                    d.rows.push(DiffRow { kind: .Fold, file: f, line: start, n: n - FOLD_KEEP * 2, y, h: DIFF_LINE })
+                    y += DIFF_LINE
+                    for k in 0..FOLD_KEEP { d.rows.push(DiffRow { kind: .Line, file: f, line: i - FOLD_KEEP + k, n: 0, y, h: DIFF_LINE }); y += DIFF_LINE }
+                } else {
+                    for k in start..i { d.rows.push(DiffRow { kind: .Line, file: f, line: k, n: 0, y, h: DIFF_LINE }); y += DIFF_LINE }
+                }
+                last_new = d.lines[i - 1].new_no
+                continue
+            }
+            if d.lines[i].kind != .Meta {
+                d.rows.push(DiffRow { kind: .Line, file: f, line: i, n: 0, y, h: DIFF_LINE })
+                y += DIFF_LINE
+            }
+            if d.lines[i].kind == .Add { last_new = d.lines[i].new_no }
+            i += 1
+        }
+    }
+    d.tall = y
+    if d.scroll > std.num.max(d.tall, 1.0) { d.scroll = 0.0 }
+}
+
+priv fn Diff.opened(d: Diff, file: u64, line: u64) -> bool {
+    for p in d.open { if p.0 == file && p.1 == line { return true } }
+    false
+}
+
+fn Diff.toggle_file(mut d: Diff, file: u64) {
+    if file < d.files.len() { d.files[file].shut = !d.files[file].shut; d.rebuild() }
+}
+
+fn Diff.toggle_fold(mut d: Diff, file: u64, line: u64) {
+    let at = d.open.len()
+    for i in 0..d.open.len() { if d.open[i].0 == file && d.open[i].1 == line { at = i; break } }
+    if at < d.open.len() { let _ = try d.open.remove(at) } else { d.open.push((file, line)) }
+    d.rebuild()
+}
+
+/// First and last row that meet the view, plus a little overscan.
+fn Diff.view(d: Diff, high: f32) -> (u64, u64) {
+    if d.rows.len() == 0 { return (0, 0) }
+    let first: u64 = 0
+    while first < d.rows.len() && d.rows[first].y + d.rows[first].h < d.scroll { first += 1 }
+    if first > 2 { first -= 2 }
+    let end = first
+    while end < d.rows.len() && d.rows[end].y < d.scroll + high { end += 1 }
+    if end + 2 < d.rows.len() { end += 2 } else { end = d.rows.len() }
+    (first, end)
+}
+
+fn Diff.text(d: Diff, line: u64) -> view str {
+    if line >= d.lines.len() { return "" }
+    d.patch[d.lines[line].from..d.lines[line].to]
+}
+
+fn Diff.roll(mut d: Diff, dy: f32, high: f32) {
+    let most = std.num.max(d.tall - high, 0.0)
+    d.scroll = std.num.clamp(d.scroll + dy, 0.0, most)
+}
+
+/// Files listed by a metadata-only preview, with no patch yet.
+fn files_from_preview(json: str) -> Diff {
+    let d = Diff {}
+    let bytes = std.bytes.of_str(json)
+    let _ = try {
+        let sources = std.json.Cursor.new(bytes.view_of()).field("sources")?
+        while sources.next_elem()? is .Some(src) {
+            if src.get_field("files")? is .Some(found) {
+                let list = found
+                while list.next_elem()? is .Some(f) {
+                    let path = f.str_or("path", "")?
+                    d.files.push(DiffFile {
+                        path: path.clone(), previous: (try { f.opt_str("previousPath")? }).ok().unwrap_or(.None) ?? "",
+                        change: f.str_or("changeType", "change")?,
+                        adds: (try { f.field("additions")?.as_u64()? }).ok() ?? 0,
+                        dels: (try { f.field("deletions")?.as_u64()? }).ok() ?? 0,
+                        lang: lang_of(path), from: 0, to: 0, shut: false,
+                    })
+                }
+            }
+            let patch = src.str_or("diff", "")?
+            if !patch.is_empty() { return parse_patch(patch) }
+        }
+    }
+    d.rebuild()
+    d
+}
+
+fn patch_of_preview(json: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    (try {
+        let sources = std.json.Cursor.new(bytes.view_of()).field("sources")?
+        while sources.next_elem()? is .Some(src) {
+            let patch = src.str_or("diff", "")?
+            if !patch.is_empty() { return patch }
+        }
+        ""
+    }).ok() ?? ""
+}
+
+fn patch_of_turn(json: str) -> str {
+    (try { std.json.Cursor.new(std.bytes.of_str(json).view_of()).str_or("diff", "")? }).ok() ?? ""
+}
+
+/// Puts unchanged lines from the full file into a fold, so opening it shows the skipped context.
+fn Diff.fill_fold(mut d: Diff, file: u64, fold_line: u64, new_contents: str) {
+    if file >= d.files.len() { return }
+    // Find the fold row and the line numbers it covers.
+    let after: u64 = 0
+    let before: u64 = 0
+    for i in d.files[file].from..d.files[file].to {
+        if d.lines[i].kind == .Hunk && i >= fold_line { if after == 0 && i > fold_line { before = d.lines[i].new_no; break } }
+        if d.lines[i].kind == .Add || d.lines[i].kind == .Context { after = d.lines[i].new_no }
+        if i == fold_line && d.lines[i].kind == .Hunk { after = if d.lines[i].new_no > 0 { d.lines[i].new_no - 1 } else { 0 } }
+    }
+    if before == 0 || before <= after + 1 { d.toggle_fold(file, fold_line); return }
+    let lines = new_contents.split("\n")
+    let insert = d.lines.len()
+    let added: Vec<DiffLine> = []
+    let extra = ""
+    for n in (after + 1)..before {
+        if n == 0 || n > lines.len() { continue }
+        let text = " ${lines[n - 1]}"
+        let from = d.patch.len() + extra.len()
+        extra.push(text)
+        extra.push("\n")
+        added.push(DiffLine { kind: .Context, file, old_no: n, new_no: n, from, to: from + text.len() })
+    }
+    if added.len() == 0 { if !d.opened(file, fold_line) { d.open.push((file, fold_line)) }; d.rebuild(); return }
+    d.patch.push(extra)
+    // Splice the new context after the fold's hunk.
+    let at = fold_line + 1
+    while at < d.lines.len() && d.lines[at].file == file && d.lines[at].kind != .Hunk { at += 1 }
+    for k in 0..added.len() { let _ = try d.lines.insert(at + k, added[k]) }
+    d.files[file].to += added.len()
+    for f in (file + 1)..d.files.len() { d.files[f].from += added.len(); d.files[f].to += added.len() }
+    if !d.opened(file, fold_line) { d.open.push((file, fold_line)) }
+    d.rebuild()
+    let _ = insert
+}

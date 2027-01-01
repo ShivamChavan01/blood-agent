@@ -28,6 +28,12 @@ pub struct Spec {
     pub effort: str,
     /// The session to continue, optionally `@<uuid>` to cut it there.
     pub resume: str,
+    /// The program and its extra words. Empty uses the fleet's.
+    pub command: Vec<str> = [],
+    /// Extra `KEY=VALUE` variables for this process.
+    pub env: Vec<str> = [],
+    /// A `--mcp-config` file, empty for none. Mode 0600 so secrets stay off the command line.
+    pub mcp_file: str = "",
 }
 
 priv linear struct Launch {

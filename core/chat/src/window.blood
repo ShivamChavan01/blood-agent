@@ -1,0 +1,232 @@
+/// The newest part of a thread, for a screen that asks for the rest when it is scrolled to, and the parts
+/// before it. A long thread is tens of megabytes, and sending all of it each time it is opened is slow.
+namespace chat
+
+/// How much one part may hold. It ends at the first limit it reaches, but always has one item.
+priv struct Part {
+    turns: u64,
+    items: u64,
+    /// The limit when nothing in it was asked by a person, such as the inside of a very long turn.
+    loose: u64,
+    bytes: u64,
+}
+
+priv const NEWEST: Part = Part { turns: 10, items: 500, loose: 75, bytes: 1_048_576 }
+priv const EARLIER: Part = Part { turns: 40, items: 1_000, loose: 150, bytes: 2_097_152 }
+/// For a jump to something far back: the screen shows nothing until it has arrived.
+priv const JUMP: Part = Part { turns: 1_000_000, items: 4_000, loose: 4_000, bytes: 8_388_608 }
+priv const BATCH: u64 = 100
+priv const LAST: u64 = 9_000_000_000_000_000
+/// How far back a question that still waits for an answer is looked for.
+priv const WAITING_BACK: u64 = 5_000
+
+priv struct Taken {
+    /// Oldest first.
+    items: Vec<str> = [],
+    /// The place of the oldest one. Everything before it is still to be loaded.
+    from: u64 = 0,
+    more: bool = false,
+    asked: bool = false,
+}
+
+priv fn items_before(mut db: bsqlite.Database, thread: str, before: u64) -> Vec<(u64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text(thread), number(before), number(BATCH)]
+    let rows = db.query_params("SELECT ord, json FROM entity WHERE thread = ? AND kind = 'item' AND ord < ? ORDER BY ord DESC LIMIT ?", params.view_of())?
+    let out: Vec<(u64, str)> = []
+    for row in rows.rows { out.push(((row.vals[0].as_i64() ?? 0).to_u64(), row.vals[1].as_str() ?? "")) }
+    out
+}
+
+/// Whether a person started a turn with this item.
+priv fn is_asked(json: str) -> bool {
+    if !json.contains("\"user_message\"") { return false }
+    let intent = field(json, "inputIntent")
+    field(json, "type") == "user_message" && field(json, "createdBy") == "user" && (intent == "turn_start" || intent == "queued_turn")
+}
+
+/// The items that end right before place `before`. With `through` the part goes back to that place.
+priv fn take_part(mut db: bsqlite.Database, thread: str, before: u64, limit: Part, through: Option<u64>) -> Taken needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<(u64, str)> = []
+    let bytes: u64 = 0
+    let turns: u64 = 0
+    let more = false
+    let at = before
+    loop {
+        let batch = items_before(mut db, thread, at)?
+        let full = batch.len() == BATCH
+        for (ord, json) in batch {
+            let reached = match through { .Some(to) => found.len() > 0 && found[found.len() - 1].0 <= to, .None => turns >= limit.turns }
+            if found.len() > 0 && (reached || found.len() >= limit.items || bytes + json.len() > limit.bytes) { more = true; break }
+            bytes += json.len()
+            if is_asked(json) { turns += 1 }
+            found.push((ord, json.clone()))
+            at = ord
+        }
+        if more || !full { break }
+    }
+    if turns == 0 && found.len() > limit.loose { found.truncate(limit.loose); more = true }
+    let out = Taken { more, asked: turns > 0 }
+    if found.len() > 0 { out.from = found[found.len() - 1].0 }
+    let i = found.len()
+    while i > 0 { i -= 1; out.items.push(found[i].1.clone()) }
+    out
+}
+
+fn records_of(mut db: bsqlite.Database, thread: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    column(mut db, "SELECT json FROM entity WHERE thread = ? AND kind = ? ORDER BY ord", [text(thread), text(kind)])?
+}
+
+/// Questions and approvals that wait for an answer are drawn from their item, also when a busy turn has
+/// pushed it out of the newest part. The same goes for a stop whose result is in the part.
+priv fn still_needed(mut db: bsqlite.Database, thread: str, part: Taken, requests: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let waits: Vec<str> = []
+    for r in requests { if field(r, "status") == "pending" { waits.push(field(r, "id")) } }
+    let stops: Vec<str> = []
+    for json in part.items {
+        if json.contains("\"run_interrupt_result\"") { stops.push(field(json, "runId")) }
+        if waits.len() > 0 { let id = field(json, "requestId"); waits.retain { w => w != id } }
+    }
+    for json in part.items {
+        if json.contains("\"run_interrupt_request\"") { let run = field(json, "runId"); stops.retain { r => r != run } }
+    }
+    let out: Vec<str> = []
+    let at = part.from
+    let seen: u64 = 0
+    while part.more && (waits.len() > 0 || stops.len() > 0) && seen < WAITING_BACK {
+        let batch = items_before(mut db, thread, at)?
+        for (ord, json) in batch {
+            at = ord
+            seen += 1
+            let kind = field(json, "type")
+            if kind == "run_interrupt_request" {
+                let run = field(json, "runId")
+                if stops.contains(run) { stops.retain { r => r != run }; out.push(json.clone()) }
+            } else if kind == "user_input_request" || kind == "approval_request" {
+                let id = field(json, "requestId")
+                if waits.contains(id) { waits.retain { w => w != id }; out.push(json.clone()) }
+            }
+        }
+        if batch.len() < BATCH { break }
+    }
+    out
+}
+
+priv fn is_copied(json: str, parent: str, own: Set<str>) -> bool {
+    if parent.is_empty() { return false }
+    let run = field(json, "runId")
+    run.len() != 0 && !own.contains(run)
+}
+
+/// One row of the timeline as the screen shows it. A fork's earlier items belong to the thread it came from.
+fn shown_row(at: u64, json: str, id: str, parent: str, own: Set<str>) -> str {
+    let (whose, how) = if is_copied(json, parent, own) { (parent.clone(), "inherited") } else { (id.clone(), "local") }
+    "{\"position\":${at},\"visibility\":\"${how}\",\"sourceThreadId\":${quote(whose)},\"sourceItemId\":${quote(field(json, "id"))},\"item\":${json}}"
+}
+
+/// The messages and steps that belong to `items`, each once.
+priv fn belonging(mut chat: Chat, id: str, kind: str, name: str, items: Vec<str>, move also: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let wanted: Vec<str> = move also
+    for json in items { wanted.push(field(json, name)) }
+    let out: Vec<str> = []
+    for w in wanted {
+        if w.is_empty() || !seen.insert(w.clone()) { continue }
+        if saved_entity(mut chat, id, kind, w)? is .Some(json) { out.push(json) }
+    }
+    out
+}
+
+priv fn place_of(from: u64) -> str { "before-$from" }
+
+/// The first item of `orchestration.subscribeThread` for a screen that can load the rest later. With `once` the
+/// rows of this thread itself are only in the timeline, and not a second time in the list of items.
+pub fn Chat.thread_window(mut chat: Chat, id: str, once: bool) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    save_now(mut chat)?
+    let .Some(row) = chat.rows.get_view(id) else { return .None }
+    let thread = std.json.encode(row.thread)
+    let updated = row.thread.updated_at.clone()
+    let parent = field(row.thread.forked_from, "threadId")
+    let part = take_part(mut chat.db, id, LAST, NEWEST, .None)?
+    let runs = records_of(mut chat.db, id, "run")?
+    let requests = records_of(mut chat.db, id, "request")?
+    let own: Set<str> = Set.new()
+    let said: Vec<str> = []
+    for i in 0..runs.len() {
+        let _ = own.insert(field(runs[i], "id"))
+        let status = field(runs[i], "status")
+        let over = status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "rolled_back"
+        if !over || i + 1 == runs.len() { said.push(field(runs[i], "userMessageId")) }
+    }
+    let visible: Vec<str> = []
+    for i in 0..part.items.len() { visible.push(shown_row(i, part.items[i], id, parent, own)) }
+    let apart = still_needed(mut chat.db, id, part, requests)?
+    let all: Vec<str> = part.items.clone()
+    let second: Vec<str> = if once { [] } else { part.items.clone() }
+    if once { for json in part.items { if is_copied(json, parent, own) { second.push(json.clone()) } } }
+    for json in apart { all.push(json.clone()); second.push(json.clone()) }
+    let out = "{\"kind\":\"snapshot\",\"snapshotSequence\":${chat.seq},\"projection\":{\"thread\":${thread},\"runs\":${list(runs)},\"attempts\":"
+    out.push(list(records_of(mut chat.db, id, "attempt")?))
+    out.push(",\"nodes\":")
+    out.push(list(belonging(mut chat, id, "node", "nodeId", all, [])?))
+    out.push(",\"subagents\":[],\"providerSessions\":")
+    out.push(list(records_of(mut chat.db, id, "session")?))
+    out.push(",\"providerThreads\":")
+    out.push(list(records_of(mut chat.db, id, "providerThread")?))
+    out.push(",\"providerTurns\":")
+    out.push(list(records_of(mut chat.db, id, "providerTurn")?))
+    out.push(",\"runtimeRequests\":")
+    out.push(list(requests))
+    out.push(",\"messages\":")
+    out.push(list(belonging(mut chat, id, "message", "messageId", all, move said)?))
+    out.push(",\"plans\":[],\"turnItems\":")
+    out.push(list(second))
+    out.push(",\"checkpointScopes\":")
+    out.push(list(records_of(mut chat.db, id, "scope")?))
+    out.push(",\"checkpoints\":")
+    out.push(list(records_of(mut chat.db, id, "checkpoint")?))
+    out.push(",\"contextHandoffs\":[],\"contextTransfers\":")
+    out.push(list(records_of(mut chat.db, id, "contextTransfer")?))
+    out.push(",\"visibleTurnItems\":")
+    out.push(list(visible))
+    let newest = if part.items.len() > 0 { "${item_key(part.items[part.items.len() - 1]).0}" } else { "null" }
+    let cursor = if part.more { quote(place_of(part.from)) } else { "null" }
+    out.push(",\"updatedAt\":${quote(updated)}},\"historyCursor\":$cursor,\"hasMoreHistory\":${part.more},\"latestLocalTurnOrdinal\":$newest${if once { ",\"turnItemsOmitLocalVisible\":true" } else { "" }}}")
+    .Some(move out)
+}
+
+/// The place of the item or message the screen calls `entry`.
+priv fn place(mut db: bsqlite.Database, thread: str, entry: str) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let named: Vec<bsqlite.OwnedVal> = [text("${thread}\nitem\n${entry}")]
+    for row in db.query_params("SELECT ord FROM entity WHERE key = ?", named.view_of())?.rows { return .Some((row.vals[0].as_i64() ?? 0).to_u64()) }
+    let inside: Vec<bsqlite.OwnedVal> = [text(thread), text("\"messageId\":${quote(entry)}")]
+    for row in db.query_params("SELECT ord FROM entity WHERE thread = ? AND kind = 'item' AND instr(json, ?) > 0 LIMIT 1", inside.view_of())?.rows {
+        return .Some((row.vals[0].as_i64() ?? 0).to_u64())
+    }
+    .None
+}
+
+/// A part of a thread before the one the screen has, for `cursor` of that one. None when that makes no sense.
+pub fn Chat.thread_page(mut chat: Chat, payload: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = field(payload, "threadId")
+    let cursor = field(payload, "cursor")
+    let .Some(row) = chat.rows.get_view(id) else { return .None }
+    let parent = field(row.thread.forked_from, "threadId")
+    if !cursor.starts_with("before-") { return .None }
+    let .Some(before) = (try cursor[7..cursor.len()].parse_u64()).ok() else { return .None }
+    save_now(mut chat)?
+    let entry = field(payload, "throughEntryId")
+    let through: Option<u64> = if field(payload, "throughStart") == "1" { .Some(0) } else if entry.is_empty() { .None } else { place(mut chat.db, id, entry)? }
+    let back = through is .Some(to) && to < before
+    let part = take_part(mut chat.db, id, before, if back { JUMP } else { EARLIER }, if back { through } else { .None })?
+    let own: Set<str> = Set.new()
+    if !parent.is_empty() { for r in records_of(mut chat.db, id, "run")? { let _ = own.insert(field(r, "id")) } }
+    let rows: Vec<str> = []
+    for i in 0..part.items.len() { rows.push(shown_row(i, part.items[i], id, parent, own)) }
+    let out = "{\"snapshotSequence\":${chat.seq},\"items\":${list(rows)},\"nextCursor\":"
+    out.push(if part.more { quote(place_of(part.from)) } else { "null" })
+    out.push(",\"hasMoreHistory\":${part.more},\"messages\":")
+    out.push(list(belonging(mut chat, id, "message", "messageId", part.items, [])?))
+    if part.more && !part.asked { out.push(",\"hasEarlierUserMessage\":true") }
+    out.push("}")
+    .Some(move out)
+}

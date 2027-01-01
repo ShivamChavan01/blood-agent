@@ -6,7 +6,7 @@ const CAPABILITIES: str = r#"{"sessions":{"supportsMultipleProviderThreadsPerSes
 /// Whether a message can be sent into this agent's running turn.
 fn steers(driver: str) -> bool { driver == "claudeAgent" || driver == "codex" || driver == "antigravity" }
 
-/// Codex and Antigravity accept steering but cannot resume from an earlier checkpoint here.
+/// The others accept messages, now or after the turn, but cannot resume from an earlier checkpoint here.
 fn capabilities_of(driver: str) -> str {
     if driver == "claudeAgent" { return CAPABILITIES }
     let other = if steers(driver) { CAPABILITIES } else { std.text.replace(CAPABILITIES, "\"supportsActiveSteering\":true", "\"supportsActiveSteering\":false") }

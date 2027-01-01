@@ -1,0 +1,23 @@
+namespace usage
+
+test "a live sample names the core, its memory and its children" {
+    provide { std.sys.Host } {
+        let prev = Prev.new()
+        let (_first, _) = sample("/proc", std.os.current_pid().to_u64(), mut prev)
+        std.sys.Clock.sleep(std.time.millis(50))
+        let (snap, held) = sample("/proc", std.os.current_pid().to_u64(), mut prev)
+        let c = std.json.Cursor.new(snap)
+        c.skip_value()?
+        assert(c.at_end())
+        assert(snap.contains("\"category\":\"server\""))
+        assert(snap.contains("\"groups\""))
+        assert(snap.contains("\"backend\""))
+        assert(held.procs >= 1u64)
+        assert(held.rss > 0u64)
+        let hist = history_of(std.json.Cursor.new(r#"{"windowMs":60000,"bucketMs":5000}"#), std.time.format_rfc3339(std.sys.Clock.wall()), true, [held], SAMPLE_MS)
+        assert(hist.contains("\"retainedSampleCount\":1"))
+        assert(hist.contains("\"status\":\"healthy\""))
+        let empty = Store.new()
+        assert(empty.history(r#"{"windowMs":60000,"bucketMs":5000}"#, std.time.format_rfc3339(std.sys.Clock.wall()), true).contains("\"status\":\"unavailable\""))
+    }
+}

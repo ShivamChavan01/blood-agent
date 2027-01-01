@@ -1,0 +1,44 @@
+/// Tests for what the saved settings mean.
+namespace coreapp
+
+priv fn some_tools(claude: str, codex: str) -> Tools {
+    Tools { claude: claude.clone(), codex: codex.clone(), data: "/data", env: [("HOME", "/home/me")] }
+}
+
+test "settings choose the folder, the writer and the names" {
+    let tools = some_tools("claude", "codex")
+    let plain = Prefs.read("{}", "", tools)
+    assert(plain.worktrees == "/data/worktrees")
+    assert(plain.branch_mode == "static")
+    assert(!plain.namer.codex)
+    assert(plain.namer.model == "haiku")
+
+    let json = r#"{"worktreesDirectory":"~/trees/","threadTitleInstructions":"Short","branchNamePrefix":"me","textGenerationModelSelection":{"instanceId":"codex","model":"luna","options":[{"id":"reasoningEffort","value":"low"}]},"sourceControlWriterModelSelection":{"instanceId":"work","model":"opus"},"sourceControlWritingStyle":{"mode":"custom","customInstructions":"No emoji"},"providerInstances":{"work":{"driver":"claudeAgent","config":{"binaryPath":"/opt/claude"}}},"projectSettingsOverrides":{"p1":{"branchNamingMode":"semantic","textGenerationModelSelection":{"instanceId":"claudeAgent","model":"sonnet"}}}}"#
+    let all = Prefs.read(json, "", tools)
+    assert(all.worktrees == "/home/me/trees")
+    assert(all.title_rules == "Short")
+    assert(all.branch_prefix == "me")
+    assert(all.namer.codex && all.namer.model == "luna" && all.namer.effort == "low")
+    assert(all.committer.command[0] == "/opt/claude" && all.committer.model == "opus" && !all.committer.codex)
+    assert(all.committer.commit_rules == "No emoji")
+
+    let own = Prefs.read(json, "p1", tools)
+    assert(own.branch_mode == "semantic")
+    assert(!own.namer.codex && own.namer.model == "sonnet")
+
+    let alone = Prefs.read(json, "", some_tools("claude", ""))
+    assert(!alone.namer.codex && alone.namer.model == "haiku")
+    assert(Prefs.read(r#"{"worktreesDirectory":"/"}"#, "", tools).worktrees == "/data/worktrees")
+    assert(Prefs.read(r#"{"worktreesDirectory":"trees"}"#, "", tools).worktrees == "/data/worktrees")
+}
+
+test "how often to fetch and when to settle" {
+    assert(fetch_every("{}") == 30_000u64)
+    assert(fetch_every(r#"{"backgroundActivity":{"profile":"battery-saver"}}"#) == 0u64)
+    assert(fetch_every(r#"{"backgroundActivity":{"profile":"custom","baseProfile":"performance","overrides":{"automaticGitFetchInterval":5000}}}"#) == 5_000u64)
+    assert(fetch_every(r#"{"backgroundActivity":{"profile":"custom","baseProfile":"performance","overrides":{}}}"#) == 15_000u64)
+    assert(settle_days("{}") == .Some(7u64))
+    assert(settle_days(r#"{"sidebarAutoSettleAfterDays":null}"#) == .None)
+    assert(settle_days(r#"{"sidebarAutoSettleAfterDays":3}"#) == .Some(3u64))
+    assert(sooner(0u64, 5u64) == 5u64 && sooner(5u64, 0u64) == 5u64 && sooner(5u64, 3u64) == 3u64 && sooner(0u64, 0u64) == 0u64)
+}

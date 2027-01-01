@@ -99,7 +99,7 @@ fn shell_of(row: Row) -> Shell {
     }
 }
 
-priv fn list(parts: Vec<str>) -> str {
+fn list(parts: Vec<str>) -> str {
     "[${std.text.join(parts, ",")}]"
 }
 
@@ -111,7 +111,7 @@ priv fn of_kind(records: Vec<(str, str)>, kind: str) -> str {
     list(parts)
 }
 
-priv fn item_key(json: str) -> (u64, str) {
+fn item_key(json: str) -> (u64, str) {
     let bytes = std.bytes.of_str(json)
     (try {
         let c = std.json.Cursor.new(bytes.view_of())
@@ -138,13 +138,8 @@ fn projection_json(mut chat: Chat, id: str) -> Option<str> needs { std.sys.Fs } 
     let items: Vec<str> = []
     let visible: Vec<str> = []
     for i in 0..found.len() {
-        let item_id = found[i].1.clone()
-        let json = found[i].2.clone()
-        let run = field(json, "runId")
-        let copied = parent.len() != 0 && run.len() != 0 && !own.contains(run)
-        let (whose, how) = if copied { (parent.clone(), "inherited") } else { (id.clone(), "local") }
-        visible.push("{\"position\":${i},\"visibility\":\"${how}\",\"sourceThreadId\":${quote(whose)},\"sourceItemId\":${quote(item_id)},\"item\":${json}}")
-        items.push(move json)
+        visible.push(shown_row(i, found[i].2, id, parent, own))
+        items.push(found[i].2.clone())
     }
     let out = "{\"thread\":${thread},\"runs\":"
     out.push(of_kind(records, "run"))

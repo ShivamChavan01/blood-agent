@@ -1,10 +1,11 @@
 /// Starts the core: `core --client DIR [--port N] [--data DIR] [--templates DIR] [--cwd DIR]`.
-/// `--cwd` is a project folder to start with.
+/// `--cwd` is a project folder to start with. `core --import PATH [--data DIR]` takes over the chats of T3
+/// Code, which should be closed, and ends.
 namespace coreapp
 
 /// Enough for Git work to overlap. They sleep while there is nothing to do.
 const WORKERS: u64 = 3u64
-const LONG_WORKERS: u64 = 2u64
+const LONG_WORKERS: u64 = 4u64
 
 struct Options {
     port: u16,
@@ -14,11 +15,15 @@ struct Options {
     cwd: str,
     claude: str,
     codex: str,
-    agy: str,
+    /// The programs of the agents that share one language, by agent.
+    others: Vec<(str, str)>,
+    /// Where T3 Code keeps its chats, to take them over.
+    bring: str,
 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
     let options: Options = read_options()
+    if !options.bring.is_empty() { return bring_chats(options.bring, options.data) }
     if options.client.is_empty() {
         std.sys.Stdio.eprintln("usage: core --client DIR [--port N] [--data DIR] [--templates DIR] [--cwd DIR]")
         return 2u8
@@ -40,7 +45,7 @@ priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn read_options() -> Options needs { std.sys.Host, std.sys.Threads } {
     let home: str = std.sys.Env.var("HOME") ?? "/"
-    let o: Options = Options { port: 4890u16, client: "", data: std.path.join(home, ".blood-core"), templates: "app/data", cwd: home, claude: "claude", codex: "codex", agy: "agy" }
+    let o: Options = Options { port: 4890u16, client: "", data: std.path.join(home, ".blood-core"), templates: "app/data", cwd: home, claude: "claude", codex: "codex", others: [("antigravity", "agy"), ("cursor", "cursor-agent"), ("opencode", "opencode"), ("githubCopilot", "copilot")], bring: "" }
     let args: Vec<str> = std.os.args()
     let i: u64 = 0u64
     while i + 1u64 < args.len() {
@@ -51,7 +56,11 @@ priv fn read_options() -> Options needs { std.sys.Host, std.sys.Threads } {
             "--data" => o.data = value,
             "--templates" => o.templates = value,
             "--codex" => o.codex = value,
-            "--agy" => o.agy = value,
+            "--agy" => o.others[0].1 = value,
+            "--cursor" => o.others[1].1 = value,
+            "--opencode" => o.others[2].1 = value,
+            "--copilot" => o.others[3].1 = value,
+            "--import" => o.bring = value,
             "--claude" => o.claude = value,
             "--cwd" => o.cwd = value,
             _ => (),
@@ -95,7 +104,7 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
     // Each takes a moment, so they are asked at the same time.
     let claude_version = ask_version(options.claude)
     let codex_version = ask_version(options.codex)
-    let antigravity_version = cli_version(options.agy)
+    let others: Vec<(str, str)> = other_versions(options.others, options.data)
     let place: Place = Place {
         data_dir: options.data.clone(),
         home: std.sys.Env.var("HOME") ?? "/",
@@ -104,10 +113,12 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
         environment_id: id,
         claude_version: told_version(move claude_version),
         codex_version: told_version(move codex_version),
-        antigravity_version,
+        others: others.clone(),
     }
+    let has_claude: bool = place.claude_version != "unknown"
+    let has_codex: bool = place.codex_version != "unknown"
     let fixed: Fixed = Fixed.load(options.templates, place)?
-    fixed.set_antigravity((try std.sys.Fs.read_text(models_file(options.data))).ok() ?? "", "")
+    for (driver, _) in others { fixed.set_models(driver, (try std.sys.Fs.read_text(models_file(options.data, driver))).ok() ?? "", "") }
     fixed.set_editors(work.available_editors())
     let chosen: settings.Settings = try { settings.Settings.open(options.data, fixed.defaults)? } catch {
         e => {
@@ -115,8 +126,30 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
             fail std.sys.IoError { kind: .Invalid, path: std.path.join(options.data, "settings.json") }
         },
     }
+    // A saved program path is asked for its version, so the list matches what chats will run.
+    let start_tools: Tools = Tools { claude: options.claude.clone(), codex: options.codex.clone(), data: options.data.clone(), env: known_env(), others: options.others.clone() }
+    let claude_launch: Launch = launch_of(chosen.raw(), "claudeAgent", start_tools)
+    let codex_launch: Launch = launch_of(chosen.raw(), "codex", start_tools)
+    if claude_launch.command[0] != options.claude {
+        place.claude_version = cli_version(claude_launch.command[0].clone())
+    }
+    if codex_launch.command[0] != options.codex {
+        place.codex_version = cli_version(codex_launch.command[0].clone())
+    }
+    if place.claude_version != "unknown" || place.codex_version != "unknown" {
+        fixed = Fixed.load(options.templates, place)?
+        for (driver, _) in others { fixed.set_models(driver, (try std.sys.Fs.read_text(models_file(options.data, driver))).ok() ?? "", "") }
+        fixed.set_editors(work.available_editors())
+    }
 
-    let store: chat.Chat = open_chats(options)?
+    clear_mcp_files(options.data)
+    let planned: Planned = try { Planned.open(options.data)? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: std.path.join(options.data, "tasks.db") } }
+    let store: chat.Chat = try { open_chats(options)? } catch {
+        e => {
+            planned.close()
+            fail e
+        },
+    }
     let events: std.sync.Channel<shape.Event> = std.sync.Channel.unbounded()
     let hub: link.Hub = link.Hub.new()
     let config: link.Config = link.Config { port: options.port, client_dir: options.client.clone(), environment_json: fixed.environment.clone(), data_dir: options.data.clone() }
@@ -124,6 +157,7 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
         link.bind(config, events.sink(), hub.share())?
     } catch {
         e => {
+            planned.close()
             store.close()
             std.sync.Channel.release(move events)
             hub.release()
@@ -143,6 +177,7 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
         agent.Fleet.new(move agents, events.sink())?
     } catch {
         e => {
+            planned.close()
             store.close()
             std.sync.Channel.release(move events)
             hub.release()
@@ -152,12 +187,14 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
         },
     }
     let config = codex.Config.new()
-    config.command = [options.codex.clone()]
+    config.command = codex_launch.command.clone()
+    config.env = codex_launch.env.clone()
     config.attachments_dir = attachments.clone()
     let codex_fleet = try {
         codex.Fleet.new(move config, events.sink())?
     } catch {
         e => {
+            planned.close()
             store.close()
             fleet.close()
             events.release()
@@ -167,27 +204,21 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
             fail e
         },
     }
-    let others = acp.Config.new()
-    others.command = [options.agy.clone()]
-    others.attachments_dir = attachments
-    let acp_fleet = try {
-        acp.Fleet.new(move others, events.sink())?
-    } catch {
-        e => {
-            store.close()
-            fleet.close()
-            codex_fleet.close()
-            events.release()
-            hub.release()
-            server.close()
-            handle.release()
-            fail e
-        },
+    let kinds: Vec<acp.Config> = []
+    for (driver, _) in options.others {
+        let .Some(kind) = acp.config_for_driver(driver) else { continue }
+        let launched: Launch = launch_of(chosen.raw(), driver, start_tools)
+        kind.command = launched.command.clone()
+        kind.env = launched.env.clone()
+        kind.attachments_dir = attachments.clone()
+        kinds.push(kind)
     }
+    let acp_fleet: acp.MultiFleet = acp.MultiFleet.new(move kinds, events.sink())
     let terms: term.Terms = try {
         term.Terms.new(events.sink())?
     } catch {
         e => {
+            planned.close()
             store.close()
             fleet.close()
             codex_fleet.close()
@@ -202,12 +233,13 @@ priv fn prepare(mut options: Options) -> Ready needs { std.sys.Host, std.sys.Thr
     let files: attach.Store = server.files()
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let long_jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
-    let worktrees: str = std.path.join(options.data, "worktrees")
-    let tools: Tools = Tools { claude: if options.claude.is_empty() { "claude" } else { options.claude.clone() }, worktrees: worktrees.clone(), data: options.data.clone(), env: known_env() }
-    let shelf: Shelf = Shelf.new(files)
+    let tools: Tools = Tools { claude: if !has_claude { "" } else if options.claude.is_empty() { "claude" } else { options.claude.clone() }, codex: if has_codex { options.codex.clone() } else { "" }, data: options.data.clone(), env: known_env(), others: options.others.clone() }
+    let live: Live = Live.new()
+    let shelf: Shelf = Shelf.new(files, move live.share_store())
+    let stream: str = "core-${wall_ms()}"
     let owner: Owner = Owner {
-        hub, fixed, config: Config.new(move chosen), folders: Folders.new(), chats: Chats.new(move store, move fleet, move codex_fleet, move acp_fleet, worktrees, move files, long_jobs.sink()),
-        terms, jobs: jobs.sink(), long_jobs: long_jobs.sink(), making: [], events: events.sink(),
+        hub, fixed, config: Config.new(move chosen), folders: Folders.new(), chats: Chats.new(move store, move fleet, move codex_fleet, move acp_fleet, tools, move files, long_jobs.sink()),
+        terms, jobs: jobs.sink(), long_jobs: long_jobs.sink(), making: [], awake: Awake.new(), hosted: Hosted.new(stream), planned, live, fetch_at: 0u64, fetching: false, cleanup_at: 0u64, cleaning: false, merging: false, merges_after: 0u64, last_report: "", report_readers: [], events: events.sink(),
     }
     Ready { owner, events, jobs, long_jobs, tools, shelf, server, handle }
 }

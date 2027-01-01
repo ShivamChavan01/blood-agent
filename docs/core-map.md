@@ -91,6 +91,13 @@ Lines are T3 Code's, without tests. "Win" is what rebuilding it does for speed o
 | Voice | 11,800 | Runs speech models. Start a separate program when used |
 | Self-update, product analytics, old-version import | not counted | Not needed in a frozen build |
 
+## Where it stands (January 1, 2027)
+
+Done: the whole first table except T3's tools for agents, and from the second GitHub pull requests and issues,
+Antigravity, Grok Build, OpenCode and Copilot through one shared client, scheduled tasks without webhooks, usage,
+importing old chats, MCP servers from the settings, and each agent's program, folder, arguments and variables.
+One account per agent for now. Limits of subscriptions, other Git hosts and the rest of the second table are not started.
+
 ## Order
 
 1. T3 Code's screen connects, lists threads, and runs one Claude chat.

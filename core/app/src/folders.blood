@@ -39,10 +39,12 @@ pub linear struct Folders {
     priv next: u64,
     /// Watcher threads told to stop that may not have ended yet.
     priv ending: Vec<std.sys.Thread<()>>,
+    /// Where to look for the next folder to fetch.
+    priv turn: u64,
 }
 
 pub fn Folders.new() -> Folders {
-    Folders { all: Vec.new_linear<Folder>(), next: 1u64, ending: Vec.new_linear<std.sys.Thread<()>>() }
+    Folders { all: Vec.new_linear<Folder>(), next: 1u64, ending: Vec.new_linear<std.sys.Thread<()>>(), turn: 0u64 }
 }
 
 /// A screen starts following `cwd`. A new folder gives back the handle its watcher must be opened with.
@@ -119,6 +121,25 @@ pub fn Folders.looked(mut f: Folders, token: u64, body: str, failed: bool, hub: 
         if unwatched { f.all[i].stale = true }
         return
     }
+}
+
+/// A folder someone is looking at, a different one each time. Only those are worth a fetch.
+pub fn Folders.next_to_fetch(mut f: Folders) -> Option<str> {
+    for step in 0u64..f.all.len() {
+        let at: u64 = (f.turn + step) % f.all.len()
+        let seen: bool = for v in f.all[at].viewers { if v.wants == .Status { break true } } else { false }
+        if seen {
+            f.turn = at + 1u64
+            return .Some(f.all[at].cwd.clone())
+        }
+    }
+    .None
+}
+
+pub fn Folders.viewed(f: Folders) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..f.all.len() { if f.all[i].viewers.len() > 0u64 { count += 1u64 } }
+    count
 }
 
 /// Request `id` of `conn` is over.

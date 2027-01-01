@@ -1,0 +1,26 @@
+namespace chat
+
+priv const MERGE_WITH: str = ",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"}"
+
+priv fn tell_merge(mut chat: Chat, command: str, kind: str, thread: str, rest: str, now: i64) -> Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    chat.command("orchestration.dispatchCommand", "{\"commandId\":${quote(command)},\"type\":\"${kind}\",\"threadId\":${quote(thread)}${rest}}", now)?
+}
+
+test "a merged pull request settles only a chat that may leave" {
+    provide { std.sys.MemFs } {
+        let chat = Chat.open("/merged.db", 1000)?
+        defer chat.close()
+        let p = chat.add_project("/w", "w", 1000)?
+        assert tell_merge(mut chat, "a", "thread.create", "open", ",\"projectId\":${quote(p)}${MERGE_WITH}", 1001)?.ok
+        assert tell_merge(mut chat, "b", "thread.create", "pin", ",\"projectId\":${quote(p)}${MERGE_WITH}", 1002)?.ok
+        assert tell_merge(mut chat, "c", "thread.pin", "pin", "", 1003)?.ok
+        assert tell_merge(mut chat, "d", "thread.pull-request.link", "open", ",\"host\":\"github.com\",\"repository\":\"a/b\",\"number\":1,\"url\":\"https://github.com/a/b/pull/1\",\"source\":\"manual\"", 1004)?.ok
+        assert tell_merge(mut chat, "e", "thread.pull-request.link", "pin", ",\"host\":\"github.com\",\"repository\":\"a/b\",\"number\":1,\"url\":\"https://github.com/a/b/pull/1\",\"source\":\"manual\"", 1005)?.ok
+        assert chat.settle_merged(["open", "pin"], 2000)? == 1
+        let .Some(row) = chat.rows.get_view("open") else { assert false; return }
+        assert row.thread.settled_override == .Some("settled")
+        let .Some(kept) = chat.rows.get_view("pin") else { assert false; return }
+        assert kept.thread.settled_override != .Some("settled")
+        assert chat.worktree_users() == "[{\"path\":\"/w\",\"archivedAt\":null}]"
+    }
+}

@@ -1,0 +1,584 @@
+/// The connection to the core. It has its own thread, so a big chat never holds up the window.
+namespace window
+
+/// What the network thread tells the window.
+enum News {
+    Chats { chats: Vec<Chat>, projects: Vec<Project> }
+    Changed { chat: Chat }
+    Gone { id: str }
+    Folder { project: Project }
+    FolderGone { id: str }
+    Models { list: Vec<Model> }
+    Commands { list: Vec<SlashCmd> }
+    /// `earlier` is the place where the part before this one ends, or empty when this is the whole chat.
+    Whole { of: u64, items: Vec<Item>, waits: Vec<Wait>, earlier: str }
+    Early { of: u64, items: Vec<Item>, earlier: str }
+    Meta { of: u64, runs: Vec<RunInfo>, checkpoints: Vec<CheckpointInfo> }
+    RunChanged { of: u64, run: RunInfo }
+    CheckpointChanged { of: u64, cp: CheckpointInfo }
+    /// A message sent while the agent was busy, and whether it still waits for its turn.
+    Turn { of: u64, wait: Wait, waiting: bool }
+    Said { of: u64, id: str, text: str }
+    One { of: u64, item: Item }
+    More { of: u64, id: str, chunk: str }
+    Answer { of: u64, value: str }
+    Chunk { of: u64, value: str }
+    Refused { of: u64, why: str }
+    Lost { why: str }
+    /// The connection is there, for the first time or again.
+    Up
+    TermMeta { list: Vec<TermNote> }
+    TermGone { thread: str, id: str }
+    TermSnap { of: u64, thread: str, id: str, history: str, rows: u64, cols: u64, label: str, running: bool }
+    TermOut { of: u64, data: str }
+    TermLive { of: u64, label: str, running: bool, rows: u64, cols: u64 }
+    TermErr { of: u64, why: str }
+    /// One value of a stream that a page follows.
+    PagePart { of: u64, value: str }
+    /// The core's settings, from the configuration stream.
+    Held { json: str }
+    Vcs { of: u64, json: str }
+    GitChunk { of: u64, json: str }
+}
+
+struct Project { id: str, title: str, root: str }
+
+/// A model and the setting that goes with it. `options` is the JSON the core keeps.
+struct Choice { driver: str, model: str, options: str = "" }
+
+struct Level { id: str, name: str }
+
+struct Model { driver: str, slug: str, name: str, first: bool, effort: str = "", levels: Vec<Level> = [], level: str = "" }
+
+struct Chat { id: str, project: str, title: str, status: str, busy: bool, asks: bool, at: str, choice: Choice, mode: str, hidden: bool, error: str, branch: str = "", worktree: str = "", pinned: bool = false, settled: bool = false, archived: bool = false, deleted: bool = false, completed_at: str = "", visited_at: str = "", prs: Vec<PrLink> = [], issues: Vec<IssueLink> = [] }
+
+/// One terminal as the metadata stream describes it.
+struct TermNote { thread: str, id: str, label: str, running: bool }
+
+@derive(Copy, Eq)
+enum Who { User, Agent, Step, Ask }
+
+struct Pick { label: str, about: str }
+
+struct Question { id: str, head: str, text: str, many: bool, options: Vec<Pick> }
+
+/// Something the agent waits for: leave to do a thing, or the answer to its questions.
+struct Ask { request: str, kind: str, prompt: str, questions: Vec<Question> }
+
+struct Wait { run: str, message: str, text: str }
+
+struct RunInfo { id: str, ordinal: u64, status: str, checkpoint_id: str }
+
+struct CheckpointInfo { id: str, scope_id: str, run_id: str, ordinal: u64, status: str }
+
+/// `text` is what was sent, `laid` where its words go. `last` marks the answer that ends a turn.
+struct Item {
+    id: str, who: Who, text: str, verb: str = "", bad: bool = false, rev: u64,
+    ask: Option<Ask> = .None, laid: Laid = Laid {}, last: bool = false, message: str = "", turn: u64 = 0,
+    run_id: str = "", output: str = "", output_omitted: bool = false,
+    expanded: bool = false, loading_output: bool = false,
+    attachments: Vec<AttachRef> = [],
+    /// Its place in the chat, counted by the core.
+    place: u64 = 0,
+}
+
+linear struct Link {
+    url: str,
+    cookie: str,
+    news: std.sync.Sink<News>,
+    orders: std.sync.Shared<std.sync.Channel<str>>,
+    host: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+// Wakes the window from another thread.
+shareable extern service WakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+/// The order that ends the thread.
+const BYE: str = ""
+/// In front of an address to open in the browser.
+const OPEN: str = "open "
+priv const EV_NEWS: u64 = 0x4002
+
+fn line_thread(move l: Link) needs { std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, WakeSys } {
+    let Link { url, cookie, news, orders, host } = move l
+    loop {
+        let on: bool = try { talk(url, cookie, news, orders, host)? } catch { _ => true }
+        if !on { break }
+        let _ = news.send(News.Lost { why: "The core isn't running. Trying to reach it again." })
+        wake(host)
+        // Orders from before are about a connection that is gone. Only the one to stop still counts.
+        let until = soon(1_000)
+        let stop = false
+        while !stop && std.sys.Clock.now() < until {
+            while next_order(orders) is .Some(order) { if order == BYE { stop = true; break } }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        if stop { break }
+    }
+    news.release()
+    std.sync.Shared.release_with(move orders) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Shared.release_atomic(move host)
+}
+
+fn wake(host: std.sync.Shared<std.sync.Atomic<u64>>) needs { WakeSys } {
+    let h = host.with { a => a.load(.Acquire) }
+    if h != 0 { let _ = WakeSys.post_event(h, EV_NEWS, 0, 0, 0) }
+}
+
+priv fn soon(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Carries messages both ways until the connection ends. False when the window wants to close.
+priv fn talk(url: str, cookie: str, news: std.sync.Sink<News>, orders: std.sync.Shared<std.sync.Channel<str>>, host: std.sync.Shared<std.sync.Atomic<u64>>) -> bool
+    needs { std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, WakeSys } fails { http.WsConnError } {
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000, client: http.WsClientConfig { max_frame_bytes: 268_435_456, max_message_bytes: 268_435_456 } }
+    let conn = http.WsConn.connect("ws://$url/ws?orchestrationProtocol=2", [("Cookie", cookie.clone()), ("Origin", "http://$url")], .None, config)?
+    defer conn.close(http.WsClose.normal(), 200)
+    let _ = news.send(News.Up)
+    wake(host)
+    loop {
+        while next_order(orders) is .Some(order) {
+            if order == BYE { return false }
+            if order.starts_with(OPEN) { open_link(order[OPEN.len()..order.len()]); continue }
+            conn.send_text(order, soon(5_000))?
+        }
+        let event: Option<http.WsEvent> = try { conn.next_event(soon(4))? } catch {
+            e => { if is_timeout(e) { continue }; fail e }
+        }
+        match move event {
+            .None => return true,
+            .Some(.Message(.Text(text))) => {
+                let acks: Vec<str> = []
+                read_frames(text, news, mut acks)
+                wake(host)
+                for ack in acks { conn.send_text(ack, soon(5_000))? }
+            }
+            .Some(_) => (),
+        }
+    }
+}
+
+/// Opens an address with whatever the computer uses for it.
+priv fn open_link(link: str) needs { std.sys.Process } {
+    // `setsid -f` comes back at once, so a browser that stays open doesn't hold up the chat.
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd, "-f")
+    // The browser has no business with our sign-in or our copy of the drawing library.
+    for word in ["env", "-u", "WINDOW_COOKIE", "-u", "LD_LIBRARY_PATH", "xdg-open"] { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, link)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+priv fn next_order(orders: std.sync.Shared<std.sync.Channel<str>>) -> Option<str> { orders.with { ch => ch.try_recv().ok() } }
+
+priv fn is_timeout(e: http.WsConnError) -> bool { e is .Transport(.Timeout { .. }) }
+
+fn read_frames(text: str, news: std.sync.Sink<News>, mut acks: Vec<str>) {
+    let bytes = std.bytes.of_str(text)
+    try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        if top.kind()? == .Array {
+            while top.next_elem()? is .Some(frame) { read_frame(frame, news, mut acks)? }
+        } else { read_frame(top, news, mut acks)? }
+    } catch { e => { let _ = news.send(News.Lost { why: "Can't read a message: ${std.text.show(e)}" }) } }
+}
+
+priv fn read_frame(frame: std.json.Cursor, news: std.sync.Sink<News>, mut acks: Vec<str>) fails { std.json.Bad } {
+    let tag = frame.str_or("_tag", "")?
+    let of = number(frame, "requestId")
+    if tag == "Exit" {
+        let exit = frame.field("exit")?
+        if exit.str_or("_tag", "")? == "Success" {
+            if of < PAGE_IDS && exit.get_field("value")? is .Some(v) && v.kind()? == .Object && v.get_field("nextCursor")? is .Some(_) && v.get_field("items")? is .Some(list) {
+                let items: Vec<Item> = []
+                let rows = list
+                while rows.next_elem()? is .Some(row) { if read_item(row.field("item")?)? is .Some(item) { items.push(move item) } }
+                let _ = news.send(News.Early { of, items, earlier: text_of(v, "nextCursor") })
+                return
+            }
+            let raw: [u8] = if exit.get_field("value")? is .Some(v) { v.raw()? } else { "" }
+            // Diff answers can be large. Other long answers repeat what the chat list already says.
+            let cap: u64 = 12_000_000
+            let _ = news.send(News.Answer { of, value: if raw.len < cap { std.text.from_utf8_lossy(raw) } else { "" } })
+        } else { let _ = news.send(News.Refused { of, why: reason(std.text.from_utf8_lossy(exit.raw()?)) }) }
+        return
+    }
+    if tag != "Chunk" { return }
+    acks.push("{\"_tag\":\"Ack\",\"requestId\":$of}")
+    let values = frame.field("values")?
+    while values.next_elem()? is .Some(value) {
+        if of >= PAGE_IDS { let _ = news.send(News.PagePart { of, value: std.text.from_utf8_lossy(value.raw()?) }); continue }
+        if of == MODELS { read_models(value, news)?; continue }
+        if of == META { read_term_meta(value, news)?; continue }
+        if value.get_field("_tag")? is .Some(_) {
+            let _ = news.send(News.Vcs { of, json: std.text.from_utf8_lossy(value.raw()?) })
+            continue
+        }
+        let kind = value.str_or("kind", "")?
+        if kind.starts_with("action_") || kind.starts_with("phase_") || kind == "hook_output" {
+            let _ = news.send(News.GitChunk { of, json: std.text.from_utf8_lossy(value.raw()?) })
+            continue
+        }
+        if of == SHELL { read_list(value, kind, news)?; continue }
+        if kind.is_empty() && value.get_field("totalMatches")? is .Some(_) {
+            let _ = news.send(News.Chunk { of, value: std.text.from_utf8_lossy(value.raw()?) })
+            continue
+        }
+        // Terminal streams name events with `type`; chat streams use `kind`.
+        if kind.is_empty() && !text_of(value, "type").is_empty() { read_term_stream(of, value, news)?; continue }
+        if kind == "snapshot" {
+            let whole = value.field("projection")?
+            let list = whole.field("turnItems")?
+            let items: Vec<Item> = []
+            while list.next_elem()? is .Some(i) { if read_item(i)? is .Some(item) { items.push(move item) } }
+            let waits: Vec<Wait> = []
+            let runs_meta: Vec<RunInfo> = []
+            if whole.get_field("runs")? is .Some(list) {
+                let runs = list
+                while runs.next_elem()? is .Some(r) {
+                    runs_meta.push(read_run_info(r)?)
+                    if text_of(r, "status") == "queued" { waits.push(Wait { run: text_of(r, "id"), message: text_of(r, "userMessageId"), text: "" }) }
+                }
+            }
+            let cps_meta: Vec<CheckpointInfo> = []
+            if whole.get_field("checkpoints")? is .Some(list) {
+                let cps = list
+                while cps.next_elem()? is .Some(cp) { cps_meta.push(read_checkpoint_info(cp)?) }
+            }
+            if waits.len() > 0 && whole.get_field("messages")? is .Some(list) {
+                let said = list
+                while said.next_elem()? is .Some(m) { let id = text_of(m, "id"); for w in mut waits { if w.message == id { w.text = text_of(m, "text") } } }
+            }
+            let _ = news.send(News.Meta { of, runs: runs_meta, checkpoints: cps_meta })
+            let _ = news.send(News.Whole { of, items, waits, earlier: text_of(value, "historyCursor") })
+        } else if kind == "text-delta" {
+            let _ = news.send(News.More { of, id: value.str_or("mirrorItemId", "")?, chunk: value.str_or("chunk", "")? })
+        } else if kind == "event" {
+            let event = value.field("event")?
+            let type = event.str_or("type", "")?
+            if type.starts_with("turn-item") {
+                if read_item(event.field("payload")?)? is .Some(item) { let _ = news.send(News.One { of, item }) }
+            } else if type.starts_with("run.") {
+                let r = event.field("payload")?
+                let info = read_run_info(r)?
+                let _ = news.send(News.RunChanged { of, run: info })
+                let wait = Wait { run: text_of(r, "id"), message: text_of(r, "userMessageId"), text: "" }
+                let _ = news.send(News.Turn { of, wait, waiting: text_of(r, "status") == "queued" })
+            } else if type.starts_with("checkpoint.") {
+                let cp = event.field("payload")?
+                let _ = news.send(News.CheckpointChanged { of, cp: read_checkpoint_info(cp)? })
+            } else if type.starts_with("message.") {
+                let m = event.field("payload")?
+                if text_of(m, "role") == "user" { let _ = news.send(News.Said { of, id: text_of(m, "id"), text: text_of(m, "text") }) }
+            }
+        }
+    }
+}
+
+/// The message inside a refusal, wherever the core put it.
+priv fn reason(text: str) -> str {
+    let at = (try { text.find("\"message\":\"")? }).ok() ?? text.len()
+    let skip: u64 = 10
+    if at == text.len() {
+        at = (try { text.find("\"detail\":\"")? }).ok() ?? text.len()
+        skip = 9
+    }
+    if at == text.len() {
+        // Terminal refusals carry `_tag`, not `message`. Prefer the inner error name.
+        let mark = "\"error\":{\"_tag\":\""
+        let inner = (try { text.find(mark)? }).ok() ?? text.len()
+        if inner < text.len() {
+            let from = inner + mark.len()
+            let end = from
+            let b: [u8] = text
+            while end < b.len && b[end] != '"' { end += 1 }
+            if end < b.len && end > from { return text[from..end].clone() }
+        }
+        return if text.len() < 240 { text.clone() } else { "The core refused this." }
+    }
+    let from = at + skip
+    let end = from + 1
+    let b: [u8] = text
+    while end < b.len && b[end] != '"' { end += if b[end] == '\\' { 2 } else { 1 } }
+    if end >= b.len { return "The core refused this." }
+    (try { std.json.decode<str>(text[from..end + 1])? }).ok() ?? "The core refused this."
+}
+
+priv fn read_list(value: std.json.Cursor, kind: str, news: std.sync.Sink<News>) fails { std.json.Bad } {
+    if kind == "snapshot" {
+        let snapshot = value.field("snapshot")?
+        let chats: Vec<Chat> = []
+        let threads = snapshot.field("threads")?
+        while threads.next_elem()? is .Some(t) { chats.push(read_chat(t)?) }
+        let projects: Vec<Project> = []
+        let folders = snapshot.field("projects")?
+        while folders.next_elem()? is .Some(p) { projects.push(read_project(p)?) }
+        let _ = news.send(News.Chats { chats, projects })
+    } else if kind == "thread.updated" {
+        let _ = news.send(News.Changed { chat: read_chat(value.field("thread")?)? })
+    } else if kind == "thread.removed" {
+        let _ = news.send(News.Gone { id: value.str_or("threadId", "")? })
+    } else if kind == "project.updated" {
+        let _ = news.send(News.Folder { project: read_project(value.field("project")?)? })
+    } else if kind == "project.removed" {
+        let _ = news.send(News.FolderGone { id: value.str_or("projectId", "")? })
+    }
+}
+
+priv fn read_project(p: std.json.Cursor) -> Project fails { std.json.Bad } {
+    Project { id: p.str_or("id", "")?, title: p.str_or("title", "")?, root: p.str_or("workspaceRoot", "")? }
+}
+
+/// The models of every agent that can be used, from the core's settings.
+priv fn read_models(value: std.json.Cursor, news: std.sync.Sink<News>) fails { std.json.Bad } {
+    if value.get_field("config")? is .Some(c) && c.get_field("settings")? is .Some(st) {
+        let _ = news.send(News.Held { json: std.text.from_utf8_lossy(st.raw()?) })
+    } else if value.str_or("type", "")? == "settingsUpdated" && value.get_field("payload")? is .Some(p) && p.get_field("settings")? is .Some(st) {
+        let _ = news.send(News.Held { json: std.text.from_utf8_lossy(st.raw()?) })
+    }
+    let found: Option<std.json.Cursor> = if value.get_field("config")? is .Some(c) { c.get_field("providers")? }
+        else if value.get_field("payload")? is .Some(p) && p.kind()? == .Object { p.get_field("providers")? } else { .None }
+    let .Some(providers) = found else { return }
+    let list: Vec<Model> = []
+    let cmds: Vec<SlashCmd> = []
+    while providers.next_elem()? is .Some(p) {
+        if !p.bool_or("enabled", false)? || !p.bool_or("installed", false)? { continue }
+        let driver = p.str_or("instanceId", "")?
+        read_slash_commands(p, driver, mut cmds)?
+        let models = p.field("models")?
+        while models.next_elem()? is .Some(m) {
+            let model = Model { driver: driver.clone(), slug: m.str_or("slug", "")?, name: m.str_or("name", "")?, first: m.bool_or("isDefault", false)? }
+            if m.get_field("capabilities")? is .Some(c) && c.kind()? == .Object && c.get_field("optionDescriptors")? is .Some(options) {
+                let all = options
+                while all.next_elem()? is .Some(o) {
+                    let id = o.str_or("id", "")?
+                    if id != "effort" && id != "reasoningEffort" { continue }
+                    model.effort = id
+                    let levels = o.field("options")?
+                    while levels.next_elem()? is .Some(l) {
+                        let level = Level { id: l.str_or("id", "")?, name: l.str_or("label", "")? }
+                        if l.bool_or("isDefault", false)? { model.level = level.id.clone() }
+                        model.levels.push(move level)
+                    }
+                }
+            }
+            list.push(move model)
+        }
+    }
+    let _ = news.send(News.Models { list })
+    let _ = news.send(News.Commands { list: cmds })
+}
+
+/// The core writes request numbers as text or as numbers.
+priv fn number(c: std.json.Cursor, key: str) -> u64 {
+    let text = (try { std.text.from_utf8_slice(c.field(key)?.raw()?)? }).ok().unwrap_or("")
+    let n: u64 = 0
+    let digits: [u8] = text
+    for b in digits { if b >= 48u8 && b <= 57u8 { n = n * 10 + (b - 48u8).to_u64() } }
+    n
+}
+
+/// A text member that may be missing, `null` or something else.
+priv fn text_of(c: std.json.Cursor, key: str) -> str {
+    (try { c.opt_str(key)? }).ok().unwrap_or(.None) ?? ""
+}
+
+/// Whether a member holds anything.
+priv fn holds(c: std.json.Cursor, key: str) -> bool {
+    (try { if c.get_field(key)? is .Some(v) { v.kind()? != .Null } else { false } }).ok() ?? false
+}
+
+priv fn read_chat(t: std.json.Cursor) -> Chat fails { std.json.Bad } {
+    let choice = Choice { driver: text_of(t, "providerInstanceId"), model: "" }
+    if t.get_field("modelSelection")? is .Some(m) && m.kind()? == .Object {
+        choice.driver = text_of(m, "instanceId")
+        choice.model = text_of(m, "model")
+        if m.get_field("options")? is .Some(o) { choice.options = std.text.from_utf8_lossy(o.raw()?) }
+    }
+    let at = text_of(t, "latestUserMessageAt")
+    let archived = holds(t, "archivedAt")
+    let deleted = holds(t, "deletedAt")
+    Chat {
+        id: t.str_or("id", "")?, project: text_of(t, "projectId"), title: t.str_or("title", "")?, status: text_of(t, "status"),
+        busy: holds(t, "activeRunId"), asks: holds(t, "pendingRuntimeRequest"),
+        at: if at.is_empty() { text_of(t, "createdAt") } else { at }, choice, mode: text_of(t, "runtimeMode"),
+        hidden: archived || deleted, error: text_of(t, "lastError"),
+        pinned: holds(t, "pinnedAt"), settled: text_of(t, "settledOverride") == "settled",
+        archived, deleted,
+        completed_at: text_of(t, "latestRunCompletedAt"), visited_at: text_of(t, "lastVisitedAt"),
+        branch: text_of(t, "branch"), worktree: text_of(t, "worktreePath"),
+        prs: read_pr_links(t), issues: read_issue_links(t),
+    }
+}
+
+priv fn note_of(t: std.json.Cursor) -> TermNote fails { std.json.Bad } {
+    TermNote {
+        thread: t.str_or("threadId", "")?, id: t.str_or("terminalId", "")?,
+        label: text_of(t, "label"), running: t.bool_or("hasRunningSubprocess", false)?,
+    }
+}
+
+priv fn read_term_meta(value: std.json.Cursor, news: std.sync.Sink<News>) fails { std.json.Bad } {
+    let kind = value.str_or("type", "")?
+    if kind == "snapshot" {
+        let list: Vec<TermNote> = []
+        let terms = value.field("terminals")?
+        while terms.next_elem()? is .Some(t) { list.push(note_of(t)?) }
+        let _ = news.send(News.TermMeta { list })
+    } else if kind == "upsert" {
+        let _ = news.send(News.TermMeta { list: [note_of(value.field("terminal")?)?] })
+    } else if kind == "remove" {
+        let _ = news.send(News.TermGone { thread: value.str_or("threadId", "")?, id: value.str_or("terminalId", "")? })
+    }
+}
+
+priv fn read_term_stream(of: u64, value: std.json.Cursor, news: std.sync.Sink<News>) fails { std.json.Bad } {
+    let kind = value.str_or("type", "")?
+    if kind == "snapshot" || kind == "restarted" {
+        let snap = if kind == "snapshot" { value.field("snapshot")? } else { value.field("snapshot")? }
+        let rows = (try { snap.field("rows")?.as_u64()? }).ok() ?? 0
+        let cols = (try { snap.field("cols")?.as_u64()? }).ok() ?? 0
+        let _ = news.send(News.TermSnap {
+            of, thread: snap.str_or("threadId", "")?, id: snap.str_or("terminalId", "")?,
+            history: snap.str_or("history", "")?, rows, cols,
+            label: text_of(snap, "label"), running: false,
+        })
+        let err = text_of(snap, "error")
+        if !err.is_empty() { let _ = news.send(News.TermErr { of, why: err }) }
+    } else if kind == "output" {
+        let _ = news.send(News.TermOut { of, data: value.str_or("data", "")? })
+    } else if kind == "activity" {
+        let rows = (try { value.field("rows")?.as_u64()? }).ok() ?? 0
+        let cols = (try { value.field("cols")?.as_u64()? }).ok() ?? 0
+        let _ = news.send(News.TermLive { of, label: text_of(value, "label"), running: value.bool_or("hasRunningSubprocess", false)?, rows, cols })
+    } else if kind == "error" {
+        let _ = news.send(News.TermErr { of, why: value.str_or("message", "")? })
+    } else if kind == "exited" {
+        let _ = news.send(News.TermLive { of, label: "", running: false, rows: 0, cols: 0 })
+    } else if kind == "closed" {
+        let _ = news.send(News.TermGone { thread: value.str_or("threadId", "")?, id: value.str_or("terminalId", "")? })
+    } else if kind == "cleared" {
+        let _ = news.send(News.TermSnap { of, thread: value.str_or("threadId", "")?, id: value.str_or("terminalId", "")?, history: "", rows: 0, cols: 0, label: "", running: false })
+    }
+}
+
+priv fn read_item(i: std.json.Cursor) -> Option<Item> fails { std.json.Bad } {
+    let kind = i.str_or("type", "")?
+    let id = i.str_or("id", "")?
+    let status = text_of(i, "status")
+    let busy = status == "running" || status == "pending"
+    let bad = status == "failed"
+    let (who, verb, text): (Who, str, str) = match kind {
+        "user_message" => (Who.User, "", text_of(i, "text")),
+        "assistant_message" => (Who.Agent, "", text_of(i, "text")),
+        "command_execution" => (Who.Step, if busy { "Running" } else if bad { "Failed" } else { "Ran" }, text_of(i, "input")),
+        "file_change" => (Who.Step, if text_of(i, "operation") == "create" { "Wrote" } else { "Edited" }, text_of(i, "fileName")),
+        "web_search" => (Who.Step, "Looked up", pattern(i)),
+        "dynamic_tool" => (Who.Step, if text_of(i, "toolName") == "AskUserQuestion" { "Asked you a question" } else { text_of(i, "toolName") }, tool_target(i)),
+        "proposed_plan" => (Who.Agent, "", text_of(i, "markdown")),
+        "checkpoint" => {
+            let names = file_names(i)
+            let turn = turn_of_checkpoint(text_of(i, "checkpointId"))
+            if names.is_empty() { return .None }
+            let rev = std.hash.fnv1a(names)
+            return .Some(Item { id, place: number(i, "ordinal"), who: .Step, verb: "Changed", text: names, rev, turn })
+        }
+        "approval_request" | "user_input_request" => {
+            let ask = Ask { request: text_of(i, "requestId"), kind: text_of(i, "requestKind"), prompt: text_of(i, "prompt"), questions: [] }
+            if kind == "user_input_request" && i.get_field("questions")? is .Some(q) { ask.questions = read_questions(q)? }
+            let open = status == "waiting"
+            return .Some(Item { id, place: number(i, "ordinal"), who: .Ask, text: "", rev: 0, ask: if open { .Some(ask) } else { .None } })
+        }
+        _ => return .None,
+    }
+    if text.is_empty() && who != .Agent && verb.is_empty() { return .None }
+    // The core gets the folder ready before the first turn. That isn't the agent's work.
+    if text == "Preparing workspace" { return .None }
+    let output = if who == .Step { text_of(i, "output") } else { "" }
+    let output_omitted = if who == .Step { i.bool_or("outputOmitted", false)? } else { false }
+    let run_id = text_of(i, "runId")
+    let attachments: Vec<AttachRef> = if who == .User { parse_attach_refs(i) } else { [] }
+    let rev = std.hash.fnv1a(text) ^ std.hash.fnv1a(verb) ^ text.len() ^ attachments.len()
+    .Some(Item { id, place: number(i, "ordinal"), who, verb, text, bad, rev, message: if who == .User { text_of(i, "messageId") } else { "" }, run_id, output, output_omitted, attachments })
+}
+
+priv fn read_run_info(r: std.json.Cursor) -> RunInfo fails { std.json.Bad } {
+    RunInfo {
+        id: text_of(r, "id"),
+        ordinal: r.u64_or("ordinal", 0)?,
+        status: text_of(r, "status"),
+        checkpoint_id: text_of(r, "checkpointId"),
+    }
+}
+
+priv fn read_checkpoint_info(cp: std.json.Cursor) -> CheckpointInfo fails { std.json.Bad } {
+    let ord = cp.u64_or("appRunOrdinal", 0)?
+    if ord == 0 { ord = cp.u64_or("ordinalWithinScope", 0)? }
+    CheckpointInfo {
+        id: text_of(cp, "id"),
+        scope_id: text_of(cp, "scopeId"),
+        run_id: text_of(cp, "runId"),
+        ordinal: ord,
+        status: text_of(cp, "status"),
+    }
+}
+
+/// What a search looked for.
+priv fn pattern(i: std.json.Cursor) -> str {
+    (try { if i.get_field("patterns")? is .Some(p) { let list = p; if list.next_elem()? is .Some(first) { first.as_str()? } else { "" } } else { "" } }).ok() ?? ""
+}
+
+/// The file or pattern a tool worked on.
+priv fn tool_target(i: std.json.Cursor) -> str {
+    (try {
+        if i.get_field("input")? is .Some(input) && input.kind()? == .Object {
+            let found = ""
+            for key in ["file_path", "path", "pattern", "description", "query", "url"] { if found.is_empty() { found = text_of(input, key) } }
+            found
+        } else { "" }
+    }).ok() ?? ""
+}
+
+priv fn file_names(i: std.json.Cursor) -> str {
+    (try {
+        if i.get_field("files")? is .Some(found) {
+            let list = found
+            let names: Vec<str> = []
+            while list.next_elem()? is .Some(f) {
+                let path = text_of(f, "path")
+                if !path.is_empty() { names.push(path) }
+            }
+            std.text.join(names, ", ")
+        } else { "" }
+    }).ok() ?? ""
+}
+
+/// The number at the end of an id like checkpoint:checkpoint-scope:thread:T:name:root:name:3.
+fn turn_of_checkpoint(id: str) -> u64 {
+    let parts = id.split(":name:")
+    if parts.len() < 2 { return 0 }
+    (try { std.num.parse_u64(parts[parts.len() - 1].clone())? }).ok() ?? 0
+}
+
+priv fn read_questions(q: std.json.Cursor) -> Vec<Question> fails { std.json.Bad } {
+    let out: Vec<Question> = []
+    let list = q
+    while list.next_elem()? is .Some(one) {
+        let question = Question { id: text_of(one, "id"), head: text_of(one, "header"), text: text_of(one, "question"), many: one.bool_or("multiSelect", false)?, options: [] }
+        if one.get_field("options")? is .Some(o) {
+            let options = o
+            while options.next_elem()? is .Some(c) { question.options.push(Pick { label: text_of(c, "label"), about: text_of(c, "description") }) }
+        }
+        out.push(move question)
+    }
+    out
+}
+
+fn Link.release(move l: Link) {
+    let Link { news, orders, host, .. } = move l
+    news.release()
+    std.sync.Shared.release_with(move orders) { move ch => std.sync.Channel.release(move ch) }
+    std.sync.Shared.release_atomic(move host)
+}

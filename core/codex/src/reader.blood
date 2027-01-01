@@ -11,6 +11,7 @@ priv enum Inbox {
     Steer { thread: str, message: str, prompt: str, attachments: str },
     Stop { thread: str },
     Forget { thread: str },
+    Launch { command: Vec<str>, env: Vec<str> },
     Close,
     From { id: u64, msg: Msg },
 }

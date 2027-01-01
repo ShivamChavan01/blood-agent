@@ -1,0 +1,93 @@
+namespace usage
+
+struct Zone {
+    initial: i64 = 0,
+    changes: Vec<i64> = [],
+    offsets: Vec<i64> = [],
+}
+
+fn word(data: [u8], at: u64) -> i64 {
+    let value: i64 = 0
+    for i in at..at + 4 { value = value * 256 + data[i].to_i64() }
+    value
+}
+
+// The workspace has no locked time package. Read the explicit transitions in the
+// system TZif file, including the 64-bit section for dates beyond 2038.
+fn zone_for(name: str) -> Zone needs { std.sys.Fs } fails { UsageError } {
+    if name == "UTC" || name == "Etc/UTC" { return Zone {} }
+    if name.is_empty() || name.starts_with("/") || name.contains("..") || name.contains("\\") { fail .Window }
+    let data = std.sys.Fs.read("/usr/share/zoneinfo/$name") catch { _ => fail .Window }
+    if data.len() < 44 || data[0] != 'T' || data[1] != 'Z' || data[2] != 'i' || data[3] != 'f' { fail .Window }
+    let at: u64 = 0
+    let width: u64 = 4
+    if data[4] != 0 {
+        at = 44 + (word(data, 20) + word(data, 24) + 8 * word(data, 28) + 5 * word(data, 32) + 6 * word(data, 36) + word(data, 40)).to_u64()
+        width = 8
+    }
+    if at + 44 > data.len() { fail .Window }
+    let n = word(data, at + 32).to_u64()
+    let types = word(data, at + 36).to_u64()
+    at += 44
+    let ids = at + width * n
+    let base = ids + n
+    if types == 0 || base + types * 6 > data.len() { fail .Window }
+    let zone = Zone {}
+    for i in 0..=n {
+        let id = if i == 0 { 0u64 } else { data[ids + i - 1].to_u64() }
+        if id >= types { fail .Window }
+        let offset = word(data, base + id * 6)
+        if offset >= 2147483648 { offset -= 4294967296 }
+        if i == 0 { zone.initial = offset; continue }
+        let secs = word(data, at)
+        if secs >= 2147483648 { secs -= 4294967296 }
+        if width == 8 { secs = secs * 4294967296 + word(data, at + 4) }
+        zone.changes.push(secs)
+        zone.offsets.push(offset)
+        at += width
+    }
+    zone
+}
+
+fn local_day(zone: Zone, at: i64) -> str {
+    let lo: u64 = 0
+    let hi = zone.changes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if zone.changes[mid] <= at / 1000 { lo = mid + 1 } else { hi = mid }
+    }
+    let offset = if lo == 0 { zone.initial } else { zone.offsets[lo - 1] }
+    std.time.format_date(std.time.civil_from_days((at / 1000 + offset) / 86400))
+}
+
+struct Window {
+    zone: Zone,
+    first: str,
+    last: str,
+    start: i64,
+    end: i64,
+    hourly: bool,
+    filter: str,
+}
+
+fn window(c: std.json.Cursor) -> Window needs { std.sys.Fs } fails { UsageError } {
+    let first = string(c, "sinceDay")
+    let last = string(c, "untilDay")
+    let start = millis(string(c, "sinceTime"))
+    let end = millis(string(c, "untilTime"))
+    let hourly = string(c, "resolution") == "hour"
+    if first > last || (try std.time.parse_date(first)).is_err() || (try std.time.parse_date(last)).is_err() { fail .Window }
+    if (hourly || start >= 0 || end >= 0) && (start < 0 || end <= start) { fail .Window }
+    let filter = if (c.opt_field("modelFilter") ?? .None) is .Some(f) { std.text.from_utf8_slice(f.raw() ?? b"") ?? "" } else { "" }
+    Window { zone: zone_for(string(c, "timeZone"))?, first, last, start, end, hourly, filter }
+}
+
+fn selected(filter: str, include: bool, provider: str, model: str) -> bool {
+    let list = std.json.Cursor.new(filter).field(if include { "include" } else { "exclude" }) ?? return include
+    loop {
+        let .Some(item) = list.next_elem() ?? .None else { break }
+        let driver = string(item, "provider")
+        if (driver.is_empty() || driver == provider) && string(item, "model") == model { return true }
+    }
+    false
+}

@@ -195,73 +195,7 @@ priv fn antigravity_tool_name(kind: str, title: str, has_old_text: bool) -> str 
 /// Matches `buildAntigravityModelsFromSession` in `AntigravityProvider.ts` and the schema in
 /// `core/app/data/claude.json` and `core/app/data/codex.json`.
 pub fn antigravity_models_from_session(config_options_json: str) -> str {
-    let bytes = std.bytes.of_str(config_options_json)
-    let built: Option<str> = try {
-        let root = std.json.Cursor.new(bytes.view_of())
-        let out = std.bytes.Bytes.new()
-        out.push_str("[")
-        let count: u64 = 0
-        if root.kind()? is .Array {
-            let current_model = ""
-            let thought_json = ""
-            let model_options: Vec<(str, str)> = []
-            let each = root
-            while each.next_elem()? is .Some(opt) {
-                let id = opt.str_or("id", "")?
-                let cat = opt.str_or("category", "")?
-                let typ = opt.str_or("type", "")?
-                if typ != "select" { continue }
-                if id == "model" || cat == "model" {
-                    current_model = opt.str_or("currentValue", "")?
-                    if opt.opt_field("options")? is .Some(opts) {
-                        collect_select_options(opts, mut model_options)?
-                    }
-                } else if cat == "thought_level" {
-                    thought_json = option_descriptor_json(opt, id, "reasoning")?
-                }
-            }
-            let caps = if thought_json.is_empty() {
-                r#"{"optionDescriptors":[]}"#
-            } else {
-                "{\"optionDescriptors\":[$thought_json]}"
-            }
-            for (slug, label) in model_options {
-                if count > 0 { out.push_str(",") }
-                count += 1
-                let is_def = if slug == current_model { "true" } else { "false" }
-                out.push_str("{\"slug\":")
-                std.json.push_str(mut out, slug)
-                out.push_str(",\"name\":")
-                std.json.push_str(mut out, if label.is_empty() { slug } else { label })
-                // A chat begun before the list was known keeps pointing at a real model.
-                if slug == current_model { out.push_str(",\"aliases\":[\"$ANTIGRAVITY_DEFAULT_MODEL\"]") }
-                out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":$caps}")
-            }
-        } else if root.kind()? is .Object {
-            let current = root.str_or("currentModelId", "")?
-            if root.opt_field("availableModels")? is .Some(list) {
-                let each = list
-                while each.next_elem()? is .Some(m) {
-                    let slug = m.str_or("modelId", "")?
-                    if slug.is_empty() { continue }
-                    let label = m.str_or("name", slug)?
-                    if count > 0 { out.push_str(",") }
-                    count += 1
-                    let is_def = if slug == current { "true" } else { "false" }
-                    out.push_str("{\"slug\":")
-                    std.json.push_str(mut out, slug)
-                    out.push_str(",\"name\":")
-                    std.json.push_str(mut out, label)
-                    out.push_str(",\"isCustom\":false,\"isDefault\":$is_def,\"capabilities\":{\"optionDescriptors\":[]}}")
-                }
-            }
-        }
-        out.push_str("]")
-        .Some(std.text.from_utf8_lossy(out.view_of()))
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    built ?? "[]"
+    models_from_session(.Antigravity, config_options_json)
 }
 
 priv fn collect_select_options(opts: std.json.Cursor, mut out: Vec<(str, str)>) fails { std.json.Bad } {
@@ -306,35 +240,6 @@ priv fn option_descriptor_json(opt: std.json.Cursor, id: str, role: str) -> str 
         out.push_str(",\"isDefault\":$is_def}")
     }
     out.push_str("]}")
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-/// Returns Antigravity's provider entry for the screen's model picker, matching the JSON shape of
-/// `core/app/data/claude.json` and `core/app/data/codex.json`.
-/// `config_options_json` is the `configOptions` array returned by `session/new` or `session/resume`
-/// (or `"[]"` before any session has opened). `problem` says why there are no models, if we know.
-pub fn antigravity_provider_entry(version: str, now: str, home: str, config_options_json: str, problem: str) -> str {
-    let models = if config_options_json.trim().is_empty() {
-        "[]"
-    } else {
-        antigravity_models_from_session(config_options_json)
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str(r#"{"instanceId":"antigravity","driver":"antigravity","displayName":"Antigravity","continuation":{"groupKey":"#)
-    std.json.push_str(mut out, "antigravity:home:$home/.gemini")
-    out.push_str(r#"},"showInteractionModeToggle":true,"reportsContextWindow":true,"investigatesCheckout":true,"setup":{"canAuthenticate":false,"canInstall":false},"enabled":true,"installed":true,"version":"#)
-    std.json.push_str(mut out, if version.is_empty() { "unknown" } else { version })
-    if problem.is_empty() {
-        out.push_str(r#","status":"ready","auth":{"status":"unknown"}"#)
-    } else {
-        out.push_str(if problem == ANTIGRAVITY_SIGN_IN_MSG { r#","status":"warning","auth":{"status":"unauthenticated"},"message":"# } else { r#","status":"error","auth":{"status":"unknown"},"message":"# })
-        std.json.push_str(mut out, problem)
-    }
-    out.push_str(r#","checkedAt":"#)
-    std.json.push_str(mut out, now)
-    out.push_str(",\"models\":")
-    out.push_str(models)
-    out.push_str(r#","slashCommands":[],"skills":[]}"#)
     std.text.from_utf8_lossy(out.view_of())
 }
 

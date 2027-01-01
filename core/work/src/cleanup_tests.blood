@@ -1,0 +1,124 @@
+namespace work
+
+/// Two hours from now, so that the folders made by a test count as old enough.
+priv fn later() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000i64 + 7_200_000i64 }
+
+priv fn git_ok(dir: str, args: [str]) needs { std.sys.Process } fails { WorkError } {
+    let _ = run_git_write(dir, "", [], args, "git")?
+}
+
+priv fn make_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { WorkError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    git_ok(dir, ["init", "-b", "main"])?
+    git_ok(dir, ["config", "user.name", "Test"])?
+    git_ok(dir, ["config", "user.email", "test@example.com"])?
+    std.sys.Fs.write(std.path.join(dir, "README"), std.bytes.of_str("one\n"))?
+    git_ok(dir, ["add", "-A"])?
+    git_ok(dir, ["commit", "-m", "init"])?
+}
+
+test "cleanup keeps dirty, unpushed, live and outside worktrees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("work-clean")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let trees = std.path.join(root, "trees")
+        std.sys.Fs.make_dir_all(trees)?
+        make_repo(repo)?
+        let dirty = std.path.join(trees, "dirty")
+        let unpushed = std.path.join(trees, "ahead")
+        let live = std.path.join(trees, "live")
+        git_ok(repo, ["worktree", "add", "-b", "wt/dirty", "--", dirty.clone()])?
+        git_ok(repo, ["worktree", "add", "-b", "wt/ahead", "--", unpushed.clone()])?
+        git_ok(repo, ["worktree", "add", "-b", "wt/live", "--", live.clone()])?
+        std.sys.Fs.write(std.path.join(dirty, "scratch.txt"), std.bytes.of_str("keep\n"))?
+        std.sys.Fs.write(std.path.join(unpushed, "more.txt"), std.bytes.of_str("ahead\n"))?
+        git_ok(unpushed, ["add", "-A"])?
+        git_ok(unpushed, ["commit", "-m", "local"])?
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join(outside, "keep.txt"), std.bytes.of_str("stay\n"))?
+        let rows: Vec<str> = []
+        for (path, archived) in [(dirty.clone(), "\"2020-01-01T00:00:00Z\""), (unpushed.clone(), "\"2020-01-01T00:00:00Z\""), (live.clone(), "null")] {
+            rows.push("{\"path\":${std.json.encode(path)},\"id\":\"t1\",\"title\":\"One\",\"archivedAt\":$archived,\"settled\":false,\"settledAt\":null,\"updatedAt\":\"2020-01-01T00:00:00Z\"}")
+        }
+        let people = "[${std.text.join(rows, ",")}]"
+        let settings = "{\"storageCleanup\":{\"worktreeAfterDays\":1,\"worktreeSettledAfterDays\":1,\"worktreeOnMerge\":true,\"worktreeOnDelete\":true,\"worktreeUnchanged\":true}}"
+        let now = later()
+        let report = cleanup_report(trees, people, settings, "manual", now, true)
+        assert(report.contains("uncommitted"))
+        assert(report.contains("unpushed"))
+        assert(report.contains("isn't archived"))
+        assert(std.sys.Fs.exists(dirty) ?? false)
+        assert(std.sys.Fs.exists(unpushed) ?? false)
+        assert(std.sys.Fs.exists(live) ?? false)
+        assert(keep_reason(trees, outside, "[]", now).contains("outside"))
+        assert(std.sys.Fs.exists(std.path.join(outside, "keep.txt")) ?? false)
+    }
+}
+
+test "cleanup removes finished worktrees and nothing it can't be sure of" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("work-clean2")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let trees = std.path.join(root, "trees")
+        let group = std.path.join(trees, "repo")
+        std.sys.Fs.make_dir_all(group)?
+        make_repo(repo)?
+        let now = later()
+        let just = iso_ms(now - 600_000i64)
+        let people: Vec<str> = []
+        for name in ["old", "gone", "fresh", "nobody", "nested", "broken", "forked"] {
+            let path = std.path.join(group, name)
+            git_ok(repo, ["worktree", "add", "-b", "wt/$name", "--", path.clone()])?
+            if name == "nobody" { continue }
+            let when = if name == "fresh" { just.clone() } else { "2026-01-01T00:00:00Z" }
+            people.push("{\"path\":${std.json.encode(path)},\"id\":\"$name\",\"title\":\"$name\",\"archivedAt\":\"$when\",\"deleted\":${name == "gone"},\"settled\":false,\"settledAt\":null,\"updatedAt\":\"$when\"}")
+        }
+        people.push("{\"path\":${std.json.encode(std.path.join(group, "forked"))},\"id\":\"f2\",\"title\":\"f2\",\"archivedAt\":null,\"deleted\":false,\"updatedAt\":\"2026-01-01T00:00:00Z\"}")
+        // An ignored repository inside a worktree: Git's status says nothing about it.
+        let inner = std.path.join(std.path.join(group, "nested"), "vendor")
+        std.sys.Fs.make_dir_all(inner)?
+        git_ok(inner, ["init"])?
+        std.sys.Fs.write(std.path.join(repo, ".git/info/exclude"), std.bytes.of_str("vendor\n"))?
+        // Git fails here, which must not read as "no changes".
+        std.sys.Fs.write(std.path.join(std.path.join(group, "broken"), ".git"), std.bytes.of_str("gitdir: /nowhere\n"))?
+        // Not a worktree: a repository of its own.
+        let own = std.path.join(trees, "own")
+        make_repo(own)?
+        let all = "[${std.text.join(people, ",")}]"
+        let none = cleanup_report(trees, all, "{\"storageCleanup\":{\"worktreeAfterDays\":null}}", "manual", now, true)
+        assert(none.contains("\"removed\":0"))
+        let report = cleanup_report(trees, all, "{\"storageCleanup\":{\"worktreeAfterDays\":30,\"worktreeOnDelete\":true}}", "manual", now, true)
+        assert(report.contains("\"removed\":2"))
+        for name in ["old", "gone"] { assert(!(std.sys.Fs.exists(std.path.join(group, name)) ?? true)) }
+        for name in ["fresh", "nobody", "nested", "broken", "forked"] { assert(std.sys.Fs.exists(std.path.join(group, name)) ?? false) }
+        assert(std.sys.Fs.exists(std.path.join(own, "README")) ?? false)
+        assert(report.contains("nested Git repository"))
+        assert(report.contains("No thread uses this worktree"))
+        assert(report.contains("less than an hour"))
+    }
+}
+
+test "auto pull leaves a dirty or ahead default branch alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("work-pull")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let remote = std.path.join(root, "remote.git")
+        let local = std.path.join(root, "local")
+        std.sys.Fs.make_dir_all(remote)?
+        git_ok(remote, ["init", "--bare", "-b", "main"])?
+        make_repo(local)?
+        git_ok(local, ["remote", "add", "origin", remote.clone()])?
+        git_ok(local, ["push", "-u", "origin", "main"])?
+        std.sys.Fs.write(std.path.join(local, "dirty.txt"), std.bytes.of_str("x\n"))?
+        assert(auto_pull(local) == "working-tree-changes")
+        git_ok(local, ["add", "-A"])?
+        git_ok(local, ["commit", "-m", "local"])?
+        assert(auto_pull(local) == "local-commits")
+    }
+}
