@@ -1,3 +1,5 @@
+<img alt="The T3 Code logo in thick white 3D letters, covered in blood that drips into a pool on the floor" src="docs/img/banner.png" width="100%">
+
 # Blood core for T3 Code
 
 [T3 Code](https://github.com/pingdotgg/t3code) runs coding agents like Claude Code and Codex from one screen.
@@ -11,7 +13,8 @@ there is no easy way to install it yet. See the [roadmap](docs/roadmap.md).
 **Written in Blood:** about 70,000 lines, 93% of the code here. The rest is test and setup scripts. GitHub doesn't
 recognise Blood yet, so it can't show it under Languages.
 
-Independent project, not made or endorsed by the T3 Code team.
+Independent project, not made or endorsed by the T3 Code team. The T3 Code name and
+logo belong to them.
 
 ## The whole app in Blood
 
