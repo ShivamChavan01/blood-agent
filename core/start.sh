@@ -17,7 +17,7 @@ for need in try/core.out try/client/index.html; do
   [ -e "$need" ] || { echo "Missing core/$need. Run sh core/tools/setup.sh first."; exit 1; }
 done
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port "; then
-  echo "Something is already using port $port. Stop it, or run: PORT=4891 sh core/start.sh"; exit 1
+  echo "Something is already using port $port. Stop it, or put PORT=4891 in front of the same command."; exit 1
 fi
 # Tools installed with nvm and the like often aren't on the path yet.
 for tool in claude codex agy cursor-agent opencode copilot gh; do

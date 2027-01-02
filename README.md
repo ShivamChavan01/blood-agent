@@ -6,9 +6,9 @@
 This project rebuilds its server in [Blood](https://github.com/anomalyco/blood), so it uses far less memory and
 answers faster.
 
-**What you can use today:** T3 Code's own web screen with the Blood core running everything behind it. Our own
-desktop window in Blood is in [`window/`](window). It shows the same chats and has most pages, but it is young and
-there is no easy way to install it yet. See the [roadmap](docs/roadmap.md).
+**What you can use today:** our own desktop window, written in Blood, as a [ready-made download](#try-it) for Linux. Or
+T3 Code's own web screen with the Blood core running everything behind it. Both show the same chats. The window has
+most pages, but it is young. See the [roadmap](docs/roadmap.md).
 
 **Written in Blood:** about 70,000 lines, 93% of the code here. The rest is test and setup scripts. GitHub doesn't
 recognise Blood yet, so it can't show it under Languages.
@@ -106,8 +106,26 @@ T3 Code's own tools for agents. Some settings are saved but don't do anything ye
 
 ## Try it
 
-You need Linux on x86_64, Clang, Git and curl, and at least one agent installed and signed in. The build was tested
-on Ubuntu 26.04 with Clang 21.
+### The window
+
+Nothing to build, a 13 MB download. You need Linux on x86_64, Ubuntu 24.04 or newer (or another system from about the
+same time), curl, Git, and Claude Code or Codex installed and signed in.
+
+```sh
+curl -LO https://github.com/ShivamChavan01/blood-agent/releases/latest/download/blood-agent-linux-x86_64.tar.gz
+tar xzf blood-agent-linux-x86_64.tar.gz
+./blood-agent-linux-x86_64/start.sh /path/to/your/project
+```
+
+To bring your T3 Code chats along, put `--import` before the folder. They are only read.
+
+It's early software. New chats start with **Full access**, so the agent changes files and runs commands without asking
+first. You can change that under the message box. Start with a project that is saved in Git.
+
+### With T3 Code's web screen
+
+This builds the core on your computer. You need Linux on x86_64, Clang, Git and curl, and at least one agent installed
+and signed in. The build was tested on Ubuntu 26.04 with Clang 21.
 
 ```sh
 git clone https://github.com/ShivamChavan01/blood-agent.git
@@ -119,8 +137,6 @@ sh core/start.sh /path/to/your/project
 `setup.sh` downloads the matching T3 Code web screen (about 200 MB) and Blood 0.0.23 if you don't have it, checks
 both, and builds the core. `start.sh` opens the screen in your browser. Chats are kept in `~/.blood-core`, so an
 installed T3 Code isn't touched.
-
-It's early software and agents can change files, so start with a project that is saved in Git.
 
 ## Work on it
 
